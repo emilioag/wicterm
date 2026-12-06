@@ -827,7 +827,7 @@ impl App {
                 self.font_size = self.cfg.font.size;
                 self.apply_font();
             }
-            "open_config" => open_config(),
+            "open_config" => self.open_config(),
             "scroll_page_up" | "scroll_page_down" => {
                 if let Some(t) = self.active_tab() {
                     let rows = self.frame.as_ref().map(|f| f.rows as i32).unwrap_or(24);
@@ -1377,7 +1377,7 @@ impl App {
             Hit::CompletionItem(i) => self.click_completion(i),
             Hit::Quick(i) => self.quick_open_selected(Some(i)),
             Hit::Panel(p) => self.toggle_panel(p),
-            Hit::Settings => open_config(),
+            Hit::Settings => self.open_config(),
             Hit::SessionToggle(id) => {
                 if !self.collapsed.remove(&id) {
                     self.collapsed.insert(id);
@@ -2682,15 +2682,22 @@ impl App {
     }
 }
 
-fn open_config() {
-    let path = Config::path();
-    if !path.exists() {
-        if let Some(p) = path.parent() {
-            let _ = std::fs::create_dir_all(p);
+impl App {
+    /// Open config.toml in wicterm's own editor (creating it from the
+    /// example first). Saving it applies the changes within a second.
+    fn open_config(&mut self) {
+        let path = Config::path();
+        if !path.exists() {
+            if let Some(p) = path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if let Err(e) = std::fs::write(&path, config::EXAMPLE) {
+                self.toast(format!("could not create {}: {e}", path.display()));
+                return;
+            }
         }
-        let _ = std::fs::write(&path, config::EXAMPLE);
+        self.open_file(&path);
     }
-    let _ = std::process::Command::new("open").arg("-t").arg(&path).spawn();
 }
 
 fn mtime() -> Option<SystemTime> {

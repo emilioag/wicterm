@@ -78,7 +78,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 
 - **Pestañas verticales estilo Arc/Dia, agrupadas por sesión (estilo Rex)**: cada sesión es un grupo plegable con sus pestañas; filas redondeadas con icono del proceso (vim, python, ssh, git, top…), la activa elevada con sombra, × al pasar el ratón, arrastrar para reordenar. Clic en una pestaña de otra sesión cambia a esa sesión; «+» en la cabecera crea una pestaña en ella; «New Session» al final. Botón derecho sobre una sesión o pestaña: cambiar nombre de sesión (edición en línea, Enter/Esc), nueva pestaña, cerrar sesión/pestaña. Si se cierra la sesión actual, la ventana pasa a otra; solo se cierra cuando no queda ninguna.
 - **Sidebar de tabs** a la izquierda o a la derecha (configurable, o ⌘⇧E en caliente). Cada tab muestra título, proceso en primer plano y cwd.
-- **Barra de iconos en el sidebar**: cambia el panel inferior entre Archivos, Historial y Git, y el engranaje abre la config. Pulsar el icono activo pliega el panel.
+- **Barra de iconos en el sidebar**: cambia el panel inferior entre Archivos, Historial y Git, y el engranaje abre la config en el editor de wicterm (al guardar se aplica sola). Pulsar el icono activo pliega el panel.
 - **Árbol de ficheros** con iconos y colores por tipo (Nerd Font, detectada automáticamente) y carpetas tabuladas con guías por nivel, del cwd de la tab activa: clic para expandir; doble clic en un directorio hace `cd`; clic en un fichero escribe su ruta; doble clic lo abre.
 
 ### Editor
@@ -180,7 +180,7 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘C / ⌘V | copiar / pegar |
 | ⌘K | limpiar scrollback |
 | ⌘= ⌘- ⌘0 | tamaño de fuente |
-| ⌘, | abrir la config |
+| ⌘, | abrir la config en el editor de wicterm |
 | ⇧PgUp / ⇧PgDn | desplazar el scrollback |
 
 Todos se pueden redefinir en `[keybindings]` (`"cmd+shift+t" = "new_tab"`, `"cmd+k" = "none"`).
