@@ -1,19 +1,88 @@
-# wicterm
+<p align="center">
+  <img src="docs/icons/mulhacen-minimo.png" alt="Icono de Wicterm: la silueta del Mulhacén con el cursor del terminal como sol" width="128">
+</p>
 
-Terminal para macOS escrito en Rust, con renderizado por GPU (wgpu/Metal) y **sesiones persistentes**: un daemon mantiene los shells vivos aunque cierres la ventana, como tmux, herdr o rex, pero nativo.
+<h1 align="center">Wicterm</h1>
 
-## Características (v0.1)
+<p align="center">
+  Terminal nativo para macOS, acelerado por GPU, con sesiones que sobreviven a la ventana,<br>
+  editor con LSP, panel de Git e integración con agentes de código.
+  <br><br>
+  <a href="#acerca-de">Acerca de</a>
+  ·
+  <a href="#características">Características</a>
+  ·
+  <a href="#instalación">Instalación</a>
+  ·
+  <a href="#atajos-por-defecto">Atajos</a>
+  ·
+  <a href="#configuración">Configuración</a>
+  ·
+  <a href="#arquitectura">Arquitectura</a>
+</p>
+
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-dea584?logo=rust&amp;logoColor=white">
+  <img alt="macOS 12+" src="https://img.shields.io/badge/macOS-12%2B-1e2230?logo=apple&amp;logoColor=white">
+  <img alt="GPU: wgpu / Metal" src="https://img.shields.io/badge/GPU-wgpu%20%2F%20Metal-7aa2f7">
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/icons/mulhacen-alba.png" width="84" alt="Mulhacén, alba"></td>
+    <td align="center"><img src="docs/icons/teide-alba.png" width="84" alt="Teide, alba"></td>
+    <td align="center"><img src="docs/icons/aneto-alba.png" width="84" alt="Aneto, alba"></td>
+    <td align="center"><img src="docs/icons/cervino-alba.png" width="84" alt="Cervino, alba"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/icons/mulhacen-noche.png" width="84" alt="Mulhacén, noche"></td>
+    <td align="center"><img src="docs/icons/teide-noche.png" width="84" alt="Teide, noche"></td>
+    <td align="center"><img src="docs/icons/aneto-noche.png" width="84" alt="Aneto, noche"></td>
+    <td align="center"><img src="docs/icons/cervino-noche.png" width="84" alt="Cervino, noche"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/icons/mulhacen-minimo.png" width="84" alt="Mulhacén, mínimo"></td>
+    <td align="center"><img src="docs/icons/teide-minimo.png" width="84" alt="Teide, mínimo"></td>
+    <td align="center"><img src="docs/icons/aneto-minimo.png" width="84" alt="Aneto, mínimo"></td>
+    <td align="center"><img src="docs/icons/cervino-minimo.png" width="84" alt="Cervino, mínimo"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Mulhacén</b><br>3.479 m</sub></td>
+    <td align="center"><sub><b>Teide</b><br>3.715 m</sub></td>
+    <td align="center"><sub><b>Aneto</b><br>3.404 m</sub></td>
+    <td align="center"><sub><b>Cervino</b><br>4.478 m</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Doce iconos para elegir: cuatro cumbres en tres estilos (alba, noche y mínimo). El sol que asoma es el cursor del terminal.</sub></p>
+
+## Acerca de
+
+Wicterm es un terminal para macOS escrito en Rust. Dibuja todo con la GPU (wgpu sobre Metal) y separa la ventana de los procesos: un daemon mantiene vivos los shells aunque cierres la ventana, como tmux, pero nativo y con ratón. Alrededor del terminal reúne lo que normalmente está repartido entre varias apps: pestañas agrupadas por sesión, árbol de archivos, histórico de comandos, un editor con servidor de lenguaje, un panel de Git al estilo de PyCharm y un servidor MCP para que los agentes de código (Claude Code, Codex, Gemini CLI, opencode) vean y usen el terminal y el editor.
+
+Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendiente](#pendiente-para-próximas-versiones)).
+
+## Características
+
+### Terminal y sesiones
 
 - **Renderizado GPU**: un único pipeline instanciado de wgpu dibuja rectángulos y glifos desde un atlas de texturas. Los glifos se rasterizan con cosmic-text/swash y se colocan en una rejilla de celdas exacta. Emoji a color y fallback automático a Nerd Fonts para powerline e iconos.
 - **Daemon de sesiones** (`wicterm daemon`, arranca solo): es dueño de los PTY y del estado del terminal (`alacritty_terminal`). La GUI es solo un cliente conectado por un socket Unix. Cierra la ventana y tus procesos siguen ahí; vuelve con `wicterm attach NOMBRE`.
 - **Panel de sesiones** (⌘O): lista todas las sesiones con sus tabs, cwd y clientes conectados. Desde ahí puedes adjuntarte, crear, renombrar o matar sesiones.
-- **Sidebar de tabs** a la izquierda o a la derecha (configurable, o ⌘⇧E en caliente). Cada tab muestra título, proceso en primer plano y cwd.
 - **Separación de comandos (bloques)**: con la shell integration (zsh, bash y fish, se inyecta automáticamente), cada comando y su salida forman un bloque. Hay una línea con espacio por encima y por debajo (`terminal.block_spacing`, en líneas; 0 la pega al texto) bajo la salida de cada comando y una barra de estado en el margen izquierdo: verde si terminó bien, roja si falló, de color acento mientras se ejecuta. ⌘↑/⌘↓ saltan entre comandos y ⌘⇧C copia la salida del último.
 - **Histórico de comandos**: el panel HISTORY del sidebar (⌘Y) lista los comandos de la tab con su estado y duración; clic salta al bloque y doble clic lo reescribe en el prompt. ⌘R abre un buscador global, persistente en disco (`history.jsonl`) y compartido por todas las sesiones, con cwd, sesión, duración y código de salida. Enter inserta el comando.
+- **Edición del comando con ratón y teclado** (zsh): clic para mover el cursor, doble clic selecciona palabra, triple clic el comando, ⇧+clic extiende; escribir, ⌫ o pegar sobre una selección la reemplaza. La integración de zsh informa a wicterm de la posición del cursor y la longitud del comando (`OSC 133;X`), así que el borrado es exacto. En bash/fish solo funciona clic para mover.
+- **Los mismos atajos de edición en todos los campos de texto** (renombrar sesión en el sidebar o en ⌘O, búsqueda de ⌘R): ⌥←/→, ⌘←/→, ⇧ para seleccionar, ⌥⌫/⌘⌫, ⌘A/C/X/V, y Ctrl-A/E/U/K/W como en el shell. Al renombrar, el nombre aparece seleccionado.
+
+### Barra lateral
+
 - **Pestañas verticales estilo Arc/Dia, agrupadas por sesión (estilo Rex)**: cada sesión es un grupo plegable con sus pestañas; filas redondeadas con icono del proceso (vim, python, ssh, git, top…), la activa elevada con sombra, × al pasar el ratón, arrastrar para reordenar. Clic en una pestaña de otra sesión cambia a esa sesión; «+» en la cabecera crea una pestaña en ella; «New Session» al final. Botón derecho sobre una sesión o pestaña: cambiar nombre de sesión (edición en línea, Enter/Esc), nueva pestaña, cerrar sesión/pestaña. Si se cierra la sesión actual, la ventana pasa a otra; solo se cierra cuando no queda ninguna.
-- **Icono de la app elegible**: cuatro montañas (Mulhacén, Teide, Aneto, Cervino) en tres estilos: `alba` (colores de amanecer), `noche` (cresta como línea verde de terminal) y `minimo` (solo la silueta); el sol que asoma es el cursor del terminal. Se elige con `icon = "<montaña>-<estilo>"` en `[window]` (por defecto `mulhacen-minimo`) y el Dock cambia al guardar la config. `wicterm icon` los lista y `wicterm icon NOMBRE TAMAÑO salida.png` exporta uno. El icono del Finder sale de `scripts/bundle.sh` (`ICON=teide-alba scripts/bundle.sh` para usar otro).
+- **Sidebar de tabs** a la izquierda o a la derecha (configurable, o ⌘⇧E en caliente). Cada tab muestra título, proceso en primer plano y cwd.
 - **Barra de iconos en el sidebar**: cambia el panel inferior entre Archivos, Historial y Git, y el engranaje abre la config. Pulsar el icono activo pliega el panel.
-- **Panel Git** (⌘⌥G), al estilo de PyCharm. En la pestaña **Commit** muestra la rama con commits por subir/bajar (↑/↓) y los archivos cambiados agrupados en *Changes* y *Unversioned Files*, con casillas para elegir qué entra en el commit y colores por estado (modificado, añadido, borrado, sin versionar). Un clic muestra el diff con HEAD en el editor, con **Rollback…** (pide confirmación) y **Close** (Esc); doble clic abre el archivo; el clic derecho ofrece Show Diff, Open File, Copy Path y Rollback/Delete. Abajo, el mensaje y los botones **Commit** y **Commit and Push** (Enter hace commit dentro del mensaje); en la barra, actualizar ⟳, pull ↓ (`--ff-only`) y push ↑. La pestaña **Log** lista los últimos commits con sus ramas y etiquetas; al desplegar uno se ven sus archivos y un clic muestra el diff de ese commit.
+- **Árbol de ficheros** con iconos y colores por tipo (Nerd Font, detectada automáticamente) y carpetas tabuladas con guías por nivel, del cwd de la tab activa: clic para expandir; doble clic en un directorio hace `cd`; clic en un fichero escribe su ruta; doble clic lo abre.
+
+### Editor
+
 - **Editor de archivos integrado**: clic en un archivo del árbol (o ⌘P para buscarlo por nombre) lo abre en una pestaña en la barra superior; el editor ocupa la parte de arriba y el terminal queda debajo (arrastra el separador para cambiar la proporción; ⌘J alterna el foco). ⌘-clic en el árbol escribe la ruta en el terminal como antes.
   - Resaltado de sintaxis (~200 lenguajes, incluidos TOML y TypeScript), números de línea, sangría automática, ⌘/ comentar, Tab/⇧Tab sangrar, ⌘Z/⇧⌘Z, ⌘S guardar (escritura atómica), recarga si el archivo cambia en disco, aviso al cerrar con cambios sin guardar.
   - **Archivos nuevos y guardar**: ⌘N crea un archivo sin título; ⌘S en un archivo que nunca se ha guardado abre el panel de macOS para elegir carpeta y nombre (⇧⌘S = Guardar como). Al cerrar un archivo o salir con cambios sin guardar aparece el aviso nativo «Save / Don't Save / Cancel».
@@ -21,17 +90,30 @@ Terminal para macOS escrito en Rust, con renderizado por GPU (wgpu/Metal) y **se
   - **Buscar y reemplazar**: ⌘F busca (coincidencias resaltadas, «2 of 5», Enter / ⇧Enter o ⌘G / ⇧⌘G para moverse); ⌥⌘F añade reemplazar (Enter reemplaza una, ⌘Enter todas, en un solo paso de deshacer). Mayúsculas inteligentes: distingue mayúsculas en cuanto la búsqueda lleva alguna.
   - **Ir a la definición e información al pasar el ratón**: ⌘-clic o F12 salta a la definición (Ctrl+- vuelve atrás); al dejar el ratón quieto sobre un símbolo se muestra su firma y documentación, y los errores que haya en ese punto.
   - **Autocompletado con LSP**: usa el servidor de lenguaje que tengas en el PATH (rust-analyzer, clangd, pyright, typescript-language-server, gopls, sourcekit-lsp…), con diagnósticos subrayados en el código y el mensaje en la barra de estado del editor. Si no hay servidor, sugiere palabras de los archivos abiertos. Configurable en `[editor]` / `[editor.servers]`.
+
+### Git
+
+- **Panel Git** (⌘⌥G), al estilo de PyCharm. En la pestaña **Commit** muestra la rama con commits por subir/bajar (↑/↓) y los archivos cambiados agrupados en *Changes* y *Unversioned Files*, con casillas para elegir qué entra en el commit y colores por estado (modificado, añadido, borrado, sin versionar). Un clic muestra el diff con HEAD en el editor, con **Rollback…** (pide confirmación) y **Close** (Esc); doble clic abre el archivo; el clic derecho ofrece Show Diff, Open File, Copy Path y Rollback/Delete. Abajo, el mensaje y los botones **Commit** y **Commit and Push** (Enter hace commit dentro del mensaje); en la barra, actualizar ⟳, pull ↓ (`--ff-only`) y push ↑. La pestaña **Log** lista los últimos commits con sus ramas y etiquetas; al desplegar uno se ven sus archivos y un clic muestra el diff de ese commit.
+
+### Agentes de código
+
 - **Integración con agentes (Claude Code, Codex, Gemini CLI, opencode)**: `wicterm agents install` registra wicterm como servidor MCP en los agentes que tengas instalados (`wicterm agents status` para ver el estado, `wicterm agents uninstall` para quitarlo; se guarda una copia `*.wicterm-backup` de cada configuración que se toca). Desde cualquier agente que corra en wicterm:
   - **Editor**: `editor_state` (archivos abiertos, archivo activo, cursor y texto seleccionado), `editor_open`, `editor_read` (incluye cambios sin guardar), `editor_diagnostics` y `editor_propose_edit`: el cambio aparece como un diff en el editor y tú decides con **⌘↩ aceptar** (se guarda) o **Esc rechazar**; el agente recibe la respuesta.
   - **Cambios hechos por el agente con sus propias herramientas**: mientras un agente (claude, codex, gemini, opencode) corre en una pestaña, wicterm vigila la carpeta del proyecto; cada archivo que el agente modifica o crea se abre en el editor con el diff (sin quitarte el foco del terminal) y eliges **Keep** (⌘↩) o **Undo** (Esc), que restaura la versión anterior.
   - **Terminal**: `terminal_list` (sesiones y pestañas), `terminal_read`, `terminal_commands` y `terminal_command_output` (comandos recientes con su salida y código de salida), `terminal_run` (ejecuta en una pestaña aparte que puedes ver y espera el resultado) y `terminal_send` (teclas, p. ej. Ctrl-C).
-- **Los mismos atajos de edición en todos los campos de texto** (renombrar sesión en el sidebar o en ⌘O, búsqueda de ⌘R): ⌥←/→, ⌘←/→, ⇧ para seleccionar, ⌥⌫/⌘⌫, ⌘A/C/X/V, y Ctrl-A/E/U/K/W como en el shell. Al renombrar, el nombre aparece seleccionado.
-- **Edición del comando con ratón y teclado** (zsh): clic para mover el cursor, doble clic selecciona palabra, triple clic el comando, ⇧+clic extiende; escribir, ⌫ o pegar sobre una selección la reemplaza. La integración de zsh informa a wicterm de la posición del cursor y la longitud del comando (`OSC 133;X`), así que el borrado es exacto. En bash/fish solo funciona clic para mover.
-- **Árbol de ficheros** con iconos y colores por tipo (Nerd Font, detectada automáticamente) y carpetas tabuladas con guías por nivel, del cwd de la tab activa: clic para expandir; doble clic en un directorio hace `cd`; clic en un fichero escribe su ruta; doble clic lo abre.
+
+### Personalización
+
+- **Icono de la app elegible**: cuatro montañas (Mulhacén, Teide, Aneto, Cervino) en tres estilos: `alba` (colores de amanecer), `noche` (cresta como línea verde de terminal) y `minimo` (solo la silueta); el sol que asoma es el cursor del terminal. Se elige con `icon = "<montaña>-<estilo>"` en `[window]` (por defecto `mulhacen-minimo`) y el Dock cambia al guardar la config. `wicterm icon` los lista y `wicterm icon NOMBRE TAMAÑO salida.png` exporta uno. El icono del Finder sale de `scripts/bundle.sh` (`ICON=teide-alba scripts/bundle.sh` para usar otro).
 - **Configuración por dotfile** (`~/.config/wicterm/config.toml`) con **recarga en caliente**: fuente, colores, sidebar, shell, scrollback y keybindings.
+
+### Además
+
 - Selección con ratón y copiar/pegar (con bracketed paste), reporte de ratón SGR para vim/htop/etc., IME (acentos y teclas muertas), Option como Alt, scrollback, campana visual, foco.
 
 ## Instalación
+
+Necesitas macOS 12 o posterior y Rust estable (edición 2024). Para el autocompletado del editor, el servidor de lenguaje de cada lenguaje en el `PATH` (rust-analyzer, clangd, pyright…).
 
 ```sh
 cargo build --release
@@ -54,6 +136,10 @@ wicterm capture NOMBRE      imprime la pantalla visible de la tab activa
 wicterm history [N]         últimos N comandos ejecutados (todas las sesiones)
 wicterm kill-server         para el daemon (mata todas las sesiones)
 wicterm config [--init]     muestra la ruta de la config / crea un ejemplo
+wicterm agents [install|uninstall|status]
+                            conecta Claude Code, Codex, Gemini CLI y opencode
+wicterm icon [list | NOMBRE TAMAÑO salida.png]
+                            lista los iconos o exporta uno como PNG
 ```
 
 ## Atajos por defecto
@@ -65,6 +151,7 @@ wicterm config [--init]     muestra la ruta de la config / crea un ejemplo
 | ⌘B | mostrar u ocultar el sidebar |
 | ⌘E | panel de ficheros en el sidebar |
 | ⌘Y | panel de histórico de la tab en el sidebar |
+| ⌘⌥G | panel de Git en el sidebar |
 | ⌘P | abrir archivo por nombre |
 | ⌘J | alternar foco editor / terminal |
 | ⌘N | archivo nuevo |
@@ -108,8 +195,11 @@ size = 14.0
 position = "right"     # "left" | "right"
 width = 30
 show_files = true
-panel = "files"        # "files" | "history"
+panel = "files"        # "files" | "history" | "git"
 show_hidden = false
+
+[window]
+icon = "mulhacen-minimo"   # <montaña>-<estilo>; `wicterm icon` los lista
 
 [terminal]
 block_spacing = 0.8    # espacio alrededor del separador entre comandos
@@ -138,6 +228,10 @@ accent = "#7aa2f7"
 - `src/shell/`: scripts de integración. zsh se carga vía `ZDOTDIR`, bash vía `--rcfile` y fish vía `XDG_DATA_DIRS`; los ficheros de configuración del usuario se cargan igual que siempre.
 - `src/proto.rs`: protocolo (postcard con prefijo de longitud).
 - `src/gui/`: ventana, renderer (`render.rs`, `shader.wgsl`), atlas de glifos (`glyphs.rs`), teclado (`input.rs`), árbol de ficheros (`filetree.rs`).
+- `src/gui/editor.rs`, `highlight.rs`, `lsp.rs`, `find.rs`, `workspace.rs`: editor, resaltado (syntect), cliente LSP, buscar/reemplazar y pestañas de archivos.
+- `src/gui/git.rs`: panel de Git (llama a `git` en hilos aparte).
+- `src/mcp.rs`, `src/agents.rs`, `src/gui/agent.rs`, `src/gui/watch.rs`: servidor MCP para agentes, instalador de su configuración, socket de cada ventana con la revisión de diffs, y vigilancia de los archivos que cambian los agentes.
+- `src/icon.rs`: los doce iconos, dibujados con tiny-skia.
 - Socket, pid y log del daemon: `~/Library/Application Support/wicterm/` (o `$WICTERM_RUNTIME_DIR`).
 
 ## Pendiente para próximas versiones
