@@ -1,0 +1,476 @@
+//! Configuration loaded from a TOML dotfile.
+//!
+//! Lookup order:
+//!   1. `$WICTERM_CONFIG`
+//!   2. `$XDG_CONFIG_HOME/wicterm/config.toml`
+//!   3. `~/.config/wicterm/config.toml`
+//!   4. `~/.wicterm.toml`
+//!
+//! Every field is optional; missing values fall back to the defaults below.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub font: FontConfig,
+    pub window: WindowConfig,
+    pub sidebar: SidebarConfig,
+    pub shell: ShellConfig,
+    pub terminal: TerminalConfig,
+    pub editor: EditorConfig,
+    pub colors: ColorsConfig,
+    /// Map of key chord ("cmd+t", "cmd+shift+]") to action name.
+    /// Entries here are merged over the default bindings; use "none" to unbind.
+    pub keybindings: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontConfig {
+    pub family: String,
+    /// Families tried for glyphs the main font lacks. Empty = installed Nerd Fonts.
+    pub fallback: Vec<String>,
+    pub size: f32,
+    /// Multiplier applied to the font size to get the cell height.
+    pub line_height: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub width: u32,
+    pub height: u32,
+    /// Padding around the terminal grid, in logical pixels.
+    pub padding: f32,
+    /// Treat Option as Alt/Meta (sends ESC-prefixed sequences).
+    pub option_as_alt: bool,
+    /// Dock icon: "<mountain>-<style>", mountains mulhacen, teide, aneto,
+    /// cervino; styles alba, noche, minimo (`wicterm icon` lists them).
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarPosition {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarPanel {
+    Files,
+    History,
+    Git,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarConfig {
+    pub visible: bool,
+    pub position: SidebarPosition,
+    /// Width in terminal cells.
+    pub width: u16,
+    /// Show the bottom panel (file tree or command history) below the tab list.
+    pub show_files: bool,
+    /// Which bottom panel to show: "files" or "history".
+    pub panel: SidebarPanel,
+    /// Show dotfiles in the file tree.
+    pub show_hidden: bool,
+    /// Fraction of the sidebar height given to the tab list when the file tree is shown.
+    pub tabs_fraction: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellConfig {
+    /// Program to run. Defaults to `$SHELL`, then `/bin/zsh`.
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    /// Extra environment variables for new shells.
+    pub env: HashMap<String, String>,
+    /// Inject shell integration (command blocks + history) into zsh/bash/fish.
+    pub integration: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    pub scrollback: usize,
+    /// Lines scrolled per mouse wheel notch.
+    pub scroll_multiplier: f32,
+    /// Vertical space around the separator between commands, in lines (0 = none).
+    pub block_spacing: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorConfig {
+    pub tab_width: usize,
+    /// Fraction of the height the editor takes when files are open (rest: terminal).
+    pub split: f32,
+    /// Syntax theme (syntect built-ins: base16-ocean.dark, base16-eighties.dark,
+    /// base16-mocha.dark, Solarized (dark), InspiredGitHub, …).
+    pub theme: String,
+    /// Use language servers (LSP) for completion and diagnostics.
+    pub lsp: bool,
+    /// Per-language server command, e.g. python = ["pylsp"]; [] disables that language.
+    pub servers: HashMap<String, Vec<String>>,
+    /// Suggest words from open files when no language server answers.
+    pub word_completion: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            tab_width: 4,
+            split: 0.6,
+            theme: "base16-ocean.dark".into(),
+            lsp: true,
+            servers: HashMap::new(),
+            word_completion: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorsConfig {
+    pub foreground: String,
+    pub background: String,
+    pub cursor: String,
+    pub selection: String,
+    pub sidebar_background: String,
+    pub sidebar_foreground: String,
+    pub sidebar_active: String,
+    pub sidebar_muted: String,
+    pub accent: String,
+    pub normal: [String; 8],
+    pub bright: [String; 8],
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font: FontConfig::default(),
+            window: WindowConfig::default(),
+            sidebar: SidebarConfig::default(),
+            shell: ShellConfig::default(),
+            terminal: TerminalConfig::default(),
+            editor: EditorConfig::default(),
+            colors: ColorsConfig::default(),
+            keybindings: HashMap::new(),
+        }
+    }
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self { family: "Menlo".into(), fallback: Vec::new(), size: 14.0, line_height: 1.25 }
+    }
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self { width: 1200, height: 760, padding: 6.0, option_as_alt: true, icon: crate::icon::DEFAULT.into() }
+    }
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            position: SidebarPosition::Left,
+            width: 30,
+            show_files: true,
+            panel: SidebarPanel::Files,
+            show_hidden: false,
+            tabs_fraction: 0.4,
+        }
+    }
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        // Login shell, like Terminal.app, so PATH is right when launched from Finder.
+        Self { program: None, args: vec!["-l".into()], env: HashMap::new(), integration: true }
+    }
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self { scrollback: 10_000, scroll_multiplier: 3.0, block_spacing: 0.8 }
+    }
+}
+
+impl Default for ColorsConfig {
+    fn default() -> Self {
+        let s = |v: &[&str; 8]| v.map(String::from);
+        Self {
+            foreground: "#d4d7e0".into(),
+            background: "#16181d".into(),
+            cursor: "#f2c66d".into(),
+            selection: "#3a4256".into(),
+            sidebar_background: "#1c1f26".into(),
+            sidebar_foreground: "#c3c8d4".into(),
+            sidebar_active: "#2c3240".into(),
+            sidebar_muted: "#6b7385".into(),
+            accent: "#7aa2f7".into(),
+            normal: s(&["#2a2e38", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#c8ccd4"]),
+            bright: s(&["#5c6370", "#ff7a85", "#b5e890", "#ffd68a", "#82c4ff", "#de9bf0", "#7fd4df", "#ffffff"]),
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        if let Ok(p) = std::env::var("WICTERM_CONFIG") {
+            return PathBuf::from(p);
+        }
+        let mut candidates = Vec::new();
+        if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+            candidates.push(PathBuf::from(x).join("wicterm/config.toml"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".config/wicterm/config.toml"));
+            candidates.push(home.join(".wicterm.toml"));
+        }
+        candidates
+            .iter()
+            .find(|p| p.exists())
+            .cloned()
+            .or_else(|| candidates.into_iter().nth(0))
+            .unwrap_or_else(|| PathBuf::from("wicterm.toml"))
+    }
+
+    /// Load the config, logging (but tolerating) parse errors.
+    pub fn load() -> Self {
+        match Self::try_load() {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("config: {e:#}; using defaults");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn try_load() -> anyhow::Result<Self> {
+        let path = Self::path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let cfg: Config = toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn shell_program(&self) -> String {
+        self.shell
+            .program
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/zsh".into())
+    }
+
+    /// Default bindings merged with user overrides.
+    pub fn bindings(&self) -> HashMap<String, String> {
+        let mut map: HashMap<String, String> = [
+            ("cmd+t", "new_tab"),
+            ("cmd+w", "close_tab"),
+            ("cmd+j", "toggle_editor_focus"),
+            ("cmd+p", "open_file"),
+            ("cmd+n", "new_file"),
+            ("cmd+s", "save_file"),
+            ("cmd+shift+s", "save_as"),
+            ("cmd+f", "find"),
+            ("cmd+alt+f", "replace"),
+            ("cmd+g", "find_next"),
+            ("cmd+shift+g", "find_prev"),
+            ("f12", "goto_definition"),
+            ("ctrl+-", "go_back"),
+            ("cmd+shift+]", "next_tab"),
+            ("cmd+shift+[", "prev_tab"),
+            ("ctrl+tab", "next_tab"),
+            ("ctrl+shift+tab", "prev_tab"),
+            ("cmd+b", "toggle_sidebar"),
+            ("cmd+y", "toggle_history"),
+            ("cmd+alt+g", "toggle_git"),
+            ("cmd+r", "history"),
+            ("cmd+up", "prev_command"),
+            ("cmd+down", "next_command"),
+            ("cmd+shift+c", "copy_last_output"),
+            ("cmd+e", "toggle_files"),
+            ("cmd+shift+e", "toggle_sidebar_position"),
+            ("cmd+o", "sessions"),
+            ("cmd+shift+n", "new_session"),
+            ("cmd+d", "detach"),
+            ("cmd+c", "copy"),
+            ("cmd+v", "paste"),
+            ("cmd+k", "clear_scrollback"),
+            ("cmd+=", "font_bigger"),
+            ("cmd+-", "font_smaller"),
+            ("cmd+0", "font_reset"),
+            ("cmd+,", "open_config"),
+            ("cmd+q", "quit"),
+            ("cmd+h", "hide"),
+            ("cmd+alt+h", "hide_others"),
+            ("cmd+m", "minimize"),
+            ("shift+pageup", "scroll_page_up"),
+            ("shift+pagedown", "scroll_page_down"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (normalize_chord(k), v.to_string()))
+        .collect();
+        for i in 1..=9 {
+            map.insert(format!("cmd+{i}"), format!("select_tab_{i}"));
+        }
+        for (k, v) in &self.keybindings {
+            let k = normalize_chord(k);
+            if v == "none" {
+                map.remove(&k);
+            } else {
+                map.insert(k, v.clone());
+            }
+        }
+        map
+    }
+}
+
+/// Normalise a chord string so modifiers appear in a canonical order.
+pub fn normalize_chord(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let parts: Vec<&str> = lower.split('+').collect();
+    // Handle chords whose key is "+" itself, e.g. "cmd++".
+    let (mods, key) = if lower.ends_with("++") {
+        (&parts[..parts.len() - 2], "+".to_string())
+    } else {
+        (&parts[..parts.len() - 1], parts[parts.len() - 1].to_string())
+    };
+    let has = |m: &[&str]| mods.iter().any(|x| m.contains(x));
+    let mut out = String::new();
+    if has(&["ctrl", "control"]) {
+        out.push_str("ctrl+");
+    }
+    if has(&["alt", "opt", "option"]) {
+        out.push_str("alt+");
+    }
+    if has(&["shift"]) {
+        out.push_str("shift+");
+    }
+    if has(&["cmd", "super", "command", "meta"]) {
+        out.push_str("cmd+");
+    }
+    out.push_str(&key);
+    out
+}
+
+/// Parse "#rrggbb" (or "rrggbb") to linear-ish float RGBA in sRGB space.
+pub fn parse_color(s: &str) -> [f32; 4] {
+    let h = s.trim().trim_start_matches('#');
+    let v = u32::from_str_radix(h, 16).unwrap_or(0xff00ff);
+    let (r, g, b) = if h.len() == 3 {
+        let r = (v >> 8) & 0xf;
+        let g = (v >> 4) & 0xf;
+        let b = v & 0xf;
+        (r * 17, g * 17, b * 17)
+    } else {
+        ((v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff)
+    };
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+/// The commented example written by `wicterm config --init`.
+pub const EXAMPLE: &str = r##"# wicterm configuration
+# Location: ~/.config/wicterm/config.toml (or $WICTERM_CONFIG)
+# Changes are picked up live by the GUI; shell settings apply to new tabs.
+
+[font]
+family = "Menlo"
+# Fonts tried for missing glyphs (powerline, icons). Empty = any installed Nerd Font.
+fallback = []
+size = 14.0
+line_height = 1.25
+
+[window]
+width = 1200
+height = 760
+padding = 6.0
+option_as_alt = true
+# Dock icon: "<mountain>-<style>". Mountains: mulhacen, teide, aneto, cervino.
+# Styles: alba (dawn colours), noche (night, green terminal ridge), minimo
+# (plain silhouette). See them with `wicterm icon`.
+icon = "mulhacen-minimo"
+
+[sidebar]
+visible = true
+position = "left"      # "left" | "right"
+width = 30             # in cells
+show_files = true      # bottom panel below the tabs
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands)
+show_hidden = false
+tabs_fraction = 0.4
+
+[shell]
+# program = "/bin/zsh"
+args = ["-l"]
+# env = { EDITOR = "nvim" }
+# Command blocks and history need shell integration (zsh, bash, fish).
+integration = true
+
+[terminal]
+scrollback = 10000
+scroll_multiplier = 3.0
+block_spacing = 0.8    # space around the line between commands, in lines (0 = none)
+
+[editor]               # files opened from the sidebar, in tabs above the terminal
+tab_width = 4
+split = 0.6            # editor height fraction (drag the divider to change it)
+theme = "base16-ocean.dark"   # also: base16-eighties.dark, base16-mocha.dark, "Solarized (dark)"
+lsp = true             # completion + diagnostics from language servers on your PATH
+word_completion = true # fall back to words from open files
+# [editor.servers]     # override the server per language ([] = disable)
+# python = ["pylsp"]
+# rust = ["rust-analyzer"]
+
+[colors]
+foreground = "#d4d7e0"
+background = "#16181d"
+cursor = "#f2c66d"
+selection = "#3a4256"
+sidebar_background = "#1c1f26"
+sidebar_foreground = "#c3c8d4"
+sidebar_active = "#2c3240"
+sidebar_muted = "#6b7385"
+accent = "#7aa2f7"
+normal = ["#2a2e38", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#c8ccd4"]
+bright = ["#5c6370", "#ff7a85", "#b5e890", "#ffd68a", "#82c4ff", "#de9bf0", "#7fd4df", "#ffffff"]
+
+# Actions: new_tab close_tab next_tab prev_tab select_tab_N toggle_sidebar
+# toggle_files toggle_history history prev_command next_command copy_last_output
+# toggle_sidebar_position sessions new_session detach copy paste
+# clear_scrollback font_bigger font_smaller font_reset open_config quit
+# scroll_page_up scroll_page_down toggle_editor_focus open_file close_file
+# next_file prev_file new_file save_file save_as find replace find_next
+# find_prev goto_definition go_back hide hide_others minimize none
+[keybindings]
+# "cmd+t" = "new_tab"
+# "cmd+shift+b" = "toggle_sidebar_position"
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bindings_are_normalized() {
+        let b = Config::default().bindings();
+        assert_eq!(b.get("shift+cmd+c").map(String::as_str), Some("copy_last_output"));
+        assert_eq!(b.get("shift+cmd+]").map(String::as_str), Some("next_tab"));
+        assert_eq!(b.get("cmd+up").map(String::as_str), Some("prev_command"));
+        assert_eq!(normalize_chord("Cmd+Shift+T"), "shift+cmd+t");
+    }
+}

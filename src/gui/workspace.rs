@@ -1,0 +1,1478 @@
+//! Files opened in the top tabs: opening/closing/saving, the editor pane,
+//! completion (LSP + words) and quick open (⌘P).
+
+use super::editor::{self, Action, Editor, is_ident};
+use super::lsp::{LspEvent, LspPos};
+use super::textfield::TextField;
+use super::*;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct CItem {
+    pub label: String,
+    pub detail: Option<String>,
+    pub kind: u32,
+    pub filter: String,
+    pub sort: String,
+    pub insert: String,
+    /// Char index where the replacement starts (from the server's range).
+    pub start: Option<usize>,
+}
+
+pub struct Completion {
+    pub all: Vec<CItem>,
+    /// Indices into `all` matching the current prefix, best first.
+    pub shown: Vec<usize>,
+    pub sel: usize,
+    /// Opened by a trigger character (`.`, `::`): show items even with no prefix.
+    pub trigger: bool,
+}
+
+pub struct QuickOpen {
+    pub query: TextField,
+    pub root: PathBuf,
+    pub files: Vec<String>,
+    pub sel: usize,
+}
+
+pub enum SaveChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Open files, remembered between runs (runtime dir / editor.json).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct EditorState {
+    files: Vec<FileState>,
+    active: usize,
+    split: f32,
+    focus_editor: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FileState {
+    path: PathBuf,
+    cursor: usize,
+    scroll_y: usize,
+    #[serde(default)]
+    scroll_x: usize,
+}
+
+/// Popup shown while the mouse rests on a symbol.
+pub struct Hover {
+    /// Char the popup points at.
+    pub at: usize,
+    /// Chars over which the popup stays open.
+    pub range: (usize, usize),
+    pub diags: Vec<String>,
+    pub text: String,
+}
+
+/// Resolved path (the file itself may not exist yet: then its folder is resolved).
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
+        (Some(d), Some(n)) => std::fs::canonicalize(d).map(|d| d.join(n)).unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    })
+}
+
+/// Wrap `s` at `width` cells (on spaces when possible).
+fn wrap(s: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut n = 0usize;
+    for word in s.split_inclusive(' ') {
+        let wn = word.chars().count();
+        if n + wn > width && n > 0 {
+            out.push(line.trim_end().to_string());
+            line.clear();
+            n = 0;
+        }
+        if wn > width {
+            for c in word.chars() {
+                if n >= width {
+                    out.push(std::mem::take(&mut line));
+                    n = 0;
+                }
+                line.push(c);
+                n += 1;
+            }
+        } else {
+            line.push_str(word);
+            n += wn;
+        }
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line.trim_end().to_string());
+    }
+    out
+}
+
+/// Where the editor pane was drawn (for mouse hit-testing).
+#[derive(Clone, Copy)]
+pub struct EditorGeom {
+    pub text: Rect,
+    pub x0: f32,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+fn fuzzy(hay: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let h = hay.to_lowercase();
+    let n = needle.to_lowercase();
+    if h.starts_with(&n) {
+        return Some(1000 - hay.len() as i32);
+    }
+    if let Some(i) = h.find(&n) {
+        return Some(500 - i as i32 - hay.len() as i32 / 4);
+    }
+    // Subsequence match.
+    let mut it = h.chars();
+    let mut gaps = 0;
+    for c in n.chars() {
+        let mut found = false;
+        for hc in it.by_ref() {
+            if hc == c {
+                found = true;
+                break;
+            }
+            gaps += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(100 - gaps)
+}
+
+fn units(c: char, utf8: bool) -> u32 {
+    if utf8 { c.len_utf8() as u32 } else { c.len_utf16() as u32 }
+}
+
+pub fn lsp_pos(ed: &Editor, c: usize, utf8: bool) -> LspPos {
+    let (line, col) = ed.line_col(c);
+    let n: u32 = ed.rope.line(line).chars().take(col).map(|c| units(c, utf8)).sum();
+    (line as u32, n)
+}
+
+pub fn char_from_lsp(ed: &Editor, (line, ch): LspPos, utf8: bool) -> usize {
+    let line = (line as usize).min(ed.rope.len_lines().saturating_sub(1));
+    let mut acc = 0u32;
+    let mut col = 0usize;
+    for c in ed.rope.line(line).chars().take(ed.line_len(line)) {
+        if acc >= ch {
+            break;
+        }
+        acc += units(c, utf8);
+        col += 1;
+    }
+    ed.line_start(line) + col
+}
+
+fn kind_badge(kind: u32) -> (&'static str, usize) {
+    // (letter, palette index)
+    match kind {
+        2 | 3 | 4 => ("ƒ", 5),
+        5 | 10 => ("◆", 4),
+        6 => ("v", 4),
+        7 | 22 => ("S", 3),
+        8 => ("I", 3),
+        9 => ("m", 6),
+        13 | 20 => ("E", 3),
+        14 => ("k", 1),
+        15 => ("s", 2),
+        21 => ("c", 6),
+        25 => ("T", 3),
+        0 => ("w", 8),
+        _ => ("·", 8),
+    }
+}
+
+impl App {
+    pub(super) fn active_editor(&mut self) -> Option<&mut Editor> {
+        self.files.get_mut(self.active_file)
+    }
+
+    pub(super) fn editor_focused(&self) -> bool {
+        self.focus_editor && !self.files.is_empty()
+    }
+
+    // ------------------------------------------------------------- files
+
+    pub(super) fn open_file(&mut self, path: &Path) -> bool {
+        // One tab per file, however it was reached (/tmp vs /private/tmp, symlinks).
+        let real = canonical(path);
+        let path = real.as_path();
+        if let Some(i) = self.files.iter().position(|f| f.path == path) {
+            self.active_file = i;
+            self.focus_editor = true;
+            self.completion = None;
+            self.hover = None;
+            self.redraw();
+            return true;
+        }
+        let theme = highlight::theme(&self.cfg.editor.theme);
+        match Editor::open(path, self.cfg.editor.tab_width.clamp(1, 16), theme) {
+            Ok(ed) => {
+                let text = ed.text();
+                self.lsp.did_open(&ed.path, &text, ed.version);
+                self.push_editor(ed);
+                true
+            }
+            Err(e) => {
+                self.toast(format!("{}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    fn push_editor(&mut self, ed: Editor) {
+        let was_empty = self.files.is_empty();
+        self.files.push(ed);
+        self.active_file = self.files.len() - 1;
+        self.focus_editor = true;
+        self.completion = None;
+        self.hover = None;
+        if was_empty {
+            self.sync_size(false);
+        }
+        self.redraw();
+    }
+
+    /// ⌘N: a new empty file; it gets a name and folder when first saved.
+    pub(super) fn new_file(&mut self) {
+        let n = self.files.iter().map(|f| f.untitled).max().unwrap_or(0) + 1;
+        let theme = highlight::theme(&self.cfg.editor.theme);
+        self.push_editor(Editor::new_untitled(n, self.cfg.editor.tab_width.clamp(1, 16), theme));
+    }
+
+    /// Native "Save changes?" alert for file `i`.
+    fn ask_save(&mut self, i: usize) -> SaveChoice {
+        self.active_file = i;
+        let name = self.files[i].name();
+        let mut d = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(format!("Do you want to save the changes you made to “{name}”?"))
+            .set_description("Your changes will be lost if you don't save them.")
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()));
+        if let Some(w) = &self.window {
+            d = d.set_parent(w.as_ref());
+        }
+        let r = d.show();
+        log::debug!("save prompt for {name}: {r:?}");
+        // The alert swallowed the key-up of ⌘: don't leave it stuck.
+        self.mods = ModifiersState::empty();
+        match r {
+            rfd::MessageDialogResult::Custom(s) if s == "Save" => SaveChoice::Save,
+            rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => SaveChoice::Discard,
+            rfd::MessageDialogResult::Yes => SaveChoice::Save,
+            rfd::MessageDialogResult::No => SaveChoice::Discard,
+            _ => SaveChoice::Cancel,
+        }
+    }
+
+    /// Close file `i`, asking first if it has unsaved changes.
+    pub(super) fn close_file(&mut self, i: usize) {
+        let Some(ed) = self.files.get(i) else { return };
+        if ed.dirty {
+            match self.ask_save(i) {
+                SaveChoice::Save => {
+                    if !self.save_at(i, false) {
+                        return;
+                    }
+                }
+                SaveChoice::Discard => {}
+                SaveChoice::Cancel => {
+                    self.redraw();
+                    return;
+                }
+            }
+        }
+        let ed = self.files.remove(i);
+        self.lsp.did_close(&ed.path);
+        if self.active_file >= self.files.len() {
+            self.active_file = self.files.len().saturating_sub(1);
+        } else if i < self.active_file {
+            self.active_file -= 1;
+        }
+        self.completion = None;
+        self.hover = None;
+        if self.files.is_empty() {
+            self.focus_editor = false;
+            self.find = None;
+            self.sync_size(false);
+        }
+        self.redraw();
+    }
+
+    /// ⌘S on the active file (a new file asks where to save it).
+    pub(super) fn save_file(&mut self) {
+        if !self.files.is_empty() {
+            self.save_at(self.active_file, false);
+        }
+    }
+
+    /// ⇧⌘S: save the active file under a new name.
+    pub(super) fn save_file_as(&mut self) {
+        if !self.files.is_empty() {
+            self.save_at(self.active_file, true);
+        }
+    }
+
+    /// Save file `i`; `choose` (or a file never saved) opens the save panel.
+    /// Returns false if cancelled or failed.
+    pub(super) fn save_at(&mut self, i: usize, choose: bool) -> bool {
+        let Some(ed) = self.files.get(i) else { return false };
+        let mut new_path = None;
+        if choose || ed.is_untitled() {
+            let dir = ed
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .or_else(|| self.tree.root.clone())
+                .or_else(|| self.active_cwd())
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| "/".into());
+            let name = if ed.is_untitled() { "untitled".to_string() } else { ed.name() };
+            let mut d = rfd::FileDialog::new().set_title("Save As").set_directory(&dir).set_file_name(name);
+            if let Some(w) = &self.window {
+                d = d.set_parent(w.as_ref());
+            }
+            let picked = d.save_file();
+            self.mods = ModifiersState::empty();
+            let Some(p) = picked else {
+                self.redraw();
+                return false;
+            };
+            let p = canonical(&p);
+            if self.files.iter().enumerate().any(|(j, f)| j != i && f.path == p) {
+                self.toast(format!("{} is already open in another tab", p.display()));
+                return false;
+            }
+            new_path = Some(p);
+        }
+        let ed = &mut self.files[i];
+        let old = ed.path.clone();
+        if let Some(p) = &new_path {
+            ed.set_path(p);
+        }
+        match ed.save() {
+            Ok(()) => {
+                let (path, name, text, version) = (ed.path.clone(), ed.name(), ed.text(), ed.version);
+                self.note_written(&path, &text);
+                if new_path.is_some() {
+                    if !old.as_os_str().is_empty() {
+                        self.lsp.did_close(&old);
+                    }
+                    self.lsp.did_open(&path, &text, version);
+                    self.tree.invalidate();
+                } else {
+                    self.lsp.did_save(&path);
+                }
+                self.toast(format!("saved {name}"));
+                if path == Config::path() {
+                    self.check_config();
+                }
+                self.save_state();
+                self.redraw();
+                true
+            }
+            Err(e) => {
+                if new_path.is_some() {
+                    // Keep the old identity if the write failed.
+                    if old.as_os_str().is_empty() {
+                        let n = self.files.iter().map(|f| f.untitled).max().unwrap_or(0) + 1;
+                        let ed = &mut self.files[i];
+                        ed.path = old;
+                        ed.untitled = n;
+                    } else {
+                        self.files[i].set_path(&old);
+                    }
+                }
+                self.toast(format!("save failed: {e}"));
+                self.redraw();
+                false
+            }
+        }
+    }
+
+    /// Before quitting: ask about every file with unsaved changes.
+    /// Returns false if the user cancelled.
+    pub(super) fn resolve_unsaved(&mut self) -> bool {
+        let mut i = 0;
+        while i < self.files.len() {
+            if self.files[i].dirty {
+                self.redraw();
+                match self.ask_save(i) {
+                    SaveChoice::Save => {
+                        if !self.save_at(i, false) {
+                            return false;
+                        }
+                    }
+                    SaveChoice::Discard => {
+                        // Forget the edits so the restored session doesn't pretend they exist.
+                        if self.files[i].is_untitled() {
+                            self.files.remove(i);
+                            self.active_file = self.active_file.min(self.files.len().saturating_sub(1));
+                            continue;
+                        }
+                    }
+                    SaveChoice::Cancel => {
+                        self.redraw();
+                        return false;
+                    }
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // ------------------------------------------------- session persistence
+
+    fn state_path() -> PathBuf {
+        crate::proto::runtime_dir().join("editor.json")
+    }
+
+    fn state_json(&self) -> String {
+        let files: Vec<FileState> = self
+            .files
+            .iter()
+            .filter(|f| !f.is_untitled())
+            .map(|f| FileState { path: f.path.clone(), cursor: f.cursor, scroll_y: f.scroll_y, scroll_x: f.scroll_x })
+            .collect();
+        let active = self
+            .files
+            .get(self.active_file)
+            .and_then(|a| files.iter().position(|f| f.path == a.path))
+            .unwrap_or(0);
+        let st = EditorState { files, active, split: self.split, focus_editor: self.focus_editor };
+        serde_json::to_string_pretty(&st).unwrap_or_default()
+    }
+
+    /// Write the open files to disk if they changed since the last write.
+    pub(super) fn save_state(&mut self) {
+        if !self.state_restored {
+            return; // don't overwrite the saved session before it is loaded
+        }
+        let json = self.state_json();
+        if self.state_written.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        let path = Self::state_path();
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
+        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
+            self.state_written = Some(json);
+        }
+    }
+
+    /// Reopen the files that were open last time (once, at startup).
+    pub(super) fn restore_state(&mut self) {
+        if self.state_restored {
+            return;
+        }
+        self.state_restored = true;
+        let Ok(text) = std::fs::read_to_string(Self::state_path()) else { return };
+        let Ok(st) = serde_json::from_str::<EditorState>(&text) else { return };
+        if st.split > 0.0 {
+            self.split = st.split.clamp(0.15, 0.9);
+        }
+        let mut active = None;
+        for (k, f) in st.files.iter().enumerate() {
+            if !f.path.is_file() || !self.open_file(&f.path) {
+                continue;
+            }
+            let ed = self.files.last_mut().unwrap();
+            ed.cursor = f.cursor.min(ed.rope.len_chars());
+            ed.scroll_y = f.scroll_y.min(ed.rope.len_lines().saturating_sub(1));
+            ed.scroll_x = f.scroll_x;
+            if k == st.active {
+                active = Some(self.files.len() - 1);
+            }
+        }
+        if !self.files.is_empty() {
+            self.active_file = active.unwrap_or(0);
+            self.focus_editor = st.focus_editor;
+        }
+        self.state_written = Some(self.state_json());
+        self.sync_size(false);
+        self.redraw();
+    }
+
+    // ------------------------------------------- go to definition / hover
+
+    /// F12 / ⌘-click: jump to where the symbol at char `c` is defined.
+    pub(super) fn goto_definition(&mut self, c: usize) {
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        let path = ed.path.clone();
+        let utf8 = self.lsp.utf8(&path);
+        let pos = lsp_pos(ed, c, utf8);
+        self.sync_lsp();
+        match self.lsp.definition(&path, pos) {
+            Some(id) => self.def_req = Some(id),
+            None => self.toast("no language server for this file"),
+        }
+    }
+
+    /// Ctrl+-: back to where the last jump started.
+    pub(super) fn go_back(&mut self) {
+        let Some((path, c)) = self.nav_back.pop() else {
+            self.toast("nothing to go back to");
+            return;
+        };
+        if self.open_file(&path) {
+            let rows = self.editor_geom.map(|g| g.rows).unwrap_or(20);
+            let ed = &mut self.files[self.active_file];
+            ed.set_cursor(c, false);
+            ed.center_cursor(rows);
+        }
+        self.redraw();
+    }
+
+    fn jump_to(&mut self, path: &Path, pos: LspPos, utf8: bool) {
+        if let Some(ed) = self.files.get(self.active_file) {
+            self.nav_back.push((ed.path.clone(), ed.cursor));
+            if self.nav_back.len() > 100 {
+                self.nav_back.remove(0);
+            }
+        }
+        if !self.open_file(path) {
+            self.nav_back.pop();
+            return;
+        }
+        let rows = self.editor_geom.map(|g| g.rows).unwrap_or(20);
+        let ed = &mut self.files[self.active_file];
+        let c = char_from_lsp(ed, pos, utf8);
+        ed.set_cursor(c, false);
+        ed.center_cursor(rows);
+        let cols = self.editor_geom.map(|g| g.cols).unwrap_or(80);
+        let ed = &mut self.files[self.active_file];
+        let keep = ed.scroll_y;
+        ed.ensure_visible(rows, cols);
+        ed.scroll_y = keep;
+        self.redraw();
+    }
+
+    /// The mouse moved over the editor text: restart the hover timer.
+    pub(super) fn hover_moved(&mut self, x: f32, y: f32) {
+        let over = self.editor_geom.is_some_and(|g| g.text.contains(x, y)) && self.mouse_buttons == 0;
+        let c = if over { self.editor_char_under(x, y) } else { None };
+        // Still over the same word: keep what is shown.
+        if let (Some(c), Some(h)) = (c, &self.hover) {
+            if c >= h.range.0 && c < h.range.1.max(h.range.0 + 1) {
+                return;
+            }
+        }
+        if self.hover.take().is_some() {
+            self.redraw();
+        }
+        self.hover_req = None;
+        self.hover_at = c.map(|c| (c, Instant::now(), false));
+    }
+
+    /// Char exactly under the mouse (None past the end of the line).
+    fn editor_char_under(&self, x: f32, y: f32) -> Option<usize> {
+        let g = self.editor_geom?;
+        let r = self.r.as_ref()?;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let ed = self.files.get(self.active_file)?;
+        let line = ed.scroll_y + ((y - g.text.y) / ch).floor().max(0.0) as usize;
+        if line >= ed.rope.len_lines() || x < g.x0 {
+            return None;
+        }
+        let dcol = ed.scroll_x + ((x - g.x0) / cw).floor() as usize;
+        let col = ed.col_for_display(line, dcol);
+        (col < ed.line_len(line) && ed.display_col(line, col + 1) > dcol).then(|| ed.line_start(line) + col)
+    }
+
+    /// Called from about_to_wait: ask for hover info once the mouse rested.
+    /// Returns when to check again.
+    pub(super) fn hover_tick(&mut self) -> Option<Instant> {
+        let (c, since, asked) = self.hover_at?;
+        let due = since + Duration::from_millis(450);
+        if asked {
+            return None;
+        }
+        if Instant::now() < due {
+            return Some(due);
+        }
+        self.hover_at = Some((c, since, true));
+        if !self.focused || self.completion.is_some() || self.quick.is_some() || self.menu.is_some() {
+            return None;
+        }
+        let ed = self.files.get(self.active_file)?;
+        let (line, col) = ed.line_col(c);
+        let word = ed.word_at(c);
+        let range = if word.1 > word.0 { word } else { (c, c + 1) };
+        // Problems under the mouse show right away, even with no server.
+        let diags: Vec<String> = ed
+            .diagnostics
+            .iter()
+            .filter(|d| (d.line, d.col) <= (line, col) && (line, col) < (d.end_line, d.end_col.max(d.col + 1)) || (d.line == line && d.end_line == line && d.col == d.end_col && d.col == col))
+            .map(|d| {
+                let kind = match d.severity { 1 => "error", 2 => "warning", 3 => "info", _ => "hint" };
+                format!("{kind}: {}", d.message)
+            })
+            .collect();
+        let path = ed.path.clone();
+        let pos = lsp_pos(ed, c, self.lsp.utf8(&path));
+        if !diags.is_empty() {
+            self.hover = Some(Hover { at: c, range, diags: diags.clone(), text: String::new() });
+            self.redraw();
+        }
+        if is_ident(ed.rope.char(c)) {
+            self.hover_req = self.lsp.hover(&path, pos);
+            if self.hover_req.is_some() && self.hover.is_none() {
+                self.hover_pending = Some(Hover { at: c, range, diags, text: String::new() });
+            }
+        }
+        None
+    }
+
+    pub(super) fn draw_hover(&mut self, r: &mut Renderer, l: &Layout) {
+        let (Some(h), Some(g)) = (&self.hover, self.editor_geom) else { return };
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (line, col) = ed.line_col(h.at);
+        if line < ed.scroll_y || line >= ed.scroll_y + g.rows {
+            return;
+        }
+        let max_w = ((r.width as f32 * 0.6 / cw) as usize).clamp(30, 90);
+        // (text, colour index: 1 red, 3 yellow, 0 normal)
+        let mut rows: Vec<(String, u8)> = Vec::new();
+        for d in &h.diags {
+            let c = if d.starts_with("error") { 1 } else if d.starts_with("warning") { 3 } else { 4 };
+            for w in wrap(d, max_w) {
+                rows.push((w, c));
+            }
+        }
+        if !h.diags.is_empty() && !h.text.is_empty() {
+            rows.push((String::new(), 0));
+        }
+        for t in h.text.lines() {
+            for w in wrap(t, max_w) {
+                rows.push((w, 0));
+            }
+        }
+        rows.truncate(18);
+        if rows.is_empty() {
+            return;
+        }
+        let w_cells = rows.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(10).min(max_w) + 2;
+        let w = w_cells as f32 * cw;
+        let pad = 6.0 * l.scale;
+        let hgt = rows.len() as f32 * ch + pad * 2.0;
+        let dcol = ed.display_col(line, col).saturating_sub(ed.scroll_x) as f32;
+        let line_y = g.text.y + (line - ed.scroll_y) as f32 * ch;
+        let mut y = line_y - hgt - 2.0 * l.scale;
+        if y < l.top {
+            y = line_y + ch + 2.0 * l.scale;
+        }
+        let x = (g.x0 + dcol * cw - cw).min(r.width as f32 - w - 4.0).max(4.0);
+        let radius = (6.0 * l.scale).round();
+        r.shadow(x, y + 2.0 * l.scale, w, hgt, radius, 8.0 * l.scale, [0.0, 0.0, 0.0, 0.45]);
+        r.rrect(x, y, w, hgt, radius, mix(th.sb_bg, th.sb_fg, 0.18));
+        r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, hgt - 2.0 * l.scale, radius - l.scale, th.sb_bg);
+        for (k, (t, c)) in rows.iter().enumerate() {
+            let color = if *c == 0 { th.sb_fg } else { th.ansi[*c as usize] };
+            r.text(x + cw, y + pad + k as f32 * ch, t, color, false, w_cells - 2);
+        }
+    }
+
+    /// Reload files changed on disk (polled once a second).
+    pub(super) fn check_files(&mut self) {
+        let mut changed = Vec::new();
+        for ed in &mut self.files {
+            if ed.reload_if_changed() {
+                ed.take_changed();
+                changed.push((ed.path.clone(), ed.text(), ed.version));
+            }
+        }
+        for (p, t, v) in &changed {
+            self.lsp.did_change(p, t, *v);
+        }
+        if !changed.is_empty() {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn sync_lsp(&mut self) {
+        let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        if ed.take_changed() {
+            let (p, t, v) = (ed.path.clone(), ed.text(), ed.version);
+            self.lsp.did_change(&p, &t, v);
+        }
+    }
+
+    fn keep_cursor_visible(&mut self) {
+        let (rows, cols) = self.editor_geom.map(|g| (g.rows, g.cols)).unwrap_or((20, 80));
+        if let Some(ed) = self.active_editor() {
+            ed.ensure_visible(rows, cols);
+        }
+    }
+
+    // -------------------------------------------------------- completion
+
+    fn word_items(&self, prefix: &str) -> Vec<CItem> {
+        if !self.cfg.editor.word_completion || prefix.chars().count() < 2 {
+            return Vec::new();
+        }
+        let mut words = std::collections::HashSet::new();
+        for f in &self.files {
+            f.words(&mut words);
+        }
+        words.remove(prefix);
+        words
+            .into_iter()
+            .filter(|w| fuzzy(w, prefix).is_some())
+            .take(400)
+            .map(|w| CItem { filter: w.clone(), sort: w.clone(), insert: w.clone(), label: w, detail: None, kind: 0, start: None })
+            .collect()
+    }
+
+    fn after_edit(&mut self, typed: Option<char>) {
+        self.keep_cursor_visible();
+        self.sync_lsp();
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        let path = ed.path.clone();
+        let (_, prefix) = ed.prefix();
+        let trigger = typed.filter(|c| !is_ident(*c) && self.lsp.is_trigger(&path, *c));
+        if typed.is_some_and(is_ident) || trigger.is_some() {
+            self.want_completion = true;
+            if self.completion.is_none() || trigger.is_some() {
+                let all = self.word_items(&prefix);
+                self.completion = Some(Completion { all, shown: Vec::new(), sel: 0, trigger: trigger.is_some() });
+            }
+            let ed = &self.files[self.active_file];
+            let utf8 = self.lsp.utf8(&path);
+            let pos = lsp_pos(ed, ed.cursor, utf8);
+            self.completion_req = self.lsp.completion(&path, pos, trigger);
+            self.refilter();
+        } else if typed.is_none() && self.completion.is_some() {
+            // Backspace: narrow/widen the list with the new prefix.
+            if prefix.is_empty() && !self.completion.as_ref().is_some_and(|c| c.trigger) {
+                self.close_completion();
+            } else {
+                self.refilter();
+            }
+        } else {
+            self.close_completion();
+        }
+    }
+
+    pub(super) fn close_completion(&mut self) {
+        self.completion = None;
+        self.want_completion = false;
+    }
+
+    fn refilter(&mut self) {
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        let (_, prefix) = ed.prefix();
+        let Some(c) = &mut self.completion else { return };
+        let mut scored: Vec<(i32, usize)> =
+            c.all.iter().enumerate().filter_map(|(i, it)| fuzzy(&it.filter, &prefix).map(|s| (s, i))).collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| c.all[a.1].sort.cmp(&c.all[b.1].sort)));
+        c.shown = scored.into_iter().map(|(_, i)| i).take(200).collect();
+        c.sel = c.sel.min(c.shown.len().saturating_sub(1));
+        // Nothing to show: hide. After a trigger character (`.`) keep waiting,
+        // invisibly, for the server's answer.
+        if !c.trigger && (c.shown.is_empty() || prefix.is_empty()) {
+            self.completion = None;
+        }
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(c) = self.completion.take() else { return };
+        self.want_completion = false;
+        let Some(&i) = c.shown.get(c.sel) else { return };
+        let item = c.all[i].clone();
+        let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        let (pstart, _) = ed.prefix();
+        let line = ed.line_of(ed.cursor);
+        let start = item.start.filter(|s| *s <= ed.cursor && ed.line_of(*s) == line).unwrap_or(pstart);
+        let cursor = ed.cursor;
+        ed.replace_range(start, cursor, &item.insert);
+        self.keep_cursor_visible();
+        self.sync_lsp();
+        self.redraw();
+    }
+
+    pub(super) fn on_lsp(&mut self, ev: LspEvent) {
+        match ev {
+            LspEvent::Completion { id, path, items, utf8 } => {
+                // Only the answer to the latest request (older ones are for a stale prefix).
+                if !self.want_completion || !self.editor_focused() || self.completion_req != Some(id) {
+                    return;
+                }
+                let Some(ed) = self.files.get(self.active_file).filter(|e| e.path == path) else { return };
+                let (_, prefix) = ed.prefix();
+                let mut all: Vec<CItem> = items
+                    .into_iter()
+                    .map(|it| CItem {
+                        start: it.range.map(|(s, _)| char_from_lsp(ed, s, utf8)),
+                        label: it.label,
+                        detail: it.detail,
+                        kind: it.kind,
+                        filter: it.filter,
+                        sort: it.sort,
+                        insert: it.insert,
+                    })
+                    .collect();
+                if all.is_empty() {
+                    all = self.word_items(&prefix);
+                }
+                let trigger = self.completion.as_ref().is_some_and(|c| c.trigger);
+                self.completion = Some(Completion { all, shown: Vec::new(), sel: 0, trigger });
+                self.refilter();
+                self.redraw();
+            }
+            LspEvent::Diagnostics { path, diags, utf8 } => {
+                let Some(ed) = self.files.iter_mut().find(|e| e.path == path) else { return };
+                let mut out = Vec::new();
+                for d in diags {
+                    let s = char_from_lsp(ed, d.start, utf8);
+                    let e = char_from_lsp(ed, d.end, utf8).max(s);
+                    let (line, col) = ed.line_col(s);
+                    let (end_line, end_col) = ed.line_col(e);
+                    out.push(editor::Diagnostic { line, col, end_line, end_col, severity: d.severity, message: d.message });
+                }
+                ed.diagnostics = out;
+                self.redraw();
+            }
+            LspEvent::Definition { id, target, utf8 } => {
+                if self.def_req != Some(id) {
+                    return;
+                }
+                self.def_req = None;
+                match target {
+                    Some((path, pos)) => self.jump_to(&path, pos, utf8),
+                    None => self.toast("no definition found"),
+                }
+            }
+            LspEvent::Hover { id, text } => {
+                if self.hover_req != Some(id) {
+                    return;
+                }
+                self.hover_req = None;
+                let Some(mut h) = self.hover_pending.take().or_else(|| self.hover.take()) else { return };
+                h.text = text;
+                if !h.text.is_empty() || !h.diags.is_empty() {
+                    self.hover = Some(h);
+                }
+                self.redraw();
+            }
+            LspEvent::Status(msg) => {
+                let mut msg = msg;
+                if msg.contains("Unknown binary 'rust-analyzer'") {
+                    msg = "rust-analyzer is not installed: run `rustup component add rust-analyzer`".into();
+                }
+                self.toast(msg)
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- keys
+
+    /// Keys while the editor has focus. Returns true if used.
+    pub(super) fn editor_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        let mods = self.mods;
+        let plain = !mods.super_key() && !mods.control_key() && !mods.alt_key() && !mods.shift_key();
+        if let Some(c) = &mut self.completion {
+            let n = c.shown.len().max(1);
+            match &ev.logical_key {
+                Key::Named(NamedKey::ArrowDown) if plain => {
+                    c.sel = (c.sel + 1) % n;
+                    self.redraw();
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowUp) if plain => {
+                    c.sel = (c.sel + n - 1) % n;
+                    self.redraw();
+                    return true;
+                }
+                Key::Named(NamedKey::Enter | NamedKey::Tab) if plain => {
+                    self.accept_completion();
+                    return true;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.close_completion();
+                    self.redraw();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.hover = None;
+        match &ev.logical_key {
+            Key::Named(NamedKey::F12) if !mods.super_key() => {
+                if let Some(c) = self.files.get(self.active_file).map(|e| e.cursor) {
+                    self.goto_definition(c);
+                }
+                return true;
+            }
+            Key::Named(NamedKey::Escape) if self.find.is_some() => {
+                self.close_find();
+                return true;
+            }
+            _ => {}
+        }
+        let Some(ed) = self.files.get_mut(self.active_file) else { return false };
+        match ed.key(ev, mods) {
+            Action::Ignored => false,
+            Action::Moved => {
+                self.close_completion();
+                self.keep_cursor_visible();
+                self.redraw();
+                true
+            }
+            Action::Changed { typed } => {
+                self.after_edit(typed);
+                self.redraw();
+                true
+            }
+        }
+    }
+
+    pub(super) fn editor_insert(&mut self, text: &str) {
+        if let Some(ed) = self.active_editor() {
+            ed.insert(text);
+        }
+        let typed = if text.chars().count() == 1 { text.chars().next() } else { None };
+        self.after_edit(typed);
+        self.redraw();
+    }
+
+    // -------------------------------------------------------------- mouse
+
+    pub(super) fn editor_char_at(&self, x: f32, y: f32) -> Option<usize> {
+        let g = self.editor_geom?;
+        let r = self.r.as_ref()?;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let ed = self.files.get(self.active_file)?;
+        let last = ed.rope.len_lines().saturating_sub(1);
+        let line = (ed.scroll_y as isize + ((y - g.text.y) / ch).floor() as isize).clamp(0, last as isize) as usize;
+        let dcol = (ed.scroll_x as f32 + ((x - g.x0) / cw).round()).max(0.0) as usize;
+        Some(ed.line_start(line) + ed.col_for_display(line, dcol))
+    }
+
+    pub(super) fn editor_press(&mut self, x: f32, y: f32) {
+        self.focus_editor = true;
+        if let Some(f) = &mut self.find {
+            f.focus = 2;
+        }
+        self.close_completion();
+        let Some(c) = self.editor_char_at(x, y) else { return };
+        let count = match self.editor_click {
+            Some((t, p, n)) if t.elapsed() < Duration::from_millis(400) && p.abs_diff(c) <= 1 => n % 3 + 1,
+            _ => 1,
+        };
+        self.editor_click = Some((Instant::now(), c, count));
+        self.hover = None;
+        if self.mods.super_key() {
+            if let Some(ed) = self.active_editor() {
+                ed.set_cursor(c, false);
+            }
+            self.goto_definition(c);
+            self.redraw();
+            return;
+        }
+        let shift = self.mods.shift_key();
+        let Some(ed) = self.active_editor() else { return };
+        match count {
+            2 => {
+                let (s, e) = ed.word_at(c);
+                ed.anchor = Some(s);
+                ed.cursor = e;
+            }
+            3 => {
+                let line = ed.line_of(c);
+                ed.anchor = Some(ed.line_start(line));
+                ed.cursor = ed.line_start(line + 1).max(ed.line_end(line));
+            }
+            _ => {
+                ed.set_cursor(c, shift);
+                self.editor_selecting = true;
+            }
+        }
+        self.redraw();
+    }
+
+    pub(super) fn editor_drag(&mut self, x: f32, y: f32) {
+        let Some(c) = self.editor_char_at(x, y) else { return };
+        if let Some(ed) = self.active_editor() {
+            ed.set_cursor(c, true);
+        }
+        self.keep_cursor_visible();
+        self.redraw();
+    }
+
+    pub(super) fn editor_scroll(&mut self, lines: i32, horizontal: bool) {
+        self.hover = None;
+        self.hover_at = None;
+        let Some(ed) = self.active_editor() else { return };
+        if horizontal {
+            ed.scroll_x = (ed.scroll_x as i32 - lines * 4).max(0) as usize;
+        } else {
+            let last = ed.rope.len_lines().saturating_sub(1) as i32;
+            ed.scroll_y = (ed.scroll_y as i32 - lines).clamp(0, last) as usize;
+        }
+        self.redraw();
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    pub(super) fn draw_editor(&mut self, r: &mut Renderer, l: &Layout) {
+        let (Some(area), Some(div)) = (l.editor, l.divider) else {
+            self.editor_geom = None;
+            return;
+        };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (bg, fg, sb_bg, muted, accent) = (th.bg, th.fg, th.sb_bg, th.sb_muted, th.accent);
+        let (mx, my) = self.mouse;
+        let focused = self.editor_focused() && self.focused;
+        r.rect(area.x, area.y, area.w, area.h, bg);
+
+        // ---- tab bar
+        let tb = (ch * 1.8).round();
+        r.rect(area.x, area.y, area.w, tb, sb_bg);
+        r.rect(area.x, area.y + tb - l.scale, area.w, l.scale.max(1.0), mix(sb_bg, fg, 0.1));
+        let ic = self.icons(r);
+        let mut x = area.x;
+        let ty = area.y + ((tb - ch) / 2.0).round();
+        let names: Vec<(String, bool)> = self.files.iter().map(|f| (f.name(), f.dirty)).collect();
+        for (i, (name, dirty)) in names.iter().enumerate() {
+            let label_cells = name.chars().count().min(24);
+            let w = (label_cells as f32 + 6.0) * cw;
+            if x + w > area.x + area.w {
+                break;
+            }
+            let rect = Rect { x, y: area.y, w, h: tb - l.scale };
+            let active = i == self.active_file;
+            let hover = rect.contains(mx, my);
+            if active {
+                r.rect(rect.x, rect.y, rect.w, tb, bg);
+                if focused {
+                    r.rect(rect.x, rect.y, rect.w, (2.0 * l.scale).round(), accent);
+                }
+            } else if hover {
+                r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, fg, 0.05));
+            }
+            let (glyph, color) = ic.file(name);
+            let icon_color = color.map(parse_color).unwrap_or(muted);
+            r.text(x + cw, ty, glyph, icon_color, false, 1);
+            let name_color = if active { fg } else { muted };
+            r.text(x + cw * 3.0, ty, name, name_color, false, label_cells);
+            let close = Rect { x: x + w - cw * 2.4, y: area.y + (tb - ch) / 2.0, w: cw * 1.8, h: ch };
+            let over = close.contains(mx, my);
+            if over {
+                r.rrect(close.x, close.y, close.w, close.h, (4.0 * l.scale).round(), mix(sb_bg, fg, 0.12));
+            }
+            if *dirty && !over {
+                r.text(close.x + (close.w - cw) / 2.0, ty, "●", fg, false, 1);
+            } else if hover || active {
+                r.text(close.x + (close.w - cw) / 2.0, ty, "×", if over { fg } else { muted }, false, 1);
+            }
+            self.hits.push((rect, Hit::FileTab(i)));
+            self.hits.push((close, Hit::FileTabClose(i)));
+            // Separator between inactive tabs.
+            r.rect(x + w - l.scale, area.y + tb * 0.25, l.scale.max(1.0), tb * 0.5, mix(sb_bg, fg, 0.1));
+            x += w;
+        }
+
+        // ---- footer (status of the file)
+        let fh = (ch * 1.35).round();
+        let footer = Rect { x: area.x, y: area.y + area.h - fh, w: area.w, h: fh };
+        // ---- find bar
+        let fb = self.find_bar_height(ch);
+        if fb > 0.0 {
+            self.find_refresh();
+            self.draw_find(r, l, area.x, area.y + tb, area.w);
+        }
+        let marks: Vec<(usize, usize)> = self.find.as_ref().map(|f| f.matches.clone()).unwrap_or_default();
+        let th = &self.theme;
+        // ---- text
+        let top = tb + fb;
+        let text = Rect { x: area.x, y: area.y + top + ch * 0.25, w: area.w, h: (footer.y - area.y - top - ch * 0.25).max(ch) };
+        let rows = (text.h / ch).floor().max(1.0) as usize;
+        let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        let digits = ed.rope.len_lines().to_string().len().max(3);
+        let gutter = (digits as f32 + 3.0) * cw;
+        let x0 = text.x + gutter;
+        let cols = ((text.w - gutter - cw) / cw).floor().max(4.0) as usize;
+        ed.page = rows;
+        self.editor_geom = Some(EditorGeom { text, x0, rows, cols });
+        let ed = self.files.get_mut(self.active_file).unwrap();
+        let (cur_line, cur_col) = ed.line_col(ed.cursor);
+        let sel = ed.selection();
+        let default_fg = ed.hl.foreground().unwrap_or(fg);
+        let sel_color = th.selection;
+        let line_hl = mix(bg, fg, 0.045);
+        let red = th.ansi[1];
+        let yellow = th.ansi[3];
+        let blue = th.ansi[4];
+        let n_lines = ed.rope.len_lines();
+        ed.scroll_y = ed.scroll_y.min(n_lines.saturating_sub(1));
+        // An agent's proposed change is drawn instead of the text (agent.rs).
+        let reviewing = self.reviews.iter().any(|rv| rv.path == ed.path);
+        let rows_drawn = if reviewing { 0 } else { rows };
+        for k in 0..rows_drawn {
+            let line = ed.scroll_y + k;
+            if line >= n_lines || (line == n_lines - 1 && ed.line_len(line) == 0 && line > 0 && line != cur_line) {
+                break;
+            }
+            let y = text.y + k as f32 * ch;
+            if line == cur_line && sel.is_none() {
+                r.rect(text.x, y, text.w, ch, line_hl);
+            }
+            // Line number (+ diagnostic marker).
+            let num = (line + 1).to_string();
+            let nc = if line == cur_line { fg } else { muted };
+            r.text(text.x + (digits - num.len() + 1) as f32 * cw, y, &num, nc, false, num.len());
+            let worst = ed.diagnostics.iter().filter(|d| d.line <= line && d.end_line >= line).map(|d| d.severity).min();
+            if let Some(sev) = worst {
+                let c = match sev { 1 => red, 2 => yellow, _ => blue };
+                r.rrect(text.x + cw * 0.3, y + ch * 0.3, cw * 0.5, ch * 0.4, cw * 0.25, c);
+            }
+            let ls = ed.line_start(line);
+            let len = ed.line_len(line);
+            // Selection.
+            if let Some((s, e)) = sel {
+                let le = ls + len;
+                if s <= le && e > ls || (s <= ls && e > ls) {
+                    let a = s.max(ls) - ls;
+                    let b = e.min(le + 1).saturating_sub(ls);
+                    let da = ed.display_col(line, a) as f32 - ed.scroll_x as f32;
+                    let mut db = ed.display_col(line, b.min(len)) as f32 - ed.scroll_x as f32;
+                    if e > le {
+                        db += 1.0; // selected line break
+                    }
+                    let (da, db) = (da.max(0.0), db.min(cols as f32));
+                    if db > da {
+                        r.rect(x0 + da * cw, y, (db - da) * cw, ch, sel_color);
+                    }
+                }
+            }
+            // Find matches.
+            let le = ls + len;
+            let mut mi = marks.partition_point(|m| m.1 <= ls);
+            while let Some(&(s, e)) = marks.get(mi) {
+                if s > le {
+                    break;
+                }
+                let a = ed.display_col(line, s.max(ls) - ls) as f32 - ed.scroll_x as f32;
+                let b = ed.display_col(line, e.min(le) - ls) as f32 - ed.scroll_x as f32;
+                let (a, b) = (a.max(0.0), b.min(cols as f32));
+                if b > a {
+                    r.rrect(x0 + a * cw, y, (b - a) * cw, ch, (2.0 * l.scale).round(), with_alpha(yellow, 0.28));
+                }
+                mi += 1;
+            }
+            // Text, coloured by syntax spans.
+            let spans = ed.hl.line(&ed.rope, line).to_vec();
+            let mut d = 0usize; // display column
+            let mut run = String::new();
+            let mut run_x = 0usize;
+            let mut style: Option<(Rgba, bool)> = None;
+            let mut si = 0;
+            let flush = |r: &mut Renderer, run: &mut String, run_x: usize, style: Option<(Rgba, bool)>| {
+                if !run.is_empty() {
+                    let (c, b) = style.unwrap_or((default_fg, false));
+                    let start = run_x.saturating_sub(ed.scroll_x);
+                    r.text(x0 + start as f32 * cw, y, run, c, b, cols.saturating_sub(start));
+                    run.clear();
+                }
+            };
+            for (i, c) in ed.rope.line(line).chars().take(len).enumerate() {
+                while si < spans.len() && spans[si].end <= i {
+                    si += 1;
+                }
+                let st = spans.get(si).filter(|s| s.start <= i).map(|s| (s.color, s.bold)).unwrap_or((default_fg, false));
+                let w = if c == '\t' { ed.tab_width - d % ed.tab_width } else { char_width(c).max(1) };
+                if d + w <= ed.scroll_x {
+                    d += w;
+                    continue;
+                }
+                if d >= ed.scroll_x + cols {
+                    break;
+                }
+                if style != Some(st) {
+                    flush(r, &mut run, run_x, style);
+                    style = Some(st);
+                    run_x = d.max(ed.scroll_x);
+                }
+                if c == '\t' {
+                    for _ in 0..w {
+                        run.push(' ');
+                    }
+                } else {
+                    run.push(c);
+                }
+                d += w;
+            }
+            flush(r, &mut run, run_x, style);
+            // Diagnostic underlines.
+            for diag in ed.diagnostics.iter().filter(|dg| dg.line <= line && dg.end_line >= line) {
+                let a = if diag.line == line { diag.col } else { 0 };
+                let mut b = if diag.end_line == line { diag.end_col } else { len };
+                if b <= a {
+                    b = (a + 1).min(len.max(a + 1));
+                }
+                let da = ed.display_col(line, a).saturating_sub(ed.scroll_x) as f32;
+                let db = (ed.display_col(line, b.min(len)).max(ed.display_col(line, a) + 1)).saturating_sub(ed.scroll_x) as f32;
+                let c = match diag.severity { 1 => red, 2 => yellow, _ => blue };
+                r.rect_top(x0 + da * cw, y + ch - (2.0 * l.scale).round(), (db - da).max(1.0) * cw, (1.5 * l.scale).round().max(1.0), c);
+            }
+        }
+        // Cursor.
+        if !reviewing && cur_line >= ed.scroll_y && cur_line < ed.scroll_y + rows {
+            let dc = ed.display_col(cur_line, cur_col) as f32 - ed.scroll_x as f32;
+            if dc >= 0.0 && (dc as usize) <= cols {
+                let y = text.y + (cur_line - ed.scroll_y) as f32 * ch;
+                let c = if focused { th.cursor } else { with_alpha(muted, 0.6) };
+                r.rect_top(x0 + dc * cw, y, (2.0 * l.scale).round(), ch, c);
+            }
+        }
+        // Footer: position, language, server, diagnostic under the cursor.
+        r.rect(footer.x, footer.y, footer.w, footer.h, sb_bg);
+        let fy = footer.y + ((fh - ch) / 2.0).round();
+        let lang = ed.hl.syntax_name().to_string();
+        let path = ed.path.clone();
+        let msg = ed
+            .diagnostics
+            .iter()
+            .filter(|d| d.line <= cur_line && d.end_line >= cur_line)
+            .min_by_key(|d| d.severity)
+            .map(|d| (d.severity, d.message.lines().next().unwrap_or("").to_string()));
+        let pos = format!("Ln {}, Col {}", cur_line + 1, ed.display_col(cur_line, cur_col) + 1);
+        let server = self.lsp.server_name(&path);
+        let alive = server.is_some();
+        let mut fx = footer.x + cw;
+        let total = (footer.w / cw) as usize;
+        let used = r.text(fx, fy, &pos, muted, false, 20);
+        fx += (used + 3) as f32 * cw;
+        let used = r.text(fx, fy, &lang, muted, false, 20);
+        fx += (used + 3) as f32 * cw;
+        let srv = match server {
+            Some(s) => format!("● {s}"),
+            None => "○ no language server".into(),
+        };
+        let used = r.text(fx, fy, &srv, if alive { th.ansi[2] } else { muted }, false, 28);
+        fx += (used + 3) as f32 * cw;
+        if let Some((sev, m)) = msg {
+            let c = match sev { 1 => red, 2 => yellow, _ => blue };
+            let room = total.saturating_sub(((fx - footer.x) / cw) as usize + 1);
+            r.text(fx, fy, &m, c, false, room);
+        }
+        // Divider to the terminal (drag to resize).
+        let hover = div.contains(mx, my) || self.split_drag;
+        r.rect(div.x, div.y, div.w, div.h, sb_bg);
+        let lc = if hover { accent } else { mix(sb_bg, fg, 0.15) };
+        r.rect(div.x, div.y + (div.h / 2.0).floor(), div.w, l.scale.max(1.0), lc);
+        self.hits.push((div, Hit::Divider));
+    }
+
+    pub(super) fn draw_completion(&mut self, r: &mut Renderer, l: &Layout) {
+        let (Some(c), Some(g)) = (&self.completion, self.editor_geom) else { return };
+        if !self.editor_focused() || c.shown.is_empty() {
+            return;
+        }
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (pstart, _) = ed.prefix();
+        let (line, col) = ed.line_col(pstart);
+        if line < ed.scroll_y || line >= ed.scroll_y + g.rows {
+            return;
+        }
+        let max_rows = 10usize;
+        let first = c.sel.saturating_sub(max_rows - 1);
+        let visible: Vec<usize> = c.shown.iter().skip(first).take(max_rows).copied().collect();
+        let label_w = visible.iter().map(|&i| c.all[i].label.chars().count()).max().unwrap_or(4).clamp(8, 40);
+        let detail_w = visible
+            .iter()
+            .filter_map(|&i| c.all[i].detail.as_ref().map(|d| d.chars().count()))
+            .max()
+            .unwrap_or(0)
+            .min(30);
+        let cols = 3 + label_w + if detail_w > 0 { detail_w + 2 } else { 0 } + 1;
+        let w = cols as f32 * cw;
+        let row_h = (ch * 1.15).round();
+        let h = row_h * visible.len() as f32 + 8.0 * l.scale;
+        let dcol = ed.display_col(line, col).saturating_sub(ed.scroll_x) as f32;
+        let mut x = g.x0 + dcol * cw - 3.0 * cw;
+        let line_y = g.text.y + (line - ed.scroll_y) as f32 * ch;
+        let mut y = line_y + ch + 2.0 * l.scale;
+        if y + h > r.height as f32 - 4.0 {
+            y = line_y - h - 2.0 * l.scale;
+        }
+        x = x.min(r.width as f32 - w - 4.0).max(4.0);
+        let radius = (6.0 * l.scale).round();
+        r.shadow(x, y + 2.0 * l.scale, w, h, radius, 8.0 * l.scale, [0.0, 0.0, 0.0, 0.45]);
+        r.rrect(x, y, w, h, radius, mix(th.sb_bg, th.sb_fg, 0.18));
+        r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, th.sb_bg);
+        for (k, &i) in visible.iter().enumerate() {
+            let it = &c.all[i];
+            let ry = y + 4.0 * l.scale + k as f32 * row_h;
+            let selected = first + k == c.sel;
+            let rect = Rect { x: x + 3.0 * l.scale, y: ry, w: w - 6.0 * l.scale, h: row_h };
+            if selected {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, (4.0 * l.scale).round(), th.sb_active);
+            }
+            let ty = ry + ((row_h - ch) / 2.0).round();
+            let (badge, ci) = kind_badge(it.kind);
+            let bc = if ci == 8 { th.sb_muted } else { th.ansi[ci] };
+            r.text(x + cw, ty, badge, bc, true, 1);
+            r.text(x + 3.0 * cw, ty, &it.label, if selected { th.fg } else { th.sb_fg }, selected, label_w);
+            if let (Some(d), true) = (&it.detail, detail_w > 0) {
+                let n = d.chars().count().min(detail_w);
+                r.text(x + (cols - 1 - n) as f32 * cw, ty, d, th.sb_muted, false, n);
+            }
+            self.hits.push((rect, Hit::CompletionItem(first + k)));
+        }
+    }
+
+    pub(super) fn click_completion(&mut self, i: usize) {
+        if let Some(c) = &mut self.completion {
+            c.sel = i;
+        }
+        self.accept_completion();
+    }
+
+    // --------------------------------------------------------- quick open
+
+    pub(super) fn open_quick(&mut self) {
+        let root = self
+            .tree
+            .root
+            .clone()
+            .or_else(|| self.files.get(self.active_file).and_then(|f| f.path.parent().map(Path::to_path_buf)))
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| "/".into()));
+        let mut files = Vec::new();
+        let mut stack = vec![root.clone()];
+        const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache", "Library"];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    if !SKIP.contains(&name.as_str()) && !(name.starts_with('.') && name != ".github") {
+                        stack.push(e.path());
+                    }
+                } else if ft.is_file() {
+                    if let Ok(rel) = e.path().strip_prefix(&root) {
+                        files.push(rel.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            if files.len() > 30_000 {
+                break;
+            }
+        }
+        files.sort();
+        self.quick = Some(QuickOpen { query: TextField::default(), root, files, sel: 0 });
+        self.redraw();
+    }
+
+    fn quick_matches(&self) -> Vec<String> {
+        let Some(q) = &self.quick else { return vec![] };
+        let query = q.query.text();
+        let mut scored: Vec<(i32, &String)> = q
+            .files
+            .iter()
+            .filter_map(|f| {
+                let base = f.rsplit('/').next().unwrap_or(f);
+                let s = fuzzy(base, &query).map(|s| s + 200).or_else(|| fuzzy(f, &query))?;
+                Some((s, f))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        scored.into_iter().take(200).map(|(_, f)| f.clone()).collect()
+    }
+
+    pub(super) fn quick_key(&mut self, ev: &winit::event::KeyEvent) {
+        let n = self.quick_matches().len();
+        let Some(q) = &mut self.quick else { return };
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => self.quick = None,
+            Key::Named(NamedKey::ArrowDown) => q.sel = (q.sel + 1).min(n.saturating_sub(1)),
+            Key::Named(NamedKey::ArrowUp) => q.sel = q.sel.saturating_sub(1),
+            Key::Named(NamedKey::Enter) => self.quick_open_selected(None),
+            _ => {}
+        }
+        self.redraw();
+    }
+
+    pub(super) fn quick_open_selected(&mut self, i: Option<usize>) {
+        let matches = self.quick_matches();
+        let Some(q) = self.quick.take() else { return };
+        if let Some(f) = matches.get(i.unwrap_or(q.sel)) {
+            self.open_file(&q.root.join(f));
+        }
+        self.redraw();
+    }
+
+    pub(super) fn quick_query_changed(&mut self) {
+        if let Some(q) = &mut self.quick {
+            q.sel = 0;
+        }
+    }
+
+    pub(super) fn draw_quick(&mut self, r: &mut Renderer, l: &Layout) {
+        if self.quick.is_none() {
+            return;
+        }
+        let matches = self.quick_matches();
+        let q = self.quick.as_ref().unwrap();
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let w = (r.width as f32 * 0.6).clamp(cw * 40.0, cw * 100.0);
+        let cols = (w / cw) as usize - 2;
+        let shown = 14usize;
+        let x = (r.width as f32 - w) / 2.0;
+        let y = l.top + ch * 2.0;
+        let row_h = (ch * 1.3).round();
+        let h = ch * 2.6 + row_h * shown.min(matches.len().max(1)) as f32 + ch * 0.5;
+        let radius = (8.0 * l.scale).round();
+        r.shadow(x, y + 2.0 * l.scale, w, h, radius, 10.0 * l.scale, [0.0, 0.0, 0.0, 0.5]);
+        r.rrect(x, y, w, h, radius, mix(th.sb_bg, th.sb_fg, 0.2));
+        r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, th.sb_bg);
+        let x0 = x + cw;
+        let ty = y + ch * 0.6;
+        let used = r.text(x0, ty, "Open ", th.sb_fg, true, cols);
+        q.query.draw(r, x0 + used as f32 * cw, ty, cols.saturating_sub(used + 2), th.accent, th.accent, false);
+        let mut ry = y + ch * 2.1;
+        if matches.is_empty() {
+            r.text(x0, ry, if q.files.is_empty() { "no files" } else { "no matches" }, th.sb_muted, false, cols);
+        }
+        let first = q.sel.saturating_sub(shown - 1);
+        let ic = self.icons(r);
+        let mut hits = Vec::new();
+        for (k, f) in matches.iter().enumerate().skip(first).take(shown) {
+            let rect = Rect { x: x + 4.0 * l.scale, y: ry, w: w - 8.0 * l.scale, h: row_h };
+            if k == q.sel {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), th.sb_active);
+            }
+            let ty = ry + ((row_h - ch) / 2.0).round();
+            let (base, dir) = match f.rsplit_once('/') {
+                Some((d, b)) => (b, d),
+                None => (f.as_str(), ""),
+            };
+            let (glyph, color) = ic.file(base);
+            r.text(x0, ty, glyph, color.map(parse_color).unwrap_or(th.sb_muted), false, 1);
+            let used = r.text(x0 + 2.0 * cw, ty, base, th.sb_fg, k == q.sel, cols - 4);
+            r.text(x0 + (used + 4) as f32 * cw, ty, dir, th.sb_muted, false, cols.saturating_sub(used + 6));
+            hits.push((rect, Hit::Quick(k)));
+            ry += row_h;
+        }
+        self.hits.extend(hits);
+    }
+}

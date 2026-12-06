@@ -1,0 +1,40 @@
+[package]
+name = "wicterm"
+version = "0.1.0"
+edition = "2024"
+description = "GPU-accelerated terminal for macOS with persistent sessions"
+license = "MIT"
+
+[dependencies]
+alacritty_terminal = "0.26"
+wgpu = "30"
+winit = "0.30.13"
+cosmic-text = "0.19"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+toml = "0.9"
+serde_json = { version = "1", features = ["preserve_order"] }
+dirs = "6"
+arboard = "3"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"
+ropey = "1"
+syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+rfd = "0.18.0"
+similar = "3.2.1"
+notify = "8"
+tiny-skia = "0.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", features = ["NSData"] }

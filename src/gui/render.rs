@@ -1,0 +1,450 @@
+//! wgpu renderer: one instanced pipeline drawing rects and glyphs.
+
+use super::glyphs::{ATLAS_SIZE, Glyphs, STYLE_BOLD, STYLE_ITALIC};
+use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
+use winit::window::Window;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Inst {
+    pos: [f32; 2],
+    size: [f32; 2],
+    uv: [f32; 4],
+    color: [f32; 4],
+    kind: u32,
+    shape: [f32; 2],
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    screen: [f32; 2],
+    atlas: [f32; 2],
+}
+
+pub type Rgba = [f32; 4];
+
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform_buf: wgpu::Buffer,
+    atlas: wgpu::Texture,
+    inst_buf: wgpu::Buffer,
+    inst_cap: usize,
+    /// Background layer (rects) is drawn before text layer so glyphs overlap correctly.
+    bg: Vec<Inst>,
+    fg: Vec<Inst>,
+    overlay: Vec<Inst>,
+    pub layer: Layer,
+    pub glyphs: Glyphs,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Base,
+    Overlay,
+}
+
+impl Renderer {
+    pub fn new(window: Arc<Window>, glyphs: Glyphs) -> anyhow::Result<Self> {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance.create_surface(window)?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))?;
+        log::info!("GPU: {:?}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("wicterm"),
+            ..Default::default()
+        }))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        // Non-sRGB target: theme hex colours are used as-is, like other terminals.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let alpha_mode = caps.alpha_modes[0];
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wicterm shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("atlas"),
+            size: wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let attrs = wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Float32x2
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Inst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let inst_cap = 16 * 1024;
+        let inst_buf = make_inst_buf(&device, inst_cap);
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            bind_group,
+            uniform_buf,
+            atlas,
+            inst_buf,
+            inst_cap,
+            bg: Vec::new(),
+            fg: Vec::new(),
+            overlay: Vec::new(),
+            layer: Layer::Base,
+            glyphs,
+            width: size.width.max(1),
+            height: size.height.max(1),
+        })
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.width = w.max(1);
+        self.height = h.max(1);
+        self.config.width = self.width;
+        self.config.height = self.height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn push(&mut self, bg: bool, i: Inst) {
+        match (self.layer, bg) {
+            (Layer::Overlay, _) => self.overlay.push(i),
+            (Layer::Base, true) => self.bg.push(i),
+            (Layer::Base, false) => self.fg.push(i),
+        }
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        self.push(true, Inst { pos: [x, y], size: [w, h], uv: [0.0; 4], color, kind: 0, shape: [0.0; 2], _pad: 0 });
+    }
+
+    /// Rounded rectangle (background layer).
+    pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let shape = [radius.max(0.01), 0.0];
+        self.push(true, Inst { pos: [x, y], size: [w, h], uv: [0.0; 4], color, kind: 0, shape, _pad: 0 });
+    }
+
+    /// Soft drop shadow for a rounded rect at (x, y, w, h).
+    pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, soft: f32, color: Rgba) {
+        let inst = Inst {
+            pos: [x - soft, y - soft],
+            size: [w + 2.0 * soft, h + 2.0 * soft],
+            uv: [0.0; 4],
+            color,
+            kind: 0,
+            shape: [radius.max(0.01), soft],
+            _pad: 0,
+        };
+        self.push(true, inst);
+    }
+
+    /// Rect drawn above text (cursor, underline).
+    pub fn rect_top(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.push(false, Inst { pos: [x, y], size: [w, h], uv: [0.0; 4], color, kind: 0, shape: [0.0; 2], _pad: 0 });
+    }
+
+    /// Draw one character (or grapheme cluster) whose cell's top-left is at (x, y).
+    pub fn cell_glyph(&mut self, x: f32, y: f32, text: &str, bold: bool, italic: bool, color: Rgba) {
+        let mut style = 0;
+        if bold {
+            style |= STYLE_BOLD;
+        }
+        if italic {
+            style |= STYLE_ITALIC;
+        }
+        let mut chars = text.chars();
+        let pieces = match (chars.next(), chars.next()) {
+            (Some(c), None) => {
+                if c == ' ' {
+                    return;
+                }
+                self.glyphs.get_char(c, style)
+            }
+            (Some(_), Some(_)) => self.glyphs.get_cluster(text, style),
+            _ => return,
+        };
+        let base = y + self.glyphs.baseline;
+        for p in pieces {
+            self.push(
+                false,
+                Inst {
+                    pos: [x + p.dx, base + p.dy],
+                    size: [p.w, p.h],
+                    uv: [p.uv[0], p.uv[1], p.w, p.h],
+                    color,
+                    kind: if p.color { 2 } else { 1 },
+                    shape: [0.0; 2], _pad: 0,
+                },
+            );
+        }
+    }
+
+    /// Draw a string on the cell grid starting at (x, y); stops after `max_cells`.
+    /// Returns the number of cells used.
+    pub fn text(&mut self, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_cells: usize) -> usize {
+        let cw = self.glyphs.cell_w;
+        let mut n = 0;
+        let mut buf = [0u8; 4];
+        for c in s.chars() {
+            if n >= max_cells {
+                break;
+            }
+            let w = char_width(c);
+            if w == 0 {
+                continue;
+            }
+            if n + w > max_cells {
+                break;
+            }
+            self.cell_glyph(x + n as f32 * cw, y, c.encode_utf8(&mut buf), bold, false, color);
+            n += w;
+        }
+        n
+    }
+
+    pub fn render(&mut self, clear: Rgba) {
+        // Upload freshly rasterised glyphs.
+        for up in self.glyphs.uploads.drain(..) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: up.x, y: up.y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &up.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(up.w * 4),
+                    rows_per_image: Some(up.h),
+                },
+                wgpu::Extent3d { width: up.w, height: up.h, depth_or_array_layers: 1 },
+            );
+        }
+        let mut all = std::mem::take(&mut self.bg);
+        all.append(&mut self.fg);
+        all.append(&mut self.overlay);
+        if all.len() > self.inst_cap {
+            self.inst_cap = all.len().next_power_of_two();
+            self.inst_buf = make_inst_buf(&self.device, self.inst_cap);
+        }
+        self.queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(&all));
+        let u = Uniforms {
+            screen: [self.width as f32, self.height as f32],
+            atlas: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
+        };
+        self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear[0] as f64,
+                            g: clear[1] as f64,
+                            b: clear[2] as f64,
+                            a: clear[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.inst_buf.slice(..));
+            pass.draw(0..6, 0..all.len() as u32);
+        }
+        self.queue.submit([enc.finish()]);
+        self.queue.present(frame);
+        // Keep the allocation for next frame.
+        all.clear();
+        self.bg = all;
+    }
+}
+
+fn make_inst_buf(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: (cap * std::mem::size_of::<Inst>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Rough East-Asian-width check used for UI text (sidebar).
+pub fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if u < 0x300 {
+        return 1;
+    }
+    if (0x300..0x370).contains(&u) || (0x200b..=0x200f).contains(&u) || (0xfe00..=0xfe0f).contains(&u) {
+        return 0;
+    }
+    let wide = (0x1100..=0x115f).contains(&u)
+        || (0x2e80..=0xa4cf).contains(&u)
+        || (0xac00..=0xd7a3).contains(&u)
+        || (0xf900..=0xfaff).contains(&u)
+        || (0xfe30..=0xfe4f).contains(&u)
+        || (0xff00..=0xff60).contains(&u)
+        || (0xffe0..=0xffe6).contains(&u)
+        || (0x1f300..=0x1faff).contains(&u)
+        || (0x20000..=0x3fffd).contains(&u);
+    if wide { 2 } else { 1 }
+}

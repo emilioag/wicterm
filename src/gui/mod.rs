@@ -1,0 +1,3168 @@
+//! GUI client: window, sidebar (tabs + file tree), sessions overlay, terminal view.
+
+mod filetree;
+mod edit;
+mod agent;
+mod git;
+mod watch;
+mod editor;
+mod find;
+mod highlight;
+mod lsp;
+mod workspace;
+mod glyphs;
+mod icons;
+mod input;
+mod render;
+mod textfield;
+
+use crate::Target;
+use crate::client;
+use crate::config::{self, Config, SidebarPanel, SidebarPosition, parse_color};
+use crate::proto::{
+    self, BlockId, BlockInfo, ClientMsg, Frame, HistoryEntry, ServerMsg, SessionInfo, TabId, TabInfo, WColor,
+    flags, mode,
+};
+use filetree::{FileTree, shell_quote, tilde};
+use glyphs::Glyphs;
+use render::{Layer, Renderer, Rgba, char_width};
+use textfield::{Outcome, TextField};
+use std::collections::HashMap;
+use std::io::BufWriter;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Window, WindowId};
+
+pub enum UserEvent {
+    Server(ServerMsg),
+    Disconnected,
+    Lsp(lsp::LspEvent),
+    /// A request from a coding agent (see agent.rs).
+    Agent(agent::AgentReq),
+    /// A file under the watched project changed (watch.rs).
+    FileChanged(PathBuf),
+    /// Repository state for the git panel.
+    Git(Box<git::Snapshot>),
+    /// A git command started from the panel finished.
+    GitDone(git::Done),
+}
+
+pub fn run(target: Target) -> anyhow::Result<()> {
+    use winit::platform::macos::EventLoopBuilderExtMacOS;
+    // No default app menu: its "Quit ⌘Q" would end the process without
+    // asking about unsaved files. ⌘Q goes through the `quit` binding instead.
+    let event_loop = EventLoop::<UserEvent>::with_user_event().with_default_menu(false).build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(target, proxy);
+    event_loop.run_app(&mut app)?;
+    if let Some(e) = app.fatal.take() {
+        anyhow::bail!(e);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Theme {
+    fg: Rgba,
+    bg: Rgba,
+    cursor: Rgba,
+    selection: Rgba,
+    sb_bg: Rgba,
+    sb_fg: Rgba,
+    sb_active: Rgba,
+    sb_muted: Rgba,
+    accent: Rgba,
+    ansi: [Rgba; 16],
+}
+
+impl Theme {
+    fn from(c: &config::ColorsConfig) -> Self {
+        let mut ansi = [[0.0; 4]; 16];
+        for i in 0..8 {
+            ansi[i] = parse_color(&c.normal[i]);
+            ansi[i + 8] = parse_color(&c.bright[i]);
+        }
+        Self {
+            fg: parse_color(&c.foreground),
+            bg: parse_color(&c.background),
+            cursor: parse_color(&c.cursor),
+            selection: parse_color(&c.selection),
+            sb_bg: parse_color(&c.sidebar_background),
+            sb_fg: parse_color(&c.sidebar_foreground),
+            sb_active: parse_color(&c.sidebar_active),
+            sb_muted: parse_color(&c.sidebar_muted),
+            accent: parse_color(&c.accent),
+            ansi,
+        }
+    }
+}
+
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1.0]
+}
+
+fn with_alpha(c: Rgba, a: f32) -> Rgba {
+    [c[0], c[1], c[2], a]
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Hit {
+    Tab(TabId),
+    CloseTab(TabId),
+    Dir(PathBuf),
+    File(PathBuf),
+    FilesHeader,
+    Overlay(usize),
+    Block(BlockId),
+    HistItem(usize),
+    Panel(SidebarPanel),
+    Settings,
+    /// Fold/unfold a session group in the tab list.
+    SessionToggle(proto::SessionId),
+    /// "+" on a session group: new tab in that session.
+    SessionNewTab(proto::SessionId),
+    /// A tab of a session other than the attached one.
+    RemoteTab(proto::SessionId, TabId),
+    NewSession,
+    /// Item of the right-click menu.
+    MenuItem(MenuAction),
+    /// Click outside the open menu.
+    MenuDismiss,
+    FileTab(usize),
+    FileTabClose(usize),
+    Divider,
+    CompletionItem(usize),
+    Quick(usize),
+    /// Part of the find bar (see find::F_*).
+    Find(u8),
+    /// Accept / reject button of an agent's proposed change.
+    Review(u8),
+    /// Something in the git panel.
+    Git(git::GitHit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MenuAction {
+    RenameSession(proto::SessionId),
+    NewTab(proto::SessionId),
+    CloseSession(proto::SessionId),
+    CloseTab(TabId),
+    /// Git panel file menu: 0 show diff, 1 open, 2 rollback, 3 copy path.
+    Git(u8),
+}
+
+/// Right-click menu in the sidebar.
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    items: Vec<(&'static str, MenuAction)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+struct Layout {
+    scale: f32,
+    top: f32,
+    sidebar: Option<Rect>,
+    term: Rect,
+    /// Editor pane (tabs + text) and the divider below it, when files are open.
+    editor: Option<Rect>,
+    divider: Option<Rect>,
+    grid_x: f32,
+    grid_y: f32,
+    cols: u16,
+    rows: u16,
+}
+
+struct Overlay {
+    sessions: Vec<SessionInfo>,
+    sel: usize,
+    rename: Option<TextField>,
+}
+
+/// Global command-history search (⌘R).
+struct HistOverlay {
+    query: TextField,
+    entries: Vec<HistoryEntry>,
+    loaded: bool,
+    sel: usize,
+}
+
+impl HistOverlay {
+    /// Matching entries, newest first, one per distinct command.
+    fn filtered(&self) -> Vec<&HistoryEntry> {
+        let q = self.query.text().to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.entries
+            .iter()
+            .filter(|e| q.is_empty() || e.command.to_lowercase().contains(&q))
+            .filter(|e| seen.insert(e.command.as_str()))
+            .take(500)
+            .collect()
+    }
+}
+
+/// What a vertical tab shows: an explicit title set by a program, otherwise the
+/// running program, otherwise the folder name (like a page title in Arc).
+fn tab_label(t: &TabInfo) -> String {
+    let title = t.title.trim();
+    let proc_name = t.process.as_deref().unwrap_or("").trim_start_matches('-');
+    let default_title = title.is_empty()
+        || (title.contains('@') && title.contains(':'))
+        || title == proc_name
+        || icons::is_shell(title);
+    if !default_title {
+        return title.to_string();
+    }
+    if !icons::is_shell(proc_name) {
+        return proc_name.to_string();
+    }
+    match &t.cwd {
+        Some(c) if Some(c.as_path()) == dirs::home_dir().as_deref() => "~".into(),
+        Some(c) => c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()),
+        None => "shell".into(),
+    }
+}
+
+/// A tab being dragged in the sidebar to reorder it.
+struct TabDrag {
+    id: TabId,
+    start_y: f32,
+    active: bool,
+}
+
+fn fmt_duration(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{ms}ms"),
+        1000..=59_999 => format!("{:.1}s", ms as f64 / 1000.0),
+        60_000..=3_599_999 => format!("{}m{}s", ms / 60_000, (ms / 1000) % 60),
+        _ => format!("{}h{}m", ms / 3_600_000, (ms / 60_000) % 60),
+    }
+}
+
+fn fmt_ago(ts_ms: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(ts_ms);
+    let d = now.saturating_sub(ts_ms) / 1000;
+    match d {
+        0..=59 => format!("{d}s"),
+        60..=3599 => format!("{}m", d / 60),
+        3600..=86399 => format!("{}h", d / 3600),
+        _ => format!("{}d", d / 86400),
+    }
+}
+
+#[derive(PartialEq)]
+enum AfterList {
+    Nothing,
+    /// The attached session ended on its own (last tab closed): switch to
+    /// another session, or close the window if none is left.
+    SwitchOrExit,
+    /// The attached session was killed from the overlay; attach to another or create one.
+    Switch,
+}
+
+struct App {
+    target: Option<Target>,
+    proxy: EventLoopProxy<UserEvent>,
+    window: Option<Arc<Window>>,
+    r: Option<Renderer>,
+    writer: Option<BufWriter<UnixStream>>,
+    fatal: Option<String>,
+
+    cfg: Config,
+    cfg_mtime: Option<SystemTime>,
+    last_cfg_check: Instant,
+    bindings: HashMap<String, String>,
+    theme: Theme,
+    font_size: f32,
+
+    session: Option<SessionInfo>,
+    frame: Option<Frame>,
+    sent_size: (u16, u16),
+
+    sidebar_visible: bool,
+    sidebar_pos: SidebarPosition,
+    show_files: bool,
+    panel: SidebarPanel,
+    tree: FileTree,
+    blocks: HashMap<TabId, Vec<BlockInfo>>,
+    hist_scroll: usize,
+    hist: Option<HistOverlay>,
+    /// Top y of every terminal row in the last drawn frame (rows shift by block spacing).
+    row_ys: Vec<f32>,
+    /// Latest session list (sidebar sessions panel).
+    sessions_cache: Vec<SessionInfo>,
+    last_sessions_req: Instant,
+    drag: Option<TabDrag>,
+    /// Session groups folded in the tab list.
+    collapsed: std::collections::HashSet<proto::SessionId>,
+    menu: Option<ContextMenu>,
+    /// Session being renamed inline: (id, text being typed).
+    renaming: Option<(proto::SessionId, TextField)>,
+    /// Tab rows in the last drawn sidebar, top to bottom.
+    tab_rects: Vec<(TabId, Rect)>,
+    hits: Vec<(Rect, Hit)>,
+    files_rect: Rect,
+
+    overlay: Option<Overlay>,
+    after_list: AfterList,
+
+    mods: ModifiersState,
+    mouse: (f32, f32),
+    mouse_buttons: u8,
+    selecting: bool,
+    selection: Option<((u16, u16), (u16, u16))>,
+    last_click: Option<(Instant, Hit)>,
+    /// Where we just moved the shell's cursor to (until a frame confirms it).
+    expected_cursor: Option<(usize, Instant)>,
+    /// Keyboard selection: (anchor, head, selection it produced).
+    kbd_sel: Option<(usize, usize, Option<((u16, u16), (u16, u16))>)>,
+    /// Multi-click tracking in the terminal: (time, cell, count).
+    term_click: Option<(Instant, (u16, u16), u8)>,
+    press_cell: Option<(u16, u16)>,
+    // ---- files opened in the editor
+    files: Vec<editor::Editor>,
+    active_file: usize,
+    focus_editor: bool,
+    split: f32,
+    split_drag: bool,
+    editor_selecting: bool,
+    editor_click: Option<(Instant, usize, u8)>,
+    editor_geom: Option<workspace::EditorGeom>,
+    completion: Option<workspace::Completion>,
+    want_completion: bool,
+    completion_req: Option<i64>,
+    quick: Option<workspace::QuickOpen>,
+    find: Option<find::Find>,
+    hover: Option<workspace::Hover>,
+    /// Hover waiting for the server's answer.
+    hover_pending: Option<workspace::Hover>,
+    /// Char under the resting mouse: (char, since, already asked).
+    hover_at: Option<(usize, Instant, bool)>,
+    hover_req: Option<i64>,
+    def_req: Option<i64>,
+    /// Where go-to-definition jumps came from (Ctrl+- goes back).
+    nav_back: Vec<(PathBuf, usize)>,
+    state_restored: bool,
+    state_written: Option<String>,
+    /// Changes proposed by agents, waiting for the user.
+    reviews: std::collections::VecDeque<agent::Review>,
+    last_focus: Instant,
+    agent_listener: Option<agent::Listener>,
+    /// Project folder watched while an agent runs in a tab.
+    watch: Option<watch::Watch>,
+    /// Mouse pointer shape currently set on the window.
+    cursor_icon: winit::window::CursorIcon,
+    git: git::Git,
+    lsp: lsp::Lsp,
+    scroll_accum: f32,
+    focused: bool,
+    bell_until: Option<Instant>,
+    status: Option<(String, Instant)>,
+}
+
+impl App {
+    fn new(target: Target, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let cfg = Config::load();
+        let theme = Theme::from(&cfg.colors);
+        let lsp = lsp::Lsp::new(proxy.clone(), cfg.editor.servers.clone(), cfg.editor.lsp);
+        Self {
+            target: Some(target),
+            proxy,
+            window: None,
+            r: None,
+            writer: None,
+            fatal: None,
+            cfg_mtime: mtime(),
+            last_cfg_check: Instant::now(),
+            bindings: cfg.bindings(),
+            theme,
+            font_size: cfg.font.size,
+            session: None,
+            frame: None,
+            sent_size: (0, 0),
+            sidebar_visible: cfg.sidebar.visible,
+            sidebar_pos: cfg.sidebar.position,
+            show_files: cfg.sidebar.show_files,
+            panel: cfg.sidebar.panel,
+            tree: FileTree::new(cfg.sidebar.show_hidden),
+            blocks: HashMap::new(),
+            hist_scroll: 0,
+            hist: None,
+            row_ys: Vec::new(),
+            sessions_cache: Vec::new(),
+            last_sessions_req: Instant::now(),
+            drag: None,
+            collapsed: Default::default(),
+            menu: None,
+            renaming: None,
+            tab_rects: Vec::new(),
+            hits: Vec::new(),
+            files_rect: Rect::default(),
+            overlay: None,
+            after_list: AfterList::Nothing,
+            mods: ModifiersState::empty(),
+            mouse: (0.0, 0.0),
+            mouse_buttons: 0,
+            selecting: false,
+            selection: None,
+            last_click: None,
+            expected_cursor: None,
+            kbd_sel: None,
+            term_click: None,
+            press_cell: None,
+            files: Vec::new(),
+            active_file: 0,
+            focus_editor: false,
+            split: cfg.editor.split.clamp(0.15, 0.9),
+            split_drag: false,
+            editor_selecting: false,
+            editor_click: None,
+            editor_geom: None,
+            completion: None,
+            want_completion: false,
+            completion_req: None,
+            quick: None,
+            find: None,
+            hover: None,
+            hover_pending: None,
+            hover_at: None,
+            hover_req: None,
+            def_req: None,
+            nav_back: Vec::new(),
+            state_restored: false,
+            state_written: None,
+            reviews: Default::default(),
+            last_focus: Instant::now(),
+            agent_listener: None,
+            watch: None,
+            cursor_icon: winit::window::CursorIcon::Default,
+            git: git::Git::default(),
+            lsp,
+            scroll_accum: 0.0,
+            focused: true,
+            bell_until: None,
+            status: None,
+            cfg,
+        }
+    }
+
+    fn send(&mut self, msg: ClientMsg) {
+        if let Some(w) = &mut self.writer {
+            if let Err(e) = proto::write_msg(w, &msg) {
+                log::error!("send failed: {e}");
+            }
+        }
+    }
+
+    fn redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn toast(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), Instant::now()));
+        self.redraw();
+    }
+
+    fn active_tab(&self) -> Option<TabId> {
+        self.session.as_ref().and_then(|s| s.active_tab)
+    }
+
+    fn active_cwd(&self) -> Option<PathBuf> {
+        let s = self.session.as_ref()?;
+        s.tabs.iter().find(|t| Some(t.id) == s.active_tab)?.cwd.clone()
+    }
+
+    // ---------------------------------------------------------------- startup
+
+    fn connect(&mut self) -> anyhow::Result<()> {
+        let mut conn = client::connect()?;
+        let target = self.target.take().unwrap_or(Target::Recent);
+        let first = match target {
+            Target::Recent => {
+                let list = conn.sessions()?;
+                match list.first() {
+                    Some(s) => ClientMsg::Attach { session: s.id },
+                    None => ClientMsg::CreateSession { name: Some("main".into()), cwd: None, attach: true },
+                }
+            }
+            Target::New(name) => ClientMsg::CreateSession { name, cwd: None, attach: true },
+            Target::Attach(name) => ClientMsg::Attach { session: conn.find(&name)?.id },
+        };
+        conn.send(&first)?;
+        let client::Conn { mut reader, writer } = conn;
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new().name("daemon-reader".into()).spawn(move || {
+            loop {
+                match proto::read_msg::<_, ServerMsg>(&mut reader) {
+                    Ok(msg) => {
+                        if proxy.send_event(UserEvent::Server(msg)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = proxy.send_event(UserEvent::Disconnected);
+                        break;
+                    }
+                }
+            }
+        })?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- layout
+
+    fn layout(&self) -> Option<Layout> {
+        let r = self.r.as_ref()?;
+        let scale = self.window.as_ref()?.scale_factor() as f32;
+        let (w, h) = (r.width as f32, r.height as f32);
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let pad = self.cfg.window.padding * scale;
+        let top = 28.0 * scale;
+        let sb_w = if self.sidebar_visible {
+            (self.cfg.sidebar.width as f32 * cw + 2.0 * cw).min(w * 0.6)
+        } else {
+            0.0
+        };
+        let (sidebar, term) = if sb_w > 0.0 {
+            match self.sidebar_pos {
+                SidebarPosition::Left => (
+                    Some(Rect { x: 0.0, y: 0.0, w: sb_w, h }),
+                    Rect { x: sb_w, y: 0.0, w: w - sb_w, h },
+                ),
+                SidebarPosition::Right => (
+                    Some(Rect { x: w - sb_w, y: 0.0, w: sb_w, h }),
+                    Rect { x: 0.0, y: 0.0, w: w - sb_w, h },
+                ),
+            }
+        } else {
+            (None, Rect { x: 0.0, y: 0.0, w, h })
+        };
+        let cols = (((term.w - 2.0 * pad) / cw).floor() as i32).max(2) as u16;
+        // Open files: editor on top, divider, terminal below.
+        let (editor, divider, grid_y) = if self.files.is_empty() {
+            (None, None, top)
+        } else {
+            let avail = term.h - top;
+            let dh = (ch * 0.6).round();
+            let eh = (avail * self.split).round().clamp(ch * 8.0, (avail - ch * 4.0 - dh).max(ch * 8.0));
+            (
+                Some(Rect { x: term.x, y: top, w: term.w, h: eh }),
+                Some(Rect { x: term.x, y: top + eh, w: term.w, h: dh }),
+                top + eh + dh + (ch * 0.2).round(),
+            )
+        };
+        let rows = (((term.h - grid_y - pad) / ch).floor() as i32).max(1) as u16;
+        Some(Layout {
+            scale,
+            top,
+            sidebar,
+            term,
+            editor,
+            divider,
+            grid_x: term.x + pad,
+            grid_y,
+            cols,
+            rows,
+        })
+    }
+
+    fn sync_size(&mut self, force: bool) {
+        let Some(l) = self.layout() else { return };
+        if self.session.is_none() {
+            return;
+        }
+        if force || self.sent_size != (l.cols, l.rows) {
+            self.sent_size = (l.cols, l.rows);
+            let r = self.r.as_ref().unwrap();
+            let (cw, ch) = (r.glyphs.cell_w as u16, r.glyphs.cell_h as u16);
+            self.send(ClientMsg::Resize { cols: l.cols, rows: l.rows, cell_w: cw, cell_h: ch });
+        }
+    }
+
+    fn apply_font(&mut self) {
+        let Some(win) = &self.window else { return };
+        let scale = win.scale_factor() as f32;
+        let fam = self.cfg.font.family.clone();
+        let lh = self.cfg.font.line_height;
+        if let Some(r) = &mut self.r {
+            r.glyphs.set_font(&fam, self.font_size * scale, lh);
+        }
+        self.sync_size(false);
+        self.redraw();
+    }
+
+    // ----------------------------------------------------------------- config
+
+    fn check_config(&mut self) {
+        self.last_cfg_check = Instant::now();
+        let m = mtime();
+        if m == self.cfg_mtime {
+            return;
+        }
+        self.cfg_mtime = m;
+        match Config::try_load() {
+            Ok(cfg) => {
+                let font_changed = cfg.font.family != self.cfg.font.family
+                    || cfg.font.size != self.cfg.font.size
+                    || cfg.font.line_height != self.cfg.font.line_height;
+                self.theme = Theme::from(&cfg.colors);
+                self.bindings = cfg.bindings();
+                self.sidebar_visible = cfg.sidebar.visible;
+                self.sidebar_pos = cfg.sidebar.position;
+                self.show_files = cfg.sidebar.show_files;
+                self.panel = cfg.sidebar.panel;
+                let icon_changed = cfg.window.icon != self.cfg.window.icon;
+                self.tree.set_show_hidden(cfg.sidebar.show_hidden);
+                if font_changed {
+                    self.font_size = cfg.font.size;
+                }
+                self.cfg = cfg;
+                if icon_changed {
+                    self.apply_icon();
+                }
+                let syn_theme = highlight::theme(&self.cfg.editor.theme);
+                for f in &mut self.files {
+                    f.hl.set_theme(syn_theme);
+                }
+                self.lsp.set_config(self.cfg.editor.servers.clone(), self.cfg.editor.lsp);
+                if font_changed {
+                    self.apply_font();
+                }
+                self.sync_size(false);
+                self.toast("config reloaded");
+            }
+            Err(e) => self.toast(format!("config error: {e}")),
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    fn action(&mut self, name: &str, el: &ActiveEventLoop) {
+        let tabs: Vec<TabId> =
+            self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
+        let idx = self.active_tab().and_then(|a| tabs.iter().position(|t| *t == a));
+        match name {
+            "new_tab" => self.send(ClientMsg::NewTab { cwd: None }),
+            "close_tab" if self.editor_focused() => self.close_file(self.active_file),
+            "close_file" => self.close_file(self.active_file),
+            "new_file" => self.new_file(),
+            "save_file" => self.save_file(),
+            "save_as" => self.save_file_as(),
+            "find" => self.open_find(false),
+            "replace" => self.open_find(true),
+            "find_next" => self.find_step(true),
+            "find_prev" => self.find_step(false),
+            "goto_definition" => {
+                if let Some(c) = self.files.get(self.active_file).map(|e| e.cursor) {
+                    self.goto_definition(c);
+                }
+            }
+            "go_back" => self.go_back(),
+            "hide" => {
+                use winit::platform::macos::ActiveEventLoopExtMacOS;
+                el.hide_application();
+            }
+            "hide_others" => {
+                use winit::platform::macos::ActiveEventLoopExtMacOS;
+                el.hide_other_applications();
+            }
+            "minimize" => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(true);
+                }
+            }
+            "toggle_editor_focus" => {
+                if !self.files.is_empty() {
+                    self.focus_editor = !self.focus_editor;
+                    self.close_completion();
+                    self.redraw();
+                }
+            }
+            "open_file" => {
+                if self.quick.take().is_none() {
+                    self.open_quick();
+                }
+                self.redraw();
+            }
+            "next_file" | "prev_file" => {
+                let n = self.files.len();
+                if n > 0 {
+                    self.active_file = if name == "next_file" { (self.active_file + 1) % n } else { (self.active_file + n - 1) % n };
+                    self.focus_editor = true;
+                    self.close_completion();
+                    self.redraw();
+                }
+            }
+            "close_tab" => {
+                if let Some(t) = self.active_tab() {
+                    self.send(ClientMsg::CloseTab { tab: t });
+                }
+            }
+            "next_tab" | "prev_tab" => {
+                if let (Some(i), false) = (idx, tabs.is_empty()) {
+                    let n = tabs.len();
+                    let j = if name == "next_tab" { (i + 1) % n } else { (i + n - 1) % n };
+                    self.send(ClientMsg::SelectTab { tab: tabs[j] });
+                }
+            }
+            s if s.starts_with("select_tab_") => {
+                if let Ok(n) = s["select_tab_".len()..].parse::<usize>() {
+                    // select_tab_9 = last tab, like browsers.
+                    let t = if n == 9 { tabs.last() } else { tabs.get(n.saturating_sub(1)) };
+                    if let Some(t) = t {
+                        self.send(ClientMsg::SelectTab { tab: *t });
+                    }
+                }
+            }
+            "toggle_sidebar" => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.sync_size(false);
+            }
+            "toggle_files" => self.toggle_panel(SidebarPanel::Files),
+            "toggle_history" => self.toggle_panel(SidebarPanel::History),
+            "toggle_git" => self.toggle_panel(SidebarPanel::Git),
+            "prev_command" | "next_command" => {
+                if let Some(t) = self.active_tab() {
+                    let dir = if name == "prev_command" { -1 } else { 1 };
+                    self.send(ClientMsg::JumpCommand { tab: t, dir });
+                }
+            }
+            "copy_last_output" => {
+                if let Some(t) = self.active_tab() {
+                    self.send(ClientMsg::BlockOutput { tab: t, block: None });
+                }
+            }
+            "history" => {
+                self.overlay = None;
+                self.hist = Some(HistOverlay { query: TextField::default(), entries: Vec::new(), loaded: false, sel: 0 });
+                self.send(ClientMsg::History { limit: 20_000 });
+            }
+            "toggle_sidebar_position" => {
+                self.sidebar_pos = match self.sidebar_pos {
+                    SidebarPosition::Left => SidebarPosition::Right,
+                    SidebarPosition::Right => SidebarPosition::Left,
+                };
+            }
+            "sessions" => self.open_overlay(),
+            "new_session" => {
+                let cwd = self.active_cwd();
+                self.send(ClientMsg::CreateSession { name: None, cwd, attach: true });
+            }
+            "detach" | "quit" => {
+                if self.confirm_exit() {
+                    self.send(ClientMsg::Detach);
+                    el.exit();
+                }
+            }
+            "copy" => self.copy_selection(),
+            "paste" => self.paste(),
+            "clear_scrollback" => {
+                if let Some(t) = self.active_tab() {
+                    self.send(ClientMsg::ClearScrollback { tab: t });
+                    self.send(ClientMsg::Input { tab: t, data: vec![0x0c] });
+                }
+            }
+            "font_bigger" => {
+                self.font_size = (self.font_size + 1.0).min(72.0);
+                self.apply_font();
+            }
+            "font_smaller" => {
+                self.font_size = (self.font_size - 1.0).max(6.0);
+                self.apply_font();
+            }
+            "font_reset" => {
+                self.font_size = self.cfg.font.size;
+                self.apply_font();
+            }
+            "open_config" => open_config(),
+            "scroll_page_up" | "scroll_page_down" => {
+                if let Some(t) = self.active_tab() {
+                    let rows = self.frame.as_ref().map(|f| f.rows as i32).unwrap_or(24);
+                    let d = if name == "scroll_page_up" { rows } else { -rows };
+                    self.send(ClientMsg::Scroll { tab: t, delta: d });
+                }
+            }
+            other => self.toast(format!("unknown action '{other}'")),
+        }
+        self.redraw();
+    }
+
+    /// Asks about unsaved files (Save / Don't Save / Cancel), remembers the
+    /// open files for next time and stops language servers.
+    fn confirm_exit(&mut self) -> bool {
+        if !self.resolve_unsaved() {
+            return false;
+        }
+        self.save_state();
+        self.lsp.shutdown();
+        true
+    }
+
+    /// Show `want` in the sidebar's bottom panel, or collapse it if it is already shown.
+    fn toggle_panel(&mut self, want: SidebarPanel) {
+        if !self.sidebar_visible {
+            self.sidebar_visible = true;
+            self.show_files = true;
+            self.sync_size(false);
+        } else if self.show_files && self.panel == want {
+            self.show_files = false;
+        } else {
+            self.show_files = true;
+        }
+        self.panel = want;
+        self.git_tick(true);
+        self.redraw();
+    }
+
+    fn open_overlay(&mut self) {
+        self.overlay = Some(Overlay { sessions: Vec::new(), sel: 0, rename: None });
+        self.send(ClientMsg::ListSessions);
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(text) = self.selection_text() else { return };
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Ok(()) => self.toast("copied"),
+            Err(e) => self.toast(format!("clipboard: {e}")),
+        }
+    }
+
+    fn paste(&mut self) {
+        let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) else { return };
+        if self.field_insert(text.lines().next().unwrap_or("")) || self.overlay.is_some() {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        if let Some(del) = self.delete_selection_bytes() {
+            self.send(ClientMsg::Input { tab, data: del });
+        }
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bracketed = self.frame.as_ref().is_some_and(|f| f.mode & mode::BRACKETED_PASTE != 0);
+        let data = if bracketed {
+            // Strip nested paste markers so pasted text cannot escape bracketing.
+            let clean = text.replace("\x1b[201~", "");
+            format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+        } else {
+            text.into_bytes()
+        };
+        self.send(ClientMsg::Input { tab, data });
+    }
+
+    fn type_text(&mut self, s: &str) {
+        let mut data = self.delete_selection_bytes().unwrap_or_default();
+        data.extend_from_slice(s.as_bytes());
+        self.expected_cursor = None;
+        self.selection = None;
+        self.send_bytes(data);
+    }
+
+    fn send_bytes(&mut self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.active_tab() {
+            self.send(ClientMsg::Input { tab, data });
+        }
+    }
+
+    // ---------------------------------------------------- command-line editing
+
+    /// The frame, if the shell is reading a command we can edit with the mouse.
+    fn prompt_frame(&self) -> Option<&Frame> {
+        let f = self.frame.as_ref()?;
+        if f.mode & (mode::ALT_SCREEN | mode::MOUSE_REPORT) != 0 || f.display_offset != 0 {
+            return None;
+        }
+        if f.edit.is_none() {
+            // No editor state: only guess when no command is running.
+            let tab = self.active_tab()?;
+            let running = self.blocks.get(&tab).and_then(|b| b.last()).is_some_and(|b| b.duration_ms.is_none());
+            if running {
+                return None;
+            }
+        }
+        Some(f)
+    }
+
+    fn region(&self) -> Option<edit::Region> {
+        edit::region(self.prompt_frame()?)
+    }
+
+    fn cursor_lin(&self) -> Option<usize> {
+        if let Some((l, t)) = self.expected_cursor {
+            if t.elapsed() < Duration::from_millis(500) {
+                return Some(l);
+            }
+        }
+        self.frame.as_ref().map(edit::cursor)
+    }
+
+    fn arrows(&self, n: i32) -> Vec<u8> {
+        let app = self.mouse_mode() & mode::APP_CURSOR != 0;
+        let seq: &[u8] = match (n > 0, app) {
+            (true, true) => b"\x1bOC",
+            (true, false) => b"\x1b[C",
+            (false, true) => b"\x1bOD",
+            (false, false) => b"\x1b[D",
+        };
+        seq.repeat(n.unsigned_abs() as usize)
+    }
+
+    /// Bytes moving the shell's cursor to cell `target`.
+    fn move_to(&mut self, target: usize) -> Vec<u8> {
+        let (Some(f), Some(cur)) = (self.frame.as_ref(), self.cursor_lin()) else { return vec![] };
+        let n = edit::chars_between(f, cur, target);
+        self.expected_cursor = Some((target, Instant::now()));
+        self.arrows(n)
+    }
+
+    /// The selection as `[start, end)` cells inside the command, if any.
+    fn editable_selection(&self) -> Option<(usize, usize)> {
+        let reg = self.region().filter(|r| r.exact)?;
+        let f = self.frame.as_ref()?;
+        let (a, b) = self.sel_range()?;
+        let s = edit::lin(f, a).max(reg.start);
+        let e = edit::next(f, edit::lin(f, b)).min(reg.end);
+        (s < e).then_some((s, e))
+    }
+
+    /// Bytes deleting the selected part of the command (and clearing the selection).
+    fn delete_selection_bytes(&mut self) -> Option<Vec<u8>> {
+        let (s, e) = self.editable_selection()?;
+        let n = edit::chars_between(self.frame.as_ref()?, s, e);
+        let mut data = self.move_to(e);
+        data.extend(std::iter::repeat_n(0x7f, n.max(0) as usize));
+        self.expected_cursor = Some((s, Instant::now()));
+        self.selection = None;
+        self.kbd_sel = None;
+        Some(data)
+    }
+
+    fn set_selection_lin(&mut self, s: usize, e: usize) {
+        let Some(f) = self.frame.as_ref() else { return };
+        self.selection = (s < e).then(|| (edit::pos(f, s), edit::pos(f, edit::prev(f, e).max(s))));
+        self.redraw();
+    }
+
+    /// Shift+arrows: grow/shrink the selection from the cursor, moving the cursor too.
+    fn extend_selection(&mut self, right: bool, unit: u8) -> bool {
+        let Some(reg) = self.region().filter(|r| r.exact) else { return false };
+        let Some(cur) = self.cursor_lin() else { return false };
+        let (anchor, head) = match self.kbd_sel {
+            Some((a, h, set)) if set == self.selection => (a, h),
+            _ => (cur, cur),
+        };
+        let f = self.frame.as_ref().unwrap();
+        let new = match (unit, right) {
+            (0, true) => edit::next(f, head).min(reg.end),
+            (0, false) => edit::prev(f, head).max(reg.start),
+            (1, true) => edit::word_right(f, head, reg.end),
+            (1, false) => edit::word_left(f, head, reg.start),
+            (_, true) => reg.end,
+            (_, false) => reg.start,
+        };
+        let new = if head == reg.start && !right { reg.start } else { new };
+        let data = self.move_to(new);
+        self.send_bytes(data);
+        self.set_selection_lin(anchor.min(new), anchor.max(new));
+        self.kbd_sel = Some((anchor, new, self.selection));
+        true
+    }
+
+    /// macOS-style editing keys. Returns true if the key was handled.
+    fn edit_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        let m = self.mods;
+        if m.control_key() {
+            return false;
+        }
+        let (cmd, alt, shift) = (m.super_key(), m.alt_key(), m.shift_key());
+        let at_prompt = self.prompt_frame().is_some();
+        match &ev.logical_key {
+            Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
+                let right = *k == NamedKey::ArrowRight;
+                if shift && at_prompt {
+                    let unit = if cmd { 2 } else if alt { 1 } else { 0 };
+                    return self.extend_selection(right, unit);
+                }
+                if !shift && at_prompt {
+                    if let Some((s, e)) = self.editable_selection() {
+                        // Collapse the selection to the side of the arrow, like a text field.
+                        let data = self.move_to(if right { e } else { s });
+                        self.selection = None;
+                        self.send_bytes(data);
+                        self.redraw();
+                        return true;
+                    }
+                }
+                let data: &[u8] = match (cmd, alt, right) {
+                    (true, _, false) => b"\x01", // beginning of line
+                    (true, _, true) => b"\x05",  // end of line
+                    (false, true, false) => b"\x1bb", // word back
+                    (false, true, true) => b"\x1bf",  // word forward
+                    _ => return false,
+                };
+                self.selection = None;
+                self.expected_cursor = None;
+                self.send_bytes(data.to_vec());
+                self.redraw();
+                true
+            }
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+                if let Some(data) = self.delete_selection_bytes() {
+                    self.send_bytes(data);
+                    self.redraw();
+                    return true;
+                }
+                let fwd = matches!(ev.logical_key, Key::Named(NamedKey::Delete));
+                let data: &[u8] = match (cmd, alt, fwd) {
+                    (true, _, false) => b"\x15",     // kill to line start
+                    (true, _, true) => b"\x0b",      // kill to line end
+                    (false, true, false) => b"\x1b\x7f", // delete word back
+                    (false, true, true) => b"\x1bd",  // delete word forward
+                    _ => return false,
+                };
+                self.selection = None;
+                self.expected_cursor = None;
+                self.send_bytes(data.to_vec());
+                true
+            }
+            _ if cmd => {
+                let Key::Character(c) = ev.key_without_modifiers() else { return false };
+                match c.to_lowercase().as_str() {
+                    "a" => {
+                        match self.region().filter(|r| r.exact && r.end > r.start) {
+                            Some(r) => {
+                                self.set_selection_lin(r.start, r.end);
+                                self.kbd_sel = None;
+                            }
+                            None => {
+                                if let Some(f) = &self.frame {
+                                    self.selection = Some(((0, 0), (f.cols - 1, f.rows - 1)));
+                                    self.redraw();
+                                }
+                            }
+                        }
+                        true
+                    }
+                    "x" => {
+                        self.copy_selection();
+                        if let Some(data) = self.delete_selection_bytes() {
+                            self.send_bytes(data);
+                        }
+                        self.redraw();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => {
+                // Typing over a selected part of the command replaces it.
+                let Some(text) = ev.text.as_ref().filter(|t| t.chars().all(|c| !c.is_control())) else {
+                    return false;
+                };
+                if alt && self.cfg.window.option_as_alt || self.editable_selection().is_none() {
+                    return false;
+                }
+                let text = text.to_string();
+                self.type_text(&text);
+                self.redraw();
+                true
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- selection
+
+    fn sel_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (a, b) = self.selection?;
+        let key = |p: (u16, u16)| (p.1, p.0);
+        Some(if key(a) <= key(b) { (a, b) } else { (b, a) })
+    }
+
+    fn is_selected(&self, range: Option<((u16, u16), (u16, u16))>, col: u16, row: u16) -> bool {
+        let Some((s, e)) = range else { return false };
+        let p = (row, col);
+        p >= (s.1, s.0) && p <= (e.1, e.0)
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let (s, e) = self.sel_range()?;
+        let f = self.frame.as_ref()?;
+        let mut out = String::new();
+        for row in s.1..=e.1.min(f.rows.saturating_sub(1)) {
+            let c0 = if row == s.1 { s.0 } else { 0 };
+            let c1 = if row == e.1 { e.0 } else { f.cols - 1 };
+            let mut line = String::new();
+            for col in c0..=c1.min(f.cols - 1) {
+                let cell = &f.cells[row as usize * f.cols as usize + col as usize];
+                if cell.flags & flags::WIDE_SPACER != 0 {
+                    continue;
+                }
+                line.push(cell.c);
+                if let Some(x) = &cell.extra {
+                    line.push_str(x);
+                }
+            }
+            out.push_str(line.trim_end());
+            if row != e.1 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    fn cell_at(&self, x: f32, y: f32) -> Option<(u16, u16)> {
+        let l = self.layout()?;
+        let r = self.r.as_ref()?;
+        if !l.term.contains(x, y) || (l.editor.is_some() && y < l.grid_y - 2.0) {
+            return None;
+        }
+        let col = ((x - l.grid_x) / r.glyphs.cell_w).floor().clamp(0.0, (l.cols - 1) as f32) as u16;
+        let row = if self.row_ys.is_empty() {
+            ((y - l.grid_y) / r.glyphs.cell_h).floor().clamp(0.0, (l.rows - 1) as f32) as u16
+        } else {
+            // Last row starting at or above y (a click in a gap selects the row above it).
+            self.row_ys.iter().rposition(|&ry| ry <= y).unwrap_or(0).min(l.rows as usize - 1) as u16
+        };
+        Some((col, row))
+    }
+
+    // ------------------------------------------------------------------ mouse
+
+    fn mouse_select(&mut self, cell: (u16, u16), count: u8) {
+        let Some(f) = self.frame.as_ref() else { return };
+        let l = edit::lin(f, cell);
+        match count {
+            2 => {
+                let (s, e) = edit::word_at(f, l);
+                self.selecting = false;
+                self.set_selection_lin(s, e);
+            }
+            3 => {
+                // The whole command when clicking on it, otherwise the whole row.
+                self.selecting = false;
+                let reg = self.region().filter(|r| r.exact && r.end > r.start);
+                let f = self.frame.as_ref().unwrap();
+                let cols = f.cols as usize;
+                match reg {
+                    Some(r) if l / cols >= r.start / cols && l / cols <= r.end.saturating_sub(1) / cols => {
+                        self.set_selection_lin(r.start, r.end)
+                    }
+                    _ => {
+                        let row = l / cols * cols;
+                        self.set_selection_lin(row, row + cols);
+                    }
+                }
+            }
+            _ => {
+                self.selecting = true;
+                if self.mods.shift_key() {
+                    // Shift+click extends the selection (or selects from the cursor).
+                    let anchor = match self.selection {
+                        Some((a, _)) => Some(a),
+                        None => self.prompt_frame().map(|f| f.cursor),
+                    };
+                    if let Some(a) = anchor {
+                        self.selection = Some((a, cell));
+                        return;
+                    }
+                }
+                self.selection = Some((cell, cell));
+            }
+        }
+    }
+
+    /// Move the shell's cursor to the clicked cell when it is on the command line.
+    fn click_to_move(&mut self, cell: (u16, u16)) {
+        let Some(reg) = self.region() else { return };
+        let f = self.frame.as_ref().unwrap();
+        let cols = f.cols as usize;
+        let l = edit::lin(f, cell);
+        let (first_row, last_row) = (reg.start / cols, reg.end.max(reg.start + 1).saturating_sub(1) / cols);
+        if l / cols < first_row || l / cols > last_row {
+            return;
+        }
+        let target = l.clamp(reg.start, reg.end);
+        let data = self.move_to(target);
+        self.send_bytes(data);
+    }
+
+    fn mouse_mode(&self) -> u32 {
+        self.frame.as_ref().map(|f| f.mode).unwrap_or(0)
+    }
+
+    fn report_mouse(&mut self, button: u8, cell: (u16, u16), pressed: bool) {
+        let Some(tab) = self.active_tab() else { return };
+        let m = self.mouse_mode();
+        let mut b = button;
+        if self.mods.shift_key() {
+            b += 4;
+        }
+        if self.mods.alt_key() {
+            b += 8;
+        }
+        if self.mods.control_key() {
+            b += 16;
+        }
+        let (x, y) = (cell.0 as u32 + 1, cell.1 as u32 + 1);
+        let data = if m & mode::SGR_MOUSE != 0 {
+            format!("\x1b[<{b};{x};{y}{}", if pressed { 'M' } else { 'm' }).into_bytes()
+        } else {
+            let b = if pressed { b } else { 3 };
+            if x > 222 || y > 222 {
+                return;
+            }
+            vec![0x1b, b'[', b'M', 32 + b, 32 + x as u8, 32 + y as u8]
+        };
+        self.send(ClientMsg::Input { tab, data });
+    }
+
+    /// Pointer shape for what is under the mouse: I-beam over text, a hand
+    /// over things to click, resize arrows over the editor/terminal divider.
+    fn update_cursor_icon(&mut self) {
+        use winit::window::CursorIcon;
+        let (x, y) = self.mouse;
+        let l = self.layout();
+        let over_divider = l.as_ref().and_then(|l| l.divider).is_some_and(|d| d.contains(x, y));
+        let icon = if self.split_drag || over_divider {
+            CursorIcon::RowResize
+        } else if self.editor_selecting || self.selecting {
+            CursorIcon::Text
+        } else if let Some(h) = self.sidebar_hit(x, y) {
+            match h {
+                Hit::Find(0 | 1) => CursorIcon::Text,
+                Hit::Divider => CursorIcon::RowResize,
+                Hit::MenuDismiss => CursorIcon::Default,
+                _ => CursorIcon::Pointer,
+            }
+        } else if self.editor_geom.is_some_and(|g| g.text.contains(x, y)) && !self.files.is_empty() {
+            if self.review_index().is_some() {
+                CursorIcon::Default
+            } else if self.mods.super_key() {
+                CursorIcon::Pointer // ⌘-click: go to definition
+            } else {
+                CursorIcon::Text
+            }
+        } else if self.cell_at(x, y).is_some() {
+            // Programs that take the mouse (vim, htop…) get the arrow.
+            let reporting = self.mouse_mode() & mode::MOUSE_REPORT != 0 && !self.mods.shift_key();
+            if reporting { CursorIcon::Default } else { CursorIcon::Text }
+        } else {
+            CursorIcon::Default
+        };
+        if icon != self.cursor_icon {
+            self.cursor_icon = icon;
+            if let Some(w) = &self.window {
+                w.set_cursor(icon);
+            }
+        }
+    }
+
+    /// Dock icon from `window.icon` (unknown names fall back to the default).
+    fn apply_icon(&mut self) {
+        let want = self.cfg.window.icon.clone();
+        let name = match crate::icon::normalize(&want) {
+            Some(n) => n,
+            None => {
+                self.toast(format!("unknown icon \"{want}\"; using {} (see `wicterm icon`)", crate::icon::DEFAULT));
+                crate::icon::DEFAULT.to_string()
+            }
+        };
+        if !crate::icon::set_dock_icon(&name) {
+            log::warn!("could not set the Dock icon {name}");
+        }
+    }
+
+    fn sidebar_hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
+    }
+
+    fn click_hit(&mut self, hit: Hit) {
+        let double = self
+            .last_click
+            .as_ref()
+            .is_some_and(|(t, h)| *h == hit && t.elapsed() < Duration::from_millis(400));
+        self.last_click = Some((Instant::now(), hit.clone()));
+        match hit {
+            Hit::Tab(t) => self.send(ClientMsg::SelectTab { tab: t }),
+            Hit::CloseTab(t) => self.send(ClientMsg::CloseTab { tab: t }),
+            Hit::FilesHeader => {
+                if let Some(root) = self.tree.root.clone() {
+                    if double {
+                        let _ = std::process::Command::new("open").arg(&root).spawn();
+                    }
+                }
+            }
+            Hit::Dir(p) => {
+                // First click toggles; a double click undoes that toggle and cds into it.
+                self.tree.toggle(&p);
+                if double {
+                    self.type_text(&format!("cd {}\r", shell_quote(&p)));
+                }
+            }
+            Hit::File(p) => {
+                // Click opens the file in the editor; ⌘-click types its path in the terminal.
+                if self.mods.super_key() {
+                    self.type_text(&format!("{} ", shell_quote(&p)));
+                } else if !double {
+                    self.open_file(&p);
+                }
+            }
+            Hit::FileTab(i) => {
+                self.active_file = i.min(self.files.len().saturating_sub(1));
+                self.focus_editor = true;
+                self.close_completion();
+                self.redraw();
+            }
+            Hit::FileTabClose(i) => self.close_file(i),
+            Hit::Find(c) => self.click_find(c),
+            Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
+            Hit::Git(h) => self.git_click(h, double),
+            Hit::Divider => {}
+            Hit::CompletionItem(i) => self.click_completion(i),
+            Hit::Quick(i) => self.quick_open_selected(Some(i)),
+            Hit::Panel(p) => self.toggle_panel(p),
+            Hit::Settings => open_config(),
+            Hit::SessionToggle(id) => {
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
+                }
+                self.redraw();
+            }
+            Hit::SessionNewTab(id) => {
+                if self.session.as_ref().map(|s| s.id) != Some(id) {
+                    self.send(ClientMsg::Attach { session: id });
+                }
+                self.collapsed.remove(&id);
+                self.send(ClientMsg::NewTab { cwd: None });
+            }
+            Hit::RemoteTab(sid, tab) => {
+                // Make it the session's active tab, then switch to the session.
+                self.send(ClientMsg::SelectTab { tab });
+                self.send(ClientMsg::Attach { session: sid });
+            }
+            Hit::MenuDismiss => {
+                self.menu = None;
+                self.redraw();
+            }
+            Hit::MenuItem(a) => {
+                self.menu = None;
+                match a {
+                    MenuAction::RenameSession(id) => {
+                        let name = self.group_name(id).unwrap_or_default();
+                        self.collapsed.remove(&id);
+                        self.renaming = Some((id, TextField::selected(&name)));
+                    }
+                    MenuAction::NewTab(id) => self.click_hit(Hit::SessionNewTab(id)),
+                    MenuAction::CloseSession(id) => {
+                        self.send(ClientMsg::KillSession { session: id });
+                        self.send(ClientMsg::ListSessions);
+                    }
+                    MenuAction::CloseTab(t) => self.send(ClientMsg::CloseTab { tab: t }),
+                    MenuAction::Git(op) => {
+                        if let Some(rel) = self.git.menu_target.take() {
+                            match op {
+                                0 => self.git_click(git::GitHit::File(rel), false),
+                                1 => self.git_click(git::GitHit::File(rel), true),
+                                2 => {
+                                    self.git_rollback(&rel);
+                                }
+                                _ => {
+                                    let full = self.git.repo.as_ref().map(|r| r.join(&rel)).unwrap_or_else(|| rel.into());
+                                    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(full.to_string_lossy().into_owned()));
+                                    self.toast("path copied");
+                                }
+                            }
+                        }
+                    }
+                }
+                self.redraw();
+            }
+            Hit::NewSession => {
+                let cwd = self.active_cwd();
+                self.send(ClientMsg::CreateSession { name: None, cwd, attach: true });
+            }
+            Hit::Block(id) => {
+                let cmd = self
+                    .active_tab()
+                    .and_then(|t| self.blocks.get(&t))
+                    .and_then(|v| v.iter().find(|b| b.id == id))
+                    .map(|b| b.command.clone());
+                if double {
+                    if let Some(c) = cmd {
+                        self.type_text(&c);
+                    }
+                } else if let Some(t) = self.active_tab() {
+                    self.send(ClientMsg::ScrollToBlock { tab: t, block: id });
+                }
+            }
+            Hit::HistItem(i) => {
+                let cmd = self.hist.as_ref().and_then(|h| h.filtered().get(i).map(|e| e.command.clone()));
+                self.hist = None;
+                if let Some(c) = cmd {
+                    self.type_text(&c);
+                }
+            }
+            Hit::Overlay(i) => {
+                let id = self.overlay.as_ref().and_then(|o| o.sessions.get(i)).map(|s| s.id);
+                if let Some(id) = id {
+                    self.overlay = None;
+                    self.send(ClientMsg::Attach { session: id });
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    // ---------------------------------------------------------------- server
+
+    fn on_server(&mut self, msg: ServerMsg, el: &ActiveEventLoop) {
+        match msg {
+            ServerMsg::Attached(info) => {
+                self.frame = None;
+                self.selection = None;
+                self.session = Some(info);
+                self.on_session_changed();
+                self.sync_size(true);
+                self.last_sessions_req = Instant::now();
+                self.send(ClientMsg::ListSessions);
+            }
+            ServerMsg::SessionUpdate(info) => {
+                if self.session.as_ref().is_some_and(|s| s.id == info.id) {
+                    self.session = Some(info);
+                    self.on_session_changed();
+                }
+            }
+            ServerMsg::SessionClosed { session } => {
+                if self.session.as_ref().is_some_and(|s| s.id == session) {
+                    self.session = None;
+                    self.frame = None;
+                    if self.after_list != AfterList::Switch {
+                        self.after_list = AfterList::SwitchOrExit;
+                    }
+                    self.send(ClientMsg::ListSessions);
+                }
+            }
+            ServerMsg::Sessions(list) => {
+                self.sessions_cache = list.clone();
+                if self.after_list != AfterList::Nothing && self.session.is_none() {
+                    let exit_if_empty = self.after_list == AfterList::SwitchOrExit;
+                    self.after_list = AfterList::Nothing;
+                    match list.first() {
+                        Some(s) => self.send(ClientMsg::Attach { session: s.id }),
+                        // Last shell of the last session exited: close the window like any terminal.
+                        None if exit_if_empty => el.exit(),
+                        None => self.send(ClientMsg::CreateSession {
+                            name: Some("main".into()),
+                            cwd: None,
+                            attach: true,
+                        }),
+                    }
+                }
+                if let Some(ov) = &mut self.overlay {
+                    ov.sel = ov.sel.min(list.len().saturating_sub(1));
+                    ov.sessions = list;
+                }
+            }
+            ServerMsg::Frame(f) => {
+                if Some(f.tab) == self.active_tab() {
+                    if let Some(old) = &self.frame {
+                        if old.tab != f.tab || old.display_offset != f.display_offset {
+                            self.selection = None;
+                        }
+                    }
+                    if self.expected_cursor.is_some_and(|(want, _)| edit::cursor(&f) == want) {
+                        self.expected_cursor = None;
+                    }
+                    self.frame = Some(f);
+                    if let (Some(w), Some(l), Some(fr)) = (&self.window, self.layout(), &self.frame) {
+                        let r = self.r.as_ref().unwrap();
+                        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+                        w.set_ime_cursor_area(
+                            PhysicalPosition::new(
+                                l.grid_x + fr.cursor.0 as f32 * cw,
+                                self.row_ys
+                                    .get(fr.cursor.1 as usize)
+                                    .copied()
+                                    .unwrap_or(l.grid_y + fr.cursor.1 as f32 * ch),
+                            ),
+                            PhysicalSize::new(cw, ch),
+                        );
+                    }
+                }
+            }
+            ServerMsg::Bell { tab } => {
+                if Some(tab) == self.active_tab() {
+                    self.bell_until = Some(Instant::now() + Duration::from_millis(120));
+                }
+            }
+            ServerMsg::Blocks { tab, blocks } => {
+                self.blocks.insert(tab, blocks);
+            }
+            ServerMsg::History(entries) => {
+                if let Some(h) = &mut self.hist {
+                    h.entries = entries;
+                    h.loaded = true;
+                    h.sel = 0;
+                }
+            }
+            ServerMsg::Clipboard(text) => {
+                let n = text.lines().count();
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => self.toast(format!("copied output ({n} line{})", if n == 1 { "" } else { "s" })),
+                    Err(e) => self.toast(format!("clipboard: {e}")),
+                }
+            }
+            ServerMsg::Error(e) => self.toast(e),
+            ServerMsg::Hello { .. } | ServerMsg::Ok | ServerMsg::TabCreated(_) => {}
+        }
+        self.redraw();
+    }
+
+    fn on_session_changed(&mut self) {
+        let cwd = self.active_cwd();
+        self.tree.set_root(cwd);
+        if let (Some(w), Some(s)) = (&self.window, &self.session) {
+            let title = s
+                .tabs
+                .iter()
+                .find(|t| Some(t.id) == s.active_tab)
+                .map(|t| format!("{} — {}", s.name, t.title))
+                .unwrap_or_else(|| s.name.clone());
+            w.set_title(&title);
+        }
+    }
+
+    // ------------------------------------------------------------------- keys
+
+    fn hist_key(&mut self, ev: &winit::event::KeyEvent) {
+        let Some(h) = &mut self.hist else { return };
+        let n = h.filtered().len();
+        let mut insert = None;
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.hist = None;
+                self.redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => h.sel = (h.sel + 1).min(n.saturating_sub(1)),
+            Key::Named(NamedKey::ArrowUp) => h.sel = h.sel.saturating_sub(1),
+            Key::Named(NamedKey::PageDown) => h.sel = (h.sel + 10).min(n.saturating_sub(1)),
+            Key::Named(NamedKey::PageUp) => h.sel = h.sel.saturating_sub(10),
+            Key::Named(NamedKey::Enter) => insert = h.filtered().get(h.sel).map(|e| e.command.clone()),
+            _ => {} // editing keys are handled by the query field
+        }
+        if let Some(c) = insert {
+            self.hist = None;
+            self.type_text(&c);
+        }
+        self.redraw();
+    }
+
+    fn overlay_key(&mut self, ev: &winit::event::KeyEvent) {
+        let current = self.session.as_ref().map(|c| c.id);
+        let cwd = self.active_cwd();
+        let Some(ov) = &mut self.overlay else { return };
+        let mut out: Vec<ClientMsg> = Vec::new();
+        let mut close = false;
+        if let Some(field) = &mut ov.rename {
+            match &ev.logical_key {
+                Key::Named(NamedKey::Escape) => ov.rename = None,
+                Key::Named(NamedKey::Enter) => {
+                    let name = field.text().trim().to_string();
+                    let id = ov.sessions.get(ov.sel).map(|s| s.id);
+                    ov.rename = None;
+                    if let (Some(id), false) = (id, name.is_empty()) {
+                        out.push(ClientMsg::RenameSession { session: id, name });
+                        out.push(ClientMsg::ListSessions);
+                    }
+                }
+                _ => {} // editing keys are handled by the field
+            }
+        } else {
+            let n = ov.sessions.len();
+            match &ev.logical_key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::ArrowDown) => ov.sel = (ov.sel + 1).min(n.saturating_sub(1)),
+                Key::Named(NamedKey::ArrowUp) => ov.sel = ov.sel.saturating_sub(1),
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(s) = ov.sessions.get(ov.sel) {
+                        out.push(ClientMsg::Attach { session: s.id });
+                        close = true;
+                    }
+                }
+                Key::Character(c) => match c.as_str() {
+                    "j" => ov.sel = (ov.sel + 1).min(n.saturating_sub(1)),
+                    "k" => ov.sel = ov.sel.saturating_sub(1),
+                    "n" => {
+                        out.push(ClientMsg::CreateSession { name: None, cwd, attach: true });
+                        close = true;
+                    }
+                    "r" => {
+                        if let Some(s) = ov.sessions.get(ov.sel) {
+                            ov.rename = Some(TextField::selected(&s.name));
+                        }
+                    }
+                    "x" | "d" => {
+                        if let Some(s) = ov.sessions.get(ov.sel) {
+                            if current == Some(s.id) {
+                                self.after_list = AfterList::Switch;
+                            }
+                            out.push(ClientMsg::KillSession { session: s.id });
+                            out.push(ClientMsg::ListSessions);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if close {
+            self.overlay = None;
+        }
+        for m in out {
+            self.send(m);
+        }
+        self.redraw();
+    }
+
+    // ------------------------------------------------------------------- draw
+
+    fn color(&self, c: WColor, fg: bool, bold: bool) -> Rgba {
+        let t = &self.theme;
+        match c {
+            WColor::Fg => t.fg,
+            WColor::Bg => t.bg,
+            WColor::Cursor => t.cursor,
+            WColor::BrightFg => t.fg,
+            WColor::Named(i) => {
+                let i = i as usize;
+                if fg && bold && i < 8 { t.ansi[i + 8] } else { t.ansi[i.min(15)] }
+            }
+            WColor::Dim(i) => {
+                let base = if i >= 8 { t.fg } else { t.ansi[i as usize] };
+                mix(base, t.bg, 0.33)
+            }
+            WColor::Indexed(i) => {
+                let [r, g, b] = crate::daemon::xterm_256(i);
+                [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+            }
+            WColor::Rgb(r, g, b) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0],
+        }
+    }
+
+    fn draw(&mut self) {
+        let Some(l) = self.layout() else { return };
+        let mut r = self.r.take().unwrap();
+        self.hits.clear();
+        r.layer = Layer::Base;
+
+        self.draw_terminal(&mut r, &l);
+        self.draw_editor(&mut r, &l);
+        self.draw_review(&mut r, &l);
+        // While the context menu is open, nothing under it reacts to hover.
+        let mouse = self.mouse;
+        if self.menu.is_some() {
+            self.mouse = (-1e6, -1e6);
+        }
+        if let Some(sb) = l.sidebar {
+            self.draw_sidebar(&mut r, &l, sb);
+        }
+        self.mouse = mouse;
+        self.draw_titlebar(&mut r, &l);
+
+        r.layer = Layer::Overlay;
+        if self.overlay.is_some() {
+            self.draw_overlay(&mut r, &l);
+        }
+        if self.hist.is_some() {
+            self.draw_hist(&mut r, &l);
+        }
+        self.draw_completion(&mut r, &l);
+        self.draw_hover(&mut r, &l);
+        self.draw_quick(&mut r, &l);
+        self.draw_status(&mut r, &l);
+        self.draw_menu(&mut r, &l);
+        if self.bell_until.is_some_and(|t| Instant::now() < t) {
+            // Visual bell: tint the whole window briefly.
+            r.rect(0.0, 0.0, r.width as f32, r.height as f32, with_alpha(self.theme.fg, 0.07));
+        }
+        r.render(self.theme.bg);
+        if r.glyphs.reset {
+            r.glyphs.reset = false;
+            self.redraw();
+        }
+        self.r = Some(r);
+        self.update_cursor_icon();
+    }
+
+    fn draw_terminal(&mut self, r: &mut Renderer, l: &Layout) {
+        let Some(f) = self.frame.take() else { return };
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let sel = self.sel_range();
+        let cols = f.cols.min(l.cols);
+        let rows = f.rows.min(l.rows);
+        let (cx, cy) = f.cursor;
+        let cursor_visible = f.cursor_shape != proto::CursorShape::Hidden;
+        let line = l.scale.round().max(1.0);
+        let mut text = String::new();
+        let ys = self.row_positions(&f, l, ch, rows);
+        let max_y = r.height as f32;
+        let visible = |y: f32| y >= l.grid_y - 0.5 && y + ch <= max_y;
+
+        for row in 0..rows {
+            let y = ys[row as usize];
+            if !visible(y) {
+                continue;
+            }
+            for col in 0..cols {
+                let cell = &f.cells[row as usize * f.cols as usize + col as usize];
+                if cell.flags & flags::WIDE_SPACER != 0 {
+                    continue;
+                }
+                let x = l.grid_x + col as f32 * cw;
+                let wide = if cell.flags & flags::WIDE != 0 { 2.0 } else { 1.0 };
+                let bold = cell.flags & flags::BOLD != 0;
+                let mut fg = self.color(cell.fg, true, bold);
+                let mut bg = self.color(cell.bg, false, false);
+                if cell.flags & flags::INVERSE != 0 {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if cell.flags & flags::DIM != 0 {
+                    fg = mix(fg, bg, 0.4);
+                }
+                if self.is_selected(sel, col, row) {
+                    bg = self.theme.selection;
+                }
+                let is_cursor = cursor_visible && col == cx && row == cy;
+                if is_cursor && self.focused && f.cursor_shape == proto::CursorShape::Block {
+                    bg = self.theme.cursor;
+                    fg = self.theme.bg;
+                }
+                if bg != self.theme.bg {
+                    r.rect(x, y, cw * wide, ch, bg);
+                }
+                if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
+                    text.clear();
+                    text.push(cell.c);
+                    if let Some(e) = &cell.extra {
+                        text.push_str(e);
+                    }
+                    r.cell_glyph(x, y, &text, bold, cell.flags & flags::ITALIC != 0, fg);
+                }
+                if cell.flags & flags::UNDERLINE != 0 {
+                    r.rect_top(x, y + r.glyphs.baseline + 2.0 * line, cw * wide, line, fg);
+                }
+                if cell.flags & flags::STRIKE != 0 {
+                    r.rect_top(x, y + ch * 0.5, cw * wide, line, fg);
+                }
+            }
+        }
+
+        self.draw_blocks(r, l, &f, rows, &ys);
+
+        // Cursor shapes other than a focused block.
+        if cursor_visible && cx < cols && cy < rows && visible(ys[cy as usize]) {
+            let x = l.grid_x + cx as f32 * cw;
+            let y = ys[cy as usize];
+            let c = self.theme.cursor;
+            let t = (2.0 * l.scale).round();
+            if !self.focused {
+                r.rect_top(x, y, cw, line, c);
+                r.rect_top(x, y + ch - line, cw, line, c);
+                r.rect_top(x, y, line, ch, c);
+                r.rect_top(x + cw - line, y, line, ch, c);
+            } else {
+                match f.cursor_shape {
+                    proto::CursorShape::Beam => r.rect_top(x, y, t, ch, c),
+                    proto::CursorShape::Underline => r.rect_top(x, y + ch - t, cw, t, c),
+                    _ => {}
+                }
+            }
+        }
+
+        // Scrollback indicator.
+        if f.display_offset > 0 {
+            let label = format!(" ↑ {}/{} ", f.display_offset, f.history);
+            let n = label.chars().count() as f32;
+            let x = l.term.x + l.term.w - (n + 1.0) * cw;
+            let y = l.grid_y;
+            r.rect_top(x, y, n * cw, ch, self.theme.accent);
+            r.text(x, y, &label, self.theme.bg, true, label.len());
+        }
+        self.row_ys = ys;
+        self.frame = Some(f);
+    }
+
+    /// Row y positions: every row after a finished command's last line is pushed
+    /// down by the block spacing. If that overflows the window, the view is shifted
+    /// up so the content's last line (and the prompt) stay visible.
+    fn row_positions(&self, f: &Frame, l: &Layout, ch: f32, rows: u16) -> Vec<f32> {
+        let gap = (self.cfg.terminal.block_spacing.clamp(0.0, 4.0) * ch).round();
+        let mut ys = Vec::with_capacity(rows as usize);
+        let mut acc = 0.0;
+        for row in 0..rows {
+            ys.push(l.grid_y + row as f32 * ch + acc);
+            if gap > 0.0 && f.marks.iter().any(|m| m.end && m.row == row) {
+                acc += gap;
+            }
+        }
+        if acc == 0.0 {
+            return ys;
+        }
+        let last_text = (0..rows)
+            .rev()
+            .find(|&row| {
+                let start = row as usize * f.cols as usize;
+                f.cells[start..start + f.cols as usize].iter().any(|c| c.c != ' ' || c.bg != WColor::Bg)
+            })
+            .unwrap_or(0);
+        let last = last_text.max(f.cursor.1).min(rows - 1) as usize;
+        let bottom = l.term.h - self.cfg.window.padding * l.scale;
+        let overflow = ys[last] + ch - bottom;
+        if overflow > 0.0 {
+            for y in &mut ys {
+                *y -= overflow;
+            }
+        }
+        ys
+    }
+
+    fn draw_titlebar(&mut self, r: &mut Renderer, l: &Layout) {
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let Some(s) = &self.session else { return };
+        let title = s
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == s.active_tab)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let max = ((l.term.w / cw) as usize).saturating_sub(16);
+        let n = title.chars().map(char_width).sum::<usize>().min(max);
+        let x = l.term.x + (l.term.w - n as f32 * cw) / 2.0;
+        let y = ((l.top - ch) / 2.0).max(0.0);
+        r.text(x, y, &title, self.theme.sb_muted, false, max);
+    }
+
+    fn draw_sidebar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect) {
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (sb_bg, sb_fg, sb_active, muted, accent, red) =
+            (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent, th.ansi[1]);
+        r.rect(sb.x, sb.y, sb.w, sb.h, sb_bg);
+        let border_x = match self.sidebar_pos {
+            SidebarPosition::Left => sb.x + sb.w - l.scale,
+            SidebarPosition::Right => sb.x,
+        };
+        r.rect(border_x, 0.0, l.scale.max(1.0), sb.h, mix(sb_bg, sb_fg, 0.12));
+
+        let x0 = sb.x + cw;
+        let inner = ((sb.w - 2.0 * cw) / cw).floor().max(4.0) as usize;
+        let (mx, my) = self.mouse;
+        let mut y = l.top + ch * 0.25;
+
+        let Some(session) = self.session.clone() else { return };
+        let _ = (x0, inner, sb_active);
+
+        // Tab list, grouped by session (Rex style), with Arc/Dia-style rows:
+        // rounded single-line tabs with a process icon and a lifted active tab.
+        let bar_h = (ch * 1.7).round();
+        let avail = sb.h - y - ch * 0.5 - bar_h - ch * 0.6;
+        let tabs_h_max =
+            if self.show_files { (avail * self.cfg.sidebar.tabs_fraction).max(ch * 4.0) } else { avail };
+        let tabs_bottom = y + tabs_h_max;
+        let ic = self.icons(r);
+        let inset = (6.0 * l.scale).round();
+        let radius = (8.0 * l.scale).round();
+        let row_h = (ch * 1.75).round();
+        let gap = (2.0 * l.scale).round();
+        let tx = sb.x + inset;
+        let tw = sb.w - 2.0 * inset;
+        let text_y = |ry: f32| ry + ((row_h - ch) / 2.0).round();
+        let hover_bg = with_alpha(mix(sb_bg, sb_fg, 0.5), 0.10);
+        let active_bg = mix(sb_bg, [1.0, 1.0, 1.0, 1.0], 0.13);
+
+        // Sessions in creation order; the attached one uses its live state.
+        let mut groups = self.sessions_cache.clone();
+        match groups.iter_mut().find(|g| g.id == session.id) {
+            Some(g) => *g = session.clone(),
+            None => groups.push(session.clone()),
+        }
+        groups.sort_by_key(|g| (g.created, g.id));
+
+        let dragging = self.drag.as_ref().filter(|d| d.active).map(|d| d.id);
+        self.tab_rects.clear();
+        let mut clipped = false;
+        'groups: for g in &groups {
+            if y + row_h > tabs_bottom + 0.5 {
+                clipped = true;
+                break;
+            }
+            let current = g.id == session.id;
+            let folded = self.collapsed.contains(&g.id);
+            // Group header: chevron, name, tab count; "+" on hover.
+            let hh = (ch * 1.5).round();
+            let hdr = Rect { x: tx, y, w: tw, h: hh };
+            let hover = hdr.contains(mx, my) && dragging.is_none();
+            if hover {
+                r.rrect(hdr.x, hdr.y, hdr.w, hdr.h, radius, hover_bg);
+            }
+            let hy = y + ((hh - ch) / 2.0).round();
+            r.text(tx + cw * 0.6, hy, ic.chevron(!folded), muted, false, 1);
+            let name_color = if current { sb_fg } else { mix(sb_fg, muted, 0.4) };
+            let hx = tx + cw * 2.2;
+            let name_room = ((tx + tw - hx) / cw).floor() as usize;
+            let editing = self.renaming.as_ref().filter(|(id, _)| *id == g.id).map(|(_, t)| t.clone());
+            if let Some(field) = editing {
+                // Inline text field replacing the name.
+                let fw = tx + tw - hx - inset * 0.4;
+                let fy = y + l.scale * 2.0;
+                let fh = hh - l.scale * 4.0;
+                r.rrect(hx - cw * 0.4, fy, fw + cw * 0.4, fh, (5.0 * l.scale).round(), accent);
+                r.rrect(hx - cw * 0.4 + l.scale, fy + l.scale, fw + cw * 0.4 - 2.0 * l.scale, fh - 2.0 * l.scale, (4.0 * l.scale).round(), sb_bg);
+                let room = ((fw / cw).floor() as usize).saturating_sub(1);
+                field.draw(r, hx, hy, room, sb_fg, accent, true);
+                self.hits.push((hdr, Hit::SessionToggle(g.id)));
+                y += hh + gap;
+                if folded {
+                    y += gap * 2.0;
+                    continue;
+                }
+            } else {
+            let used = r.text(hx, hy, &g.name, name_color, true, name_room.saturating_sub(5));
+            if current {
+                r.text(hx + (used as f32 + 0.6) * cw, hy, "●", accent, false, 1);
+            }
+            let plus = Rect { x: tx + tw - hh - inset * 0.4, y, w: hh, h: hh };
+            if hover {
+                let over = plus.contains(mx, my);
+                if over {
+                    r.rrect(plus.x, plus.y, plus.w, plus.h, (5.0 * l.scale).round(), with_alpha(sb_fg, 0.12));
+                }
+                r.text(plus.x + (plus.w - cw) / 2.0, hy, "+", if over { sb_fg } else { muted }, false, 1);
+            } else {
+                let n = g.tabs.len().to_string();
+                r.text(tx + tw - cw * (n.len() as f32 + 0.8), hy, &n, muted, false, n.len());
+            }
+            self.hits.push((hdr, Hit::SessionToggle(g.id)));
+            self.hits.push((plus, Hit::SessionNewTab(g.id)));
+            y += hh + gap;
+            if folded {
+                y += gap * 2.0;
+                continue;
+            }
+            }
+
+            let icon_x = tx + cw * 1.8;
+            let label_x = icon_x + cw * 2.2;
+            let label_cells = ((tx + tw - label_x) / cw).floor().max(1.0) as usize;
+            for (i, tab) in g.tabs.iter().enumerate() {
+                if y + row_h > tabs_bottom + 0.5 {
+                    let more = g.tabs.len() - i;
+                    r.text(label_x, text_y(y), &format!("+{more} more"), muted, false, label_cells);
+                    clipped = true;
+                    break 'groups;
+                }
+                let rect = Rect { x: tx, y, w: tw, h: row_h };
+                if current {
+                    self.tab_rects.push((tab.id, rect));
+                }
+                let active = current && Some(tab.id) == g.active_tab;
+                let hover = rect.contains(mx, my) && dragging.is_none();
+                let dimmed = dragging == Some(tab.id);
+                if active {
+                    r.shadow(rect.x, rect.y + l.scale, rect.w, rect.h, radius, 3.0 * l.scale, [0.0, 0.0, 0.0, 0.35]);
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, radius, active_bg);
+                } else if hover {
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, radius, hover_bg);
+                }
+                let ty = text_y(y);
+                let (glyph, gcolor) = ic.process(tab.process.as_deref());
+                let base = if active { sb_fg } else if current { mix(sb_fg, muted, 0.3) } else { mix(sb_fg, muted, 0.55) };
+                let mut icon_color = gcolor.map(parse_color).unwrap_or(if active { sb_fg } else { muted });
+                let mut label_color = base;
+                if dimmed || tab.exited {
+                    icon_color = with_alpha(icon_color, 0.35);
+                    label_color = with_alpha(label_color, 0.35);
+                }
+                r.text(icon_x, ty, glyph, icon_color, false, 1);
+                let show_close = hover || active;
+                let mut room = label_cells.saturating_sub(if show_close { 3 } else { 1 });
+                if tab.bell {
+                    room = room.saturating_sub(2);
+                    r.text(tx + tw - cw * (if show_close { 4.2 } else { 2.0 }), ty, "●", accent, false, 1);
+                }
+                r.text(label_x, ty, &tab_label(tab), label_color, active, room);
+                let hit = if current { Hit::Tab(tab.id) } else { Hit::RemoteTab(g.id, tab.id) };
+                self.hits.push((rect, hit));
+                if show_close {
+                    let size = (row_h * 0.72).round();
+                    let close = Rect { x: tx + tw - size - inset * 0.6, y: y + (row_h - size) / 2.0, w: size, h: size };
+                    let over = close.contains(mx, my);
+                    if over {
+                        r.rrect(close.x, close.y, close.w, close.h, (5.0 * l.scale).round(), with_alpha(sb_fg, 0.12));
+                    }
+                    let c = if over { sb_fg } else if hover { muted } else { with_alpha(muted, 0.7) };
+                    r.text(close.x + (close.w - cw) / 2.0, ty, "×", c, false, 1);
+                    self.hits.push((close, Hit::CloseTab(tab.id)));
+                }
+                y += row_h + gap;
+            }
+            y += gap * 3.0;
+        }
+
+        // "+ New Session"
+        if !clipped && y + row_h <= tabs_bottom + 0.5 {
+            let rect = Rect { x: tx, y, w: tw, h: row_h };
+            let hover = rect.contains(mx, my);
+            if hover {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, radius, hover_bg);
+            }
+            let c = if hover { sb_fg } else { muted };
+            r.text(tx + cw * 0.6, text_y(y), ic.new_tab(), c, false, 1);
+            r.text(tx + cw * 2.8, text_y(y), "New Session", c, false, ((tw - cw * 2.8) / cw) as usize);
+            self.hits.push((rect, Hit::NewSession));
+            y += row_h;
+        }
+
+        // Drop indicator while dragging a tab.
+        if let Some(id) = dragging {
+            let idx = self.drop_index(id, my);
+            let others: Vec<Rect> = self.tab_rects.iter().filter(|(t, _)| *t != id).map(|(_, r)| *r).collect();
+            let ly = match others.get(idx) {
+                Some(rr) => rr.y - gap / 2.0,
+                None => others.last().map(|rr| rr.y + rr.h + gap / 2.0).unwrap_or(y),
+            };
+            let lh = (2.0 * l.scale).round();
+            r.rrect(tx + inset, ly - lh / 2.0, tw - 2.0 * inset, lh, lh / 2.0, accent);
+        }
+        let _ = red;
+
+        // Icon bar: switches the bottom panel. Sits under the tabs, or at the
+        // bottom of the sidebar when the panel is collapsed.
+        let bar_y = if self.show_files {
+            tabs_bottom.max(y) + ch * 0.2
+        } else {
+            sb.h - bar_h - ch * 0.4
+        };
+        self.draw_panel_bar(r, l, sb, bar_y, bar_h);
+        if !self.show_files {
+            self.files_rect = Rect::default();
+            return;
+        }
+        let y = bar_y + bar_h + ch * 0.4;
+        match self.panel {
+            SidebarPanel::History => self.draw_history_panel(r, l, sb, y),
+            SidebarPanel::Files => self.draw_files_panel(r, l, sb, y),
+            SidebarPanel::Git => self.draw_git_panel(r, l, sb, y),
+        }
+    }
+
+    fn group_name(&self, id: proto::SessionId) -> Option<String> {
+        if let Some(s) = self.session.as_ref().filter(|s| s.id == id) {
+            return Some(s.name.clone());
+        }
+        self.sessions_cache.iter().find(|s| s.id == id).map(|s| s.name.clone())
+    }
+
+    /// Finish (commit = true) or abandon the inline session rename.
+    fn end_rename(&mut self, commit: bool) {
+        if let Some((id, field)) = self.renaming.take() {
+            let name = field.text().trim().to_string();
+            if commit && !name.is_empty() && Some(&name) != self.group_name(id).as_ref() {
+                self.send(ClientMsg::RenameSession { session: id, name });
+                self.send(ClientMsg::ListSessions);
+            }
+        }
+        self.redraw();
+    }
+
+    /// Keys while renaming in the sidebar (editing keys already went to the field).
+    /// Returns false for ⌘ chords so bindings like ⌘Q still work.
+    fn rename_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        match &ev.logical_key {
+            Key::Named(NamedKey::Enter) => self.end_rename(true),
+            Key::Named(NamedKey::Escape) => self.end_rename(false),
+            _ => return !self.mods.super_key(),
+        }
+        true
+    }
+
+    /// The text field that has keyboard focus, if any.
+    fn focused_field(&mut self) -> Option<&mut TextField> {
+        let editor_focused = self.editor_focused();
+        if let Some((_, f)) = &mut self.renaming {
+            return Some(f);
+        }
+        if let Some(h) = &mut self.hist {
+            return Some(&mut h.query);
+        }
+        if self.git.msg_focus {
+            return Some(&mut self.git.message);
+        }
+        if let Some(q) = &mut self.quick {
+            return Some(&mut q.query);
+        }
+        if editor_focused {
+            if let Some(f) = &mut self.find {
+                match f.focus {
+                    0 => return Some(&mut f.query),
+                    1 => return Some(&mut f.replace),
+                    _ => {}
+                }
+            }
+        }
+        self.overlay.as_mut().and_then(|o| o.rename.as_mut())
+    }
+
+    /// Give a key to the focused text field. Returns true if it used it.
+    fn field_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        let mods = self.mods;
+        let Some(field) = self.focused_field() else { return false };
+        let out = field.key(ev, mods);
+        if out == Outcome::Changed {
+            if let Some(h) = &mut self.hist {
+                h.sel = 0;
+            }
+            self.quick_query_changed();
+            self.find_changed();
+        }
+        if out != Outcome::Ignored {
+            self.redraw();
+        }
+        out != Outcome::Ignored
+    }
+
+    /// Text typed via the IME / pasted: goes to the focused field. Returns false if none.
+    fn field_insert(&mut self, text: &str) -> bool {
+        let Some(field) = self.focused_field() else { return false };
+        field.insert(text);
+        if let Some(h) = &mut self.hist {
+            h.sel = 0;
+        }
+        self.quick_query_changed();
+        self.find_changed();
+        self.redraw();
+        true
+    }
+
+    fn open_menu(&mut self, hit: &Hit, x: f32, y: f32) {
+        let items: Vec<(&'static str, MenuAction)> = match *hit {
+            Hit::SessionToggle(id) | Hit::SessionNewTab(id) => vec![
+                ("Rename Session", MenuAction::RenameSession(id)),
+                ("New Tab", MenuAction::NewTab(id)),
+                ("Close Session", MenuAction::CloseSession(id)),
+            ],
+            Hit::Tab(t) | Hit::CloseTab(t) => {
+                let Some(sid) = self.session.as_ref().map(|s| s.id) else { return };
+                vec![
+                    ("Rename Session", MenuAction::RenameSession(sid)),
+                    ("Close Tab", MenuAction::CloseTab(t)),
+                ]
+            }
+            Hit::Git(git::GitHit::File(ref rel)) => {
+                self.git.menu_target = Some(rel.clone());
+                let unv = self.git.changes.iter().any(|c| &c.rel == rel && c.status == '?');
+                vec![
+                    ("Show Diff", MenuAction::Git(0)),
+                    ("Open File", MenuAction::Git(1)),
+                    ("Copy Path", MenuAction::Git(3)),
+                    (if unv { "Delete…" } else { "Rollback…" }, MenuAction::Git(2)),
+                ]
+            }
+            Hit::RemoteTab(sid, t) => vec![
+                ("Rename Session", MenuAction::RenameSession(sid)),
+                ("Close Tab", MenuAction::CloseTab(t)),
+            ],
+            _ => return,
+        };
+        self.menu = Some(ContextMenu { x, y, items });
+        self.redraw();
+    }
+
+    fn draw_menu(&mut self, r: &mut Renderer, l: &Layout) {
+        let Some(menu) = &self.menu else { return };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (mx, my) = self.mouse;
+        let pad = (5.0 * l.scale).round();
+        let item_h = (ch * 1.5).round();
+        let cols = menu.items.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(4) + 4;
+        let w = cols as f32 * cw;
+        let h = item_h * menu.items.len() as f32 + 2.0 * pad;
+        let x = menu.x.min(r.width as f32 - w - pad);
+        let y = menu.y.min(r.height as f32 - h - pad);
+        let radius = (8.0 * l.scale).round();
+        // Clicks anywhere else close the menu.
+        self.hits.push((Rect { x: 0.0, y: 0.0, w: r.width as f32, h: r.height as f32 }, Hit::MenuDismiss));
+        r.shadow(x, y + 2.0 * l.scale, w, h, radius, 8.0 * l.scale, [0.0, 0.0, 0.0, 0.45]);
+        let bg = mix(th.sb_bg, [1.0, 1.0, 1.0, 1.0], 0.07);
+        r.rrect(x, y, w, h, radius, mix(th.sb_bg, th.sb_fg, 0.18));
+        r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, bg);
+        let red = th.ansi[1];
+        let items = menu.items.clone();
+        for (i, (label, action)) in items.into_iter().enumerate() {
+            let iy = y + pad + i as f32 * item_h;
+            let rect = Rect { x: x + pad, y: iy, w: w - 2.0 * pad, h: item_h };
+            let hover = rect.contains(mx, my);
+            if hover {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), th.accent);
+            }
+            let destructive = matches!(action, MenuAction::CloseSession(_) | MenuAction::CloseTab(_) | MenuAction::Git(2));
+            let color = if hover { th.bg } else if destructive { red } else { th.sb_fg };
+            r.text(rect.x + cw, iy + ((item_h - ch) / 2.0).round(), label, color, false, cols - 2);
+            self.hits.push((rect, Hit::MenuItem(action)));
+        }
+    }
+
+    /// Index the dragged tab would take if dropped at y (among the other tabs).
+    fn drop_index(&self, id: TabId, y: f32) -> usize {
+        self.tab_rects.iter().filter(|(t, r)| *t != id && r.y + r.h / 2.0 < y).count()
+    }
+
+    fn icons(&self, r: &Renderer) -> icons::Icons {
+        icons::Icons { nerd: r.glyphs.has_nerd_font() }
+    }
+
+    fn draw_panel_bar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32, h: f32) {
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);
+        let (mx, my) = self.mouse;
+        let rule = mix(sb_bg, sb_fg, 0.1);
+        let lw = l.scale.max(1.0);
+        r.rect(sb.x, y, sb.w, lw, rule);
+        r.rect(sb.x, y + h - lw, sb.w, lw, rule);
+        let ic = self.icons(r);
+        let buttons = [
+            (ic.panel_files(), Hit::Panel(SidebarPanel::Files)),
+            (ic.panel_history(), Hit::Panel(SidebarPanel::History)),
+            (ic.panel_git(), Hit::Panel(SidebarPanel::Git)),
+        ];
+        let bw = (cw * 4.0).round();
+        // Nerd Font icons are ~1.5 cells wide.
+        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let ty = y + ((h - ch) / 2.0).round();
+        let mut x = sb.x + cw;
+        for (icon, hit) in buttons {
+            let rect = Rect { x, y: y + lw, w: bw, h: h - 2.0 * lw };
+            let active = matches!(&hit, Hit::Panel(p) if self.show_files && *p == self.panel);
+            if active {
+                r.rect(rect.x, rect.y, rect.w, rect.h, sb_active);
+                r.rect(rect.x, rect.y + rect.h - (2.0 * l.scale).round(), rect.w, (2.0 * l.scale).round(), accent);
+            } else if rect.contains(mx, my) {
+                r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, sb_active, 0.6));
+            }
+            let color = if active { accent } else if rect.contains(mx, my) { sb_fg } else { muted };
+            r.text(x + (bw - icon_w) / 2.0, ty, icon, color, false, 1);
+            self.hits.push((rect, hit));
+            x += bw + cw * 0.5;
+        }
+        // Settings, right-aligned.
+        let rect = Rect { x: sb.x + sb.w - cw - bw, y: y + lw, w: bw, h: h - 2.0 * lw };
+        let hover = rect.contains(mx, my);
+        if hover {
+            r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, sb_active, 0.6));
+        }
+        r.text(rect.x + (bw - icon_w) / 2.0, ty, ic.settings(), if hover { sb_fg } else { muted }, false, 1);
+        self.hits.push((rect, Hit::Settings));
+    }
+
+    /// Panel header: "TITLE detail…" with the detail's tail kept visible.
+    fn panel_header(&self, r: &mut Renderer, x0: f32, y: f32, inner: usize, title: &str, detail: &str) {
+        let cw = r.glyphs.cell_w;
+        let used = r.text(x0, y, title, self.theme.sb_muted, true, inner);
+        if detail.is_empty() {
+            return;
+        }
+        let max = inner.saturating_sub(used + 1);
+        let count = detail.chars().count();
+        let shown: String = if count > max {
+            let tail: String = detail.chars().skip(count - max.saturating_sub(1)).collect();
+            format!("…{tail}")
+        } else {
+            detail.to_string()
+        };
+        r.text(x0 + (used + 1) as f32 * cw, y, &shown, self.theme.accent, false, max);
+    }
+
+    fn draw_files_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);
+        let x0 = sb.x + cw;
+        let inner = ((sb.w - 2.0 * cw) / cw).floor().max(4.0) as usize;
+        let (mx, my) = self.mouse;
+        let root = self.tree.root.clone();
+        let detail = root.as_ref().map(|p| tilde(p)).unwrap_or_default();
+        self.panel_header(r, x0, y, inner, "FILES", &detail);
+        self.hits.push((Rect { x: sb.x, y, w: sb.w, h: ch }, Hit::FilesHeader));
+        let top = y + ch * 1.35;
+        let bottom = sb.h - ch * 0.5;
+        self.files_rect = Rect { x: sb.x, y: top, w: sb.w, h: (bottom - top).max(0.0) };
+        let visible = ((bottom - top) / ch).floor().max(0.0) as usize;
+        let rows = self.tree.rows();
+        let max_scroll = rows.len().saturating_sub(visible);
+        self.tree.scroll = self.tree.scroll.min(max_scroll);
+        if rows.is_empty() {
+            let msg = if root.is_some() { "(empty)" } else { "(waiting for cwd…)" };
+            r.text(x0, top, msg, muted, false, inner);
+        }
+        let ic = self.icons(r);
+        let guide = mix(sb_bg, sb_fg, 0.16);
+        let lw = l.scale.max(1.0);
+        const INDENT: usize = 2;
+        for (i, row) in rows.iter().skip(self.tree.scroll).take(visible).enumerate() {
+            let ry = top + i as f32 * ch;
+            let rect = Rect { x: sb.x, y: ry, w: sb.w, h: ch };
+            if rect.contains(mx, my) {
+                r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, mix(sb_bg, sb_active, 0.6));
+            }
+            // Children are tabbed one level in per depth, with a guide line per ancestor.
+            let depth = row.depth.min(inner.saturating_sub(6) / INDENT);
+            for d in 0..depth {
+                let gx = (x0 + (d * INDENT) as f32 * cw + cw * 0.5).round();
+                r.rect(gx, ry, lw, ch, guide);
+            }
+            let x = x0 + (depth * INDENT) as f32 * cw;
+            let room = inner.saturating_sub(depth * INDENT);
+            let e = &row.entry;
+            if e.is_dir {
+                r.text(x, ry, ic.chevron(row.expanded), muted, false, 1);
+                r.text(x + 2.0 * cw, ry, ic.folder(row.expanded), accent, false, 1);
+                r.text(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
+                self.hits.push((rect, Hit::Dir(e.path.clone())));
+            } else {
+                let (glyph, color) = ic.file(&e.name);
+                let icon_color = color.map(parse_color).unwrap_or(muted);
+                r.text(x + 2.0 * cw, ry, glyph, icon_color, false, 1);
+                let name_color = mix(sb_fg, muted, 0.25);
+                r.text(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(4));
+                self.hits.push((rect, Hit::File(e.path.clone())));
+            }
+        }
+        // Scrollbar.
+        if max_scroll > 0 {
+            let track = bottom - top;
+            let thumb = (track * visible as f32 / rows.len() as f32).max(ch);
+            let ty = top + (track - thumb) * self.tree.scroll as f32 / max_scroll as f32;
+            let sx = match self.sidebar_pos {
+                SidebarPosition::Left => sb.x + sb.w - 5.0 * l.scale,
+                SidebarPosition::Right => sb.x + 2.0 * l.scale,
+            };
+            r.rect(sx, ty, 3.0 * l.scale, thumb, with_alpha(muted, 0.6));
+        }
+    }
+
+    fn block_color(&self, b: Option<&BlockInfo>) -> Rgba {
+        match b.map(|b| (b.duration_ms.is_some(), b.exit)) {
+            Some((false, _)) => self.theme.accent,
+            Some((true, Some(0))) => self.theme.ansi[2],
+            Some((true, Some(_))) => self.theme.ansi[1],
+            Some((true, None)) | None => self.theme.sb_muted,
+        }
+    }
+
+    /// Command separation: a status bar in the left gutter spanning each command
+    /// and its output, and a rule under the output of every finished command.
+    fn draw_blocks(&self, r: &mut Renderer, l: &Layout, f: &Frame, rows: u16, ys: &[f32]) {
+        if f.marks.is_empty() {
+            return;
+        }
+        let ch = r.glyphs.cell_h;
+        let line = l.scale.round().max(1.0);
+        let blocks = self.blocks.get(&f.tab);
+        let mut ids: Vec<u16> = Vec::new();
+        for m in &f.marks {
+            if !ids.contains(&m.id) {
+                ids.push(m.id);
+            }
+        }
+        let right = l.term.x + l.term.w - self.cfg.window.padding * l.scale;
+        for id in ids {
+            let start = f.marks.iter().find(|m| m.id == id && !m.end).map(|m| m.row);
+            let end = f.marks.iter().filter(|m| m.id == id && m.end).map(|m| m.row).max();
+            let info = blocks.and_then(|v| v.iter().rev().find(|b| (b.id & 0xFFFF) as u16 == id));
+            let running = info.is_some_and(|b| b.duration_ms.is_none());
+            let s = start.unwrap_or(0);
+            let e = end.unwrap_or(if running { f.cursor.1.max(s) } else { rows.saturating_sub(1) });
+            if s >= rows {
+                continue;
+            }
+            let e = e.min(rows - 1);
+            let color = self.block_color(info);
+            let y0 = ys[s as usize].max(l.grid_y);
+            let y1 = ys[e as usize] + ch;
+            if y1 <= l.grid_y {
+                continue;
+            }
+            let bar_w = (2.0 * l.scale).round();
+            let bar_x = l.term.x + ((self.cfg.window.padding * l.scale - bar_w) / 2.0).max(0.0);
+            r.rect(bar_x, y0 + line, bar_w, (y1 - y0 - 2.0 * line).max(line), with_alpha(color, 0.85));
+            if end.is_some() && e + 1 < rows {
+                // Centre the rule in the gap before the next row.
+                let gap = ys[e as usize + 1] - y1;
+                let y = (y1 + (gap - line) / 2.0).round();
+                if y >= l.grid_y {
+                    r.rect(l.grid_x, y, right - l.grid_x, line, mix(self.theme.bg, self.theme.fg, 0.14));
+                }
+            }
+        }
+    }
+
+    /// Sidebar bottom panel: commands run in the active tab, newest first.
+    fn draw_history_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (sb_bg, sb_fg, sb_active, muted) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted);
+        let x0 = sb.x + cw;
+        let inner = ((sb.w - 2.0 * cw) / cw).floor().max(4.0) as usize;
+        let (mx, my) = self.mouse;
+        let blocks: Vec<BlockInfo> = self
+            .active_tab()
+            .and_then(|t| self.blocks.get(&t))
+            .map(|v| v.iter().rev().cloned().collect())
+            .unwrap_or_default();
+        let used = r.text(x0, y, "HISTORY ", muted, true, inner);
+        let hint = format!("{} · ⌘R", blocks.len());
+        let hn = hint.chars().count();
+        if used + hn < inner {
+            r.text(x0 + (inner - hn) as f32 * cw, y, &hint, muted, false, hn);
+        }
+        let top = y + ch * 1.35;
+        let bottom = sb.h - ch * 0.5;
+        self.files_rect = Rect { x: sb.x, y: top, w: sb.w, h: (bottom - top).max(0.0) };
+        let visible = ((bottom - top) / ch).floor().max(0.0) as usize;
+        self.hist_scroll = self.hist_scroll.min(blocks.len().saturating_sub(visible));
+        if blocks.is_empty() {
+            let msg = if self.cfg.shell.integration { "(no commands yet)" } else { "(shell integration off)" };
+            r.text(x0, top, msg, muted, false, inner);
+        }
+        for (i, b) in blocks.iter().skip(self.hist_scroll).take(visible).enumerate() {
+            let ry = top + i as f32 * ch;
+            let rect = Rect { x: sb.x, y: ry, w: sb.w, h: ch };
+            if rect.contains(mx, my) {
+                r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, mix(sb_bg, sb_active, 0.6));
+            }
+            let (icon, color) = match (b.duration_ms, b.exit) {
+                (None, _) => ("●", self.theme.accent),
+                (Some(_), Some(0)) => ("✓", self.theme.ansi[2]),
+                (Some(_), Some(_)) => ("✗", self.theme.ansi[1]),
+                (Some(_), None) => ("·", muted),
+            };
+            r.text(x0, ry, icon, color, true, 1);
+            let dur = b.duration_ms.map(fmt_duration).unwrap_or_else(|| "…".into());
+            let dn = dur.chars().count();
+            let room = inner.saturating_sub(dn + 3);
+            r.text(x0 + 2.0 * cw, ry, &b.command, sb_fg, false, room);
+            r.text(x0 + (inner - dn) as f32 * cw, ry, &dur, muted, false, dn);
+            self.hits.push((rect, Hit::Block(b.id)));
+        }
+    }
+
+    /// Global history search overlay (⌘R).
+    fn draw_hist(&mut self, r: &mut Renderer, l: &Layout) {
+        let Some(h) = &self.hist else { return };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (w, hgt) = (r.width as f32, r.height as f32);
+        r.rect(0.0, 0.0, w, hgt, [0.0, 0.0, 0.0, 0.45]);
+        let items = h.filtered();
+        let cols = ((w / cw) as usize).saturating_sub(8).clamp(30, 90);
+        let max_rows = (((hgt - l.top - ch * 6.0) / ch) as usize / 2).clamp(3, 14);
+        let shown = items.len().min(max_rows).max(1);
+        let bw = cols as f32 * cw + 2.0 * cw;
+        let bh = (shown * 2 + 4) as f32 * ch;
+        let bx = (w - bw) / 2.0;
+        let by = l.top + ch * 2.0;
+        r.rect(bx - l.scale, by - l.scale, bw + 2.0 * l.scale, bh + 2.0 * l.scale, mix(th.sb_bg, th.sb_fg, 0.2));
+        r.rect(bx, by, bw, bh, th.sb_bg);
+        let x0 = bx + cw;
+        let mut y = by + ch * 0.5;
+        let used = r.text(x0, y, "History ", th.sb_fg, true, cols);
+        h.query.draw(r, x0 + used as f32 * cw, y, cols.saturating_sub(used + 22), th.accent, th.accent, false);
+        let hint = "⏎ insert  ↑↓  esc";
+        let hn = hint.chars().count();
+        r.text(x0 + (cols - hn) as f32 * cw, y, hint, th.sb_muted, false, hn);
+        y += ch * 1.5;
+        if items.is_empty() {
+            let msg = if !h.loaded { "loading…" } else if h.entries.is_empty() { "no history yet" } else { "no matches" };
+            r.text(x0, y, msg, th.sb_muted, false, cols);
+        }
+        // Keep the selection in view.
+        let first = h.sel.saturating_sub(max_rows - 1);
+        let mut hits = Vec::new();
+        for (i, e) in items.iter().enumerate().skip(first).take(max_rows) {
+            let rect = Rect { x: bx, y, w: bw, h: ch * 2.0 };
+            if i == h.sel {
+                r.rect(bx + l.scale * 4.0, y, bw - l.scale * 8.0, ch * 2.0, th.sb_active);
+                r.rect(bx + l.scale * 4.0, y, 3.0 * l.scale, ch * 2.0, th.accent);
+            } else if rect.contains(self.mouse.0, self.mouse.1) {
+                r.rect(bx + l.scale * 4.0, y, bw - l.scale * 8.0, ch * 2.0, mix(th.sb_bg, th.sb_active, 0.5));
+            }
+            let (icon, color) = match e.exit {
+                Some(0) => ("✓", th.ansi[2]),
+                Some(_) => ("✗", th.ansi[1]),
+                None => ("·", th.sb_muted),
+            };
+            r.text(x0, y, icon, color, true, 1);
+            let ago = fmt_ago(e.ts);
+            let an = ago.chars().count();
+            r.text(x0 + 2.0 * cw, y, &e.command, th.sb_fg, true, cols.saturating_sub(an + 4));
+            r.text(x0 + (cols - an) as f32 * cw, y, &ago, th.sb_muted, false, an);
+            let mut sub = e.cwd.as_ref().map(|c| tilde(c)).unwrap_or_default();
+            sub.push_str(&format!("  ·  {}", e.session));
+            if let Some(d) = e.duration_ms {
+                sub.push_str(&format!("  ·  {}", fmt_duration(d)));
+            }
+            if let Some(code) = e.exit.filter(|c| *c != 0) {
+                sub.push_str(&format!("  ·  exit {code}"));
+            }
+            r.text(x0 + 2.0 * cw, y + ch, &sub, th.sb_muted, false, cols - 2);
+            hits.push((rect, Hit::HistItem(i)));
+            y += ch * 2.0;
+        }
+        self.hits.extend(hits);
+    }
+
+    fn draw_overlay(&mut self, r: &mut Renderer, l: &Layout) {
+        let Some(ov) = &self.overlay else { return };
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (w, h) = (r.width as f32, r.height as f32);
+        r.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.45]);
+
+        let cols = ((w / cw) as usize).saturating_sub(8).clamp(30, 76);
+        let n = ov.sessions.len().max(1);
+        let rows = n * 2 + 3;
+        let bw = cols as f32 * cw + 2.0 * cw;
+        let bh = rows as f32 * ch;
+        let bx = (w - bw) / 2.0;
+        let by = (l.top + ch * 2.0).min((h - bh) / 2.0).max(l.top);
+        r.rect(bx - l.scale, by - l.scale, bw + 2.0 * l.scale, bh + 2.0 * l.scale, mix(th.sb_bg, th.sb_fg, 0.2));
+        r.rect(bx, by, bw, bh, th.sb_bg);
+
+        let x0 = bx + cw;
+        let mut y = by + ch * 0.5;
+        r.text(x0, y, "Sessions", th.sb_fg, true, cols);
+        let hint = "⏎ attach  n new  r rename  x kill  esc";
+        let hn = hint.chars().count().min(cols.saturating_sub(10));
+        r.text(x0 + (cols - hn) as f32 * cw, y, hint, th.sb_muted, false, hn);
+        y += ch * 1.5;
+
+        if ov.sessions.is_empty() {
+            r.text(x0, y, "loading…", th.sb_muted, false, cols);
+        }
+        let current = self.session.as_ref().map(|s| s.id);
+        let mut hits = Vec::new();
+        for (i, s) in ov.sessions.iter().enumerate() {
+            let rect = Rect { x: bx, y, w: bw, h: ch * 2.0 };
+            let selected = i == ov.sel;
+            if selected {
+                r.rect(bx + l.scale * 4.0, y, bw - l.scale * 8.0, ch * 2.0, th.sb_active);
+                r.rect(bx + l.scale * 4.0, y, 3.0 * l.scale, ch * 2.0, th.accent);
+            } else if rect.contains(self.mouse.0, self.mouse.1) {
+                r.rect(bx + l.scale * 4.0, y, bw - l.scale * 8.0, ch * 2.0, mix(th.sb_bg, th.sb_active, 0.5));
+            }
+            let is_current = Some(s.id) == current;
+            let dot = if is_current { "●" } else if s.clients > 0 { "◉" } else { "○" };
+            r.text(x0, y, dot, if is_current { th.accent } else { th.sb_muted }, false, 1);
+            match (&ov.rename, selected) {
+                (Some(field), true) => {
+                    field.draw(r, x0 + 2.0 * cw, y, cols / 2, th.sb_fg, th.accent, true);
+                }
+                _ => {
+                    r.text(x0 + 2.0 * cw, y, &s.name, th.sb_fg, true, cols / 2);
+                }
+            }
+            let meta = format!(
+                "{} tab{}{}",
+                s.tabs.len(),
+                if s.tabs.len() == 1 { "" } else { "s" },
+                if s.clients > 0 { format!(" · {} attached", s.clients) } else { String::new() }
+            );
+            let mn = meta.chars().count();
+            r.text(x0 + cols.saturating_sub(mn) as f32 * cw, y, &meta, th.sb_muted, false, mn);
+            let titles: Vec<String> = s.tabs.iter().take(6).map(|t| t.title.clone()).collect();
+            let cwd = s
+                .tabs
+                .iter()
+                .find(|t| Some(t.id) == s.active_tab)
+                .and_then(|t| t.cwd.as_ref())
+                .map(|c| tilde(c))
+                .unwrap_or_default();
+            let sub = format!("{cwd}  ·  {}", titles.join(", "));
+            r.text(x0 + 2.0 * cw, y + ch, &sub, th.sb_muted, false, cols - 2);
+            hits.push((rect, Hit::Overlay(i)));
+            y += ch * 2.0;
+        }
+        self.hits.extend(hits);
+    }
+
+    fn draw_status(&mut self, r: &mut Renderer, l: &Layout) {
+        let Some((msg, t)) = &self.status else { return };
+        if t.elapsed() > Duration::from_secs(3) {
+            self.status = None;
+            return;
+        }
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let n = msg.chars().count().min(((l.term.w / cw) as usize).saturating_sub(4));
+        let x = l.term.x + l.term.w - (n as f32 + 3.0) * cw;
+        let y = r.height as f32 - ch * 2.2;
+        r.rect(x, y, (n as f32 + 2.0) * cw, ch * 1.4, self.theme.sb_active);
+        r.text(x + cw, y + ch * 0.2, msg, self.theme.sb_fg, false, n);
+    }
+}
+
+fn open_config() {
+    let path = Config::path();
+    if !path.exists() {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&path, config::EXAMPLE);
+    }
+    let _ = std::process::Command::new("open").arg("-t").arg(&path).spawn();
+}
+
+fn mtime() -> Option<SystemTime> {
+    std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok()
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("wicterm")
+            .with_inner_size(LogicalSize::new(self.cfg.window.width, self.cfg.window.height))
+            .with_min_inner_size(LogicalSize::new(360, 200));
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true);
+        }
+        let window = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.fatal = Some(format!("window: {e}"));
+                el.exit();
+                return;
+            }
+        };
+        window.set_ime_allowed(true);
+        self.apply_icon();
+        let scale = window.scale_factor() as f32;
+        let glyphs = Glyphs::new(
+            &self.cfg.font.family,
+            &self.cfg.font.fallback,
+            self.font_size * scale,
+            self.cfg.font.line_height,
+        );
+        match Renderer::new(window.clone(), glyphs) {
+            Ok(r) => self.r = Some(r),
+            Err(e) => {
+                self.fatal = Some(format!("GPU init failed: {e:#}"));
+                el.exit();
+                return;
+            }
+        }
+        self.window = Some(window);
+        if let Err(e) = self.connect() {
+            self.fatal = Some(format!("{e:#}"));
+            el.exit();
+            return;
+        }
+        self.restore_state();
+        self.agent_listener = agent::listen(self.proxy.clone());
+        self.redraw();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        match ev {
+            UserEvent::Server(msg) => self.on_server(msg, el),
+            UserEvent::Lsp(ev) => self.on_lsp(ev),
+            UserEvent::Agent(req) => self.on_agent(req),
+            UserEvent::FileChanged(p) => self.on_file_changed(p),
+            UserEvent::Git(s) => self.on_git(*s),
+            UserEvent::GitDone(d) => self.on_git_done(d),
+            UserEvent::Disconnected => {
+                self.fatal = Some("lost connection to the wicterm daemon".into());
+                el.exit();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // The tab list shows every session, so keep the list fresh.
+        if self.sidebar_visible && self.last_sessions_req.elapsed() >= Duration::from_secs(2) {
+            self.last_sessions_req = Instant::now();
+            self.send(ClientMsg::ListSessions);
+        }
+        if self.last_cfg_check.elapsed() >= Duration::from_secs(1) {
+            self.check_config();
+            self.check_files();
+            self.save_state();
+            self.update_watch();
+            self.git_tick(false);
+            // Keep the file tree fresh even when nothing else happens.
+            if self.show_files && self.sidebar_visible {
+                self.redraw();
+            }
+        }
+        let mut next = self.last_cfg_check + Duration::from_secs(1);
+        if let Some(t) = self.bell_until {
+            if Instant::now() < t {
+                next = next.min(t);
+            } else {
+                self.bell_until = None;
+                self.redraw();
+            }
+        }
+        if let Some((_, t)) = &self.status {
+            next = next.min(*t + Duration::from_millis(3050));
+        }
+        if let Some(t) = self.hover_tick() {
+            next = next.min(t);
+        }
+        if let Some(t) = self.watch_tick() {
+            next = next.min(t);
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                if self.confirm_exit() {
+                    self.send(ClientMsg::Detach);
+                    el.exit();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(r) = &mut self.r {
+                    r.resize(size.width, size.height);
+                }
+                self.sync_size(false);
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.apply_font(),
+            WindowEvent::Focused(f) => {
+                self.focused = f;
+                self.last_focus = Instant::now();
+                if self.mouse_mode() & mode::FOCUS_REPORT != 0 {
+                    let seq = if f { "\x1b[I" } else { "\x1b[O" };
+                    self.type_text(seq);
+                }
+                self.redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.update_cursor_icon();
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if self.field_insert(&text) || self.overlay.is_some() {
+                } else if self.editor_focused() {
+                    self.editor_insert(&text);
+                } else {
+                    self.type_text(&text);
+                }
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                // A focused text field gets editing keys (and ⌘A/C/X/V) first.
+                if self.field_key(&event) {
+                    return;
+                }
+                if self.renaming.is_some() && self.rename_key(&event) {
+                    return;
+                }
+                if self.git_key(&event) {
+                    return;
+                }
+                if self.quick.is_some() && !self.mods.super_key() {
+                    self.quick_key(&event);
+                    return;
+                }
+                // The editor gets keys before the bindings (⌘C/⌘V/⌘Z/⌘S… are editing there).
+                let modal = self.overlay.is_some() || self.hist.is_some() || self.quick.is_some() || self.menu.is_some();
+                if self.editor_focused() && !modal && self.review_key(&event) {
+                    return;
+                }
+                if self.find_focused() && !modal {
+                    // Typing in the find bar: Enter/Esc/Tab here, never into the file.
+                    if self.find_key(&event) {
+                        return;
+                    }
+                } else if self.editor_focused() && !modal && self.editor_key(&event) {
+                    return;
+                }
+                if self.menu.is_some() {
+                    if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                        self.menu = None;
+                        self.redraw();
+                        return;
+                    }
+                }
+                // Bindings first (⌘ chords keep working while the overlay is open).
+                if let Some(ch) = input::chord(&event, self.mods) {
+                    if let Some(action) = self.bindings.get(&ch).cloned() {
+                        let modal = self.overlay.is_some() || self.hist.is_some() || self.quick.is_some();
+                        if !modal || self.mods.super_key() {
+                            if action == "sessions" && self.overlay.is_some() {
+                                self.overlay = None;
+                                self.redraw();
+                            } else if action == "history" && self.hist.is_some() {
+                                self.hist = None;
+                                self.redraw();
+                            } else {
+                                self.action(&action, el);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if self.hist.is_some() {
+                    self.hist_key(&event);
+                    return;
+                }
+                if self.overlay.is_some() {
+                    self.overlay_key(&event);
+                    return;
+                }
+                if self.editor_focused() {
+                    return; // never leak editor keys to the shell
+                }
+                if self.edit_key(&event) {
+                    return;
+                }
+                let app_cursor = self.mouse_mode() & mode::APP_CURSOR != 0;
+                self.expected_cursor = None;
+                if let Some(bytes) =
+                    input::key_bytes(&event, self.mods, app_cursor, self.cfg.window.option_as_alt)
+                {
+                    if let Some(tab) = self.active_tab() {
+                        self.selection = None;
+                        self.send(ClientMsg::Input { tab, data: bytes });
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let old = self.mouse;
+                self.mouse = (position.x as f32, position.y as f32);
+                if !self.files.is_empty() {
+                    self.hover_moved(self.mouse.0, self.mouse.1);
+                }
+                self.update_cursor_icon();
+                if self.selecting {
+                    if let (Some(c), Some((a, _))) = (self.cell_at(self.mouse.0, self.mouse.1), self.selection) {
+                        self.selection = Some((a, c));
+                        self.redraw();
+                    }
+                } else if self.mouse_buttons & 1 != 0
+                    && self.mouse_mode() & (mode::MOUSE_DRAG | mode::MOUSE_MOTION) != 0
+                {
+                    let (a, b) = (self.cell_at(old.0, old.1), self.cell_at(self.mouse.0, self.mouse.1));
+                    if let (Some(a), Some(b)) = (a, b) {
+                        if a != b {
+                            self.report_mouse(32, b, true);
+                        }
+                    }
+                }
+                if self.split_drag {
+                    if let Some(l) = self.layout() {
+                        let avail = (l.term.h - l.top).max(1.0);
+                        self.split = ((self.mouse.1 - l.top) / avail).clamp(0.15, 0.9);
+                        self.redraw();
+                    }
+                } else if self.editor_selecting {
+                    self.editor_drag(self.mouse.0, self.mouse.1);
+                } else if self.layout().and_then(|l| l.editor.zip(l.divider)).is_some_and(|(e, d)| {
+                    let (mx, my) = self.mouse;
+                    e.contains(mx, my) || d.contains(mx, my) || e.contains(old.0, old.1) || d.contains(old.0, old.1)
+                }) {
+                    self.redraw();
+                }
+                if let Some(d) = &mut self.drag {
+                    let ch = self.r.as_ref().map(|r| r.glyphs.cell_h).unwrap_or(16.0);
+                    if !d.active && (self.mouse.1 - d.start_y).abs() > ch * 0.6 {
+                        d.active = true;
+                    }
+                }
+                // Hover effects in the sidebar/overlay.
+                let sb = self.layout().and_then(|l| l.sidebar);
+                let in_sb = sb.is_some_and(|s| s.contains(self.mouse.0, self.mouse.1));
+                let was_sb = sb.is_some_and(|s| s.contains(old.0, old.1));
+                if in_sb || was_sb || self.overlay.is_some() || self.hist.is_some() {
+                    self.redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = self.mouse;
+                let pressed = state == ElementState::Pressed;
+                let bcode: u8 = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => return,
+                };
+                if pressed && self.git.msg_focus && !matches!(self.sidebar_hit(x, y), Some(Hit::Git(git::GitHit::Message))) {
+                    self.git.msg_focus = false;
+                    self.redraw();
+                }
+                if pressed {
+                    self.mouse_buttons |= 1 << bcode;
+                } else {
+                    self.mouse_buttons &= !(1 << bcode);
+                }
+                if self.menu.is_some() {
+                    if pressed && bcode == 0 {
+                        if let Some(h) = self.sidebar_hit(x, y) {
+                            self.click_hit(h);
+                        }
+                    } else if pressed && bcode == 2 {
+                        self.menu = None;
+                        self.redraw();
+                    }
+                    return;
+                }
+                if pressed && self.renaming.is_some() {
+                    // Clicking elsewhere commits the new name.
+                    let on_field = matches!(self.sidebar_hit(x, y), Some(Hit::SessionToggle(id)) if self.renaming.as_ref().is_some_and(|r| r.0 == id));
+                    if on_field {
+                        return;
+                    }
+                    self.end_rename(true);
+                }
+                if self.overlay.is_some() || self.hist.is_some() || self.quick.is_some() {
+                    if pressed && bcode == 0 {
+                        match self.sidebar_hit(x, y) {
+                            Some(h @ (Hit::Overlay(_) | Hit::HistItem(_) | Hit::Quick(_))) => self.click_hit(h),
+                            _ => {
+                                self.overlay = None;
+                                self.hist = None;
+                                self.quick = None;
+                                self.redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
+                if !pressed && bcode == 0 {
+                    if let Some(d) = self.drag.take() {
+                        if d.active {
+                            let to = self.drop_index(d.id, y);
+                            self.send(ClientMsg::MoveTab { tab: d.id, to });
+                            self.redraw();
+                            return;
+                        }
+                    }
+                }
+                // Editor: completion list, divider drag, tabs, text.
+                if bcode == 0 && !pressed {
+                    if self.split_drag {
+                        self.split_drag = false;
+                        self.sync_size(false);
+                        self.redraw();
+                        return;
+                    }
+                    if self.editor_selecting {
+                        self.editor_selecting = false;
+                        return;
+                    }
+                }
+                if pressed && bcode == 0 {
+                    if let Some(Hit::CompletionItem(i)) = self.sidebar_hit(x, y) {
+                        self.click_completion(i);
+                        return;
+                    }
+                }
+                if let Some(l) = self.layout() {
+                    if let (Some(ed_rect), Some(div)) = (l.editor, l.divider) {
+                        if pressed && bcode == 0 && div.contains(x, y) {
+                            self.split_drag = true;
+                            return;
+                        }
+                        if ed_rect.contains(x, y) {
+                            if pressed && bcode == 0 {
+                                match self.sidebar_hit(x, y) {
+                                    Some(h @ (Hit::FileTab(_) | Hit::FileTabClose(_) | Hit::Find(_) | Hit::Review(_))) => self.click_hit(h),
+                                    _ => {
+                                        if self.editor_geom.is_some_and(|g| y >= g.text.y && y < g.text.y + g.text.h) {
+                                            self.editor_press(x, y);
+                                        } else {
+                                            self.focus_editor = true;
+                                            self.redraw();
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if pressed && l.term.contains(x, y) && y >= l.grid_y - 2.0 && self.focus_editor {
+                            // Clicking the terminal gives it the keyboard.
+                            self.focus_editor = false;
+                            self.close_completion();
+                            self.redraw();
+                        }
+                    }
+                }
+                let in_sidebar = self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y));
+                if in_sidebar {
+                    if pressed && bcode == 2 {
+                        if let Some(h) = self.sidebar_hit(x, y) {
+                            self.open_menu(&h, x, y);
+                        }
+                        return;
+                    }
+                    if pressed && bcode == 0 {
+                        if let Some(h) = self.sidebar_hit(x, y) {
+                            if let Hit::Tab(id) = h {
+                                self.drag = Some(TabDrag { id, start_y: y, active: false });
+                            }
+                            self.click_hit(h);
+                        }
+                    }
+                    return;
+                }
+                if !pressed && bcode == 0 && self.selecting {
+                    self.selecting = false;
+                    let single = self.term_click.is_some_and(|c| c.2 == 1);
+                    let cell = self.cell_at(x, y);
+                    if single && cell.is_some() && cell == self.press_cell && !self.mods.shift_key() {
+                        // A plain click: no selection; inside the command it moves the cursor.
+                        self.selection = None;
+                        self.click_to_move(cell.unwrap());
+                        self.redraw();
+                    }
+                    return;
+                }
+                let Some(cell) = self.cell_at(x, y) else { return };
+                let reporting = self.mouse_mode() & mode::MOUSE_REPORT != 0 && !self.mods.shift_key();
+                if reporting {
+                    self.report_mouse(bcode, cell, pressed);
+                    return;
+                }
+                if bcode == 0 && pressed {
+                    let count = match self.term_click {
+                        Some((t, c, n)) if c == cell && t.elapsed() < Duration::from_millis(400) => n % 3 + 1,
+                        _ => 1,
+                    };
+                    self.term_click = Some((Instant::now(), cell, count));
+                    self.press_cell = Some(cell);
+                    self.kbd_sel = None;
+                    self.mouse_select(cell, count);
+                    self.redraw();
+                } else if bcode == 1 && pressed {
+                    self.paste();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let ch = self.r.as_ref().map(|r| r.glyphs.cell_h).unwrap_or(16.0);
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * self.cfg.terminal.scroll_multiplier,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / ch,
+                };
+                self.scroll_accum += lines;
+                let n = self.scroll_accum.trunc() as i32;
+                if n == 0 {
+                    return;
+                }
+                self.scroll_accum -= n as f32;
+                let (x, y) = self.mouse;
+                if self.hist.is_some() {
+                    if let Some(h) = &mut self.hist {
+                        let s = h.sel as i32 - n;
+                        h.sel = s.max(0) as usize;
+                    }
+                    self.redraw();
+                    return;
+                }
+                if self.layout().and_then(|l| l.editor).is_some_and(|e| e.contains(x, y)) {
+                    if self.review_scroll(n) {
+                        return;
+                    }
+                    self.editor_scroll(n, self.mods.shift_key());
+                    return;
+                }
+                if self.files_rect.contains(x, y) {
+                    if self.panel == SidebarPanel::History {
+                        let s = self.hist_scroll as i32 - n;
+                        self.hist_scroll = s.max(0) as usize;
+                    } else if self.panel == SidebarPanel::Git {
+                        let g = &mut self.git;
+                        let sc = if g.tab == 0 { &mut g.scroll } else { &mut g.log_scroll };
+                        *sc = (*sc as i32 - n).max(0) as usize;
+                    } else {
+                        let s = self.tree.scroll as i32 - n;
+                        self.tree.scroll = s.max(0) as usize;
+                    }
+                    self.redraw();
+                    return;
+                }
+                if self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    return;
+                }
+                let Some(tab) = self.active_tab() else { return };
+                let m = self.mouse_mode();
+                if m & mode::MOUSE_REPORT != 0 && !self.mods.shift_key() {
+                    if let Some(cell) = self.cell_at(x, y) {
+                        let b = if n > 0 { 64 } else { 65 };
+                        for _ in 0..n.unsigned_abs().min(10) {
+                            self.report_mouse(b, cell, true);
+                        }
+                    }
+                } else if m & mode::ALT_SCREEN != 0 && m & mode::ALT_SCROLL != 0 {
+                    let app = m & mode::APP_CURSOR != 0;
+                    let seq = match (n > 0, app) {
+                        (true, true) => "\x1bOA",
+                        (true, false) => "\x1b[A",
+                        (false, true) => "\x1bOB",
+                        (false, false) => "\x1b[B",
+                    };
+                    let data = seq.repeat(n.unsigned_abs() as usize).into_bytes();
+                    self.send(ClientMsg::Input { tab, data });
+                } else if m & mode::ALT_SCREEN == 0 {
+                    self.send(ClientMsg::Scroll { tab, delta: n });
+                }
+            }
+            WindowEvent::RedrawRequested => self.draw(),
+            _ => {}
+        }
+    }
+}

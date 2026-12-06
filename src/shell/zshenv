@@ -1,0 +1,12 @@
+# wicterm shell integration bootstrap (loaded via ZDOTDIR). Restores the user's
+# ZDOTDIR, sources their .zshenv, then installs the wicterm hooks.
+if [[ -n "${WICTERM_ORIG_ZDOTDIR-}" ]]; then
+  ZDOTDIR="$WICTERM_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+unset WICTERM_ORIG_ZDOTDIR
+[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && builtin source "${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -o interactive && -n "${WICTERM_SHELL_DIR-}" ]]; then
+  builtin source "$WICTERM_SHELL_DIR/wicterm.zsh"
+fi
