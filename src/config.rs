@@ -22,6 +22,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub editor: EditorConfig,
     pub colors: ColorsConfig,
+    pub updates: UpdatesConfig,
     /// Map of key chord ("cmd+t", "cmd+shift+]") to action name.
     /// Entries here are merged over the default bindings; use "none" to unbind.
     pub keybindings: HashMap<String, String>,
@@ -152,6 +153,25 @@ pub struct ColorsConfig {
     pub bright: [String; 8],
 }
 
+/// New versions from GitHub releases.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Look for new versions at startup and every few hours.
+    pub check: bool,
+    /// Smallest kind of release to be told about: "patch" (every release),
+    /// "minor" (minor and major) or "major" (major only).
+    pub notify: crate::update::Level,
+    /// GitHub repository the releases come from.
+    pub repo: String,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true, notify: crate::update::Level::Patch, repo: "emilioag/wicterm".into() }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -162,6 +182,7 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             editor: EditorConfig::default(),
             colors: ColorsConfig::default(),
+            updates: UpdatesConfig::default(),
             keybindings: HashMap::new(),
         }
     }
@@ -283,6 +304,7 @@ impl Config {
             ("cmd+w", "close_tab"),
             ("cmd+j", "toggle_editor_focus"),
             ("cmd+p", "open_file"),
+            ("cmd+shift+p", "command_palette"),
             ("cmd+n", "new_file"),
             ("cmd+s", "save_file"),
             ("cmd+shift+s", "save_as"),
@@ -436,6 +458,11 @@ word_completion = true # fall back to words from open files
 # python = ["pylsp"]
 # rust = ["rust-analyzer"]
 
+[updates]              # new versions from GitHub releases (⇧⌘P › Update, or `wicterm update`)
+check = true           # look at startup and every 6 hours
+notify = "patch"       # smallest release to be told about: "patch" (all), "minor", "major"
+repo = "emilioag/wicterm"
+
 [colors]
 foreground = "#d4d7e0"
 background = "#16181d"
@@ -453,7 +480,7 @@ bright = ["#5c6370", "#ff7a85", "#b5e890", "#ffd68a", "#82c4ff", "#de9bf0", "#7f
 # toggle_files toggle_history history prev_command next_command copy_last_output
 # toggle_sidebar_position sessions new_session detach copy paste
 # clear_scrollback font_bigger font_smaller font_reset open_config quit
-# scroll_page_up scroll_page_down toggle_editor_focus open_file close_file
+# scroll_page_up scroll_page_down toggle_editor_focus open_file command_palette check_updates update_app close_file
 # next_file prev_file new_file save_file save_as find replace find_next
 # find_prev goto_definition go_back hide hide_others minimize none
 [keybindings]

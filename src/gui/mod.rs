@@ -4,6 +4,8 @@ mod filetree;
 mod edit;
 mod agent;
 mod git;
+mod palette;
+mod updates;
 mod watch;
 mod editor;
 mod find;
@@ -52,6 +54,8 @@ pub enum UserEvent {
     Git(Box<git::Snapshot>),
     /// A git command started from the panel finished.
     GitDone(git::Done),
+    /// Update check / download / install progress.
+    Update(updates::UpdateEvent),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -147,6 +151,8 @@ enum Hit {
     Review(u8),
     /// Something in the git panel.
     Git(git::GitHit),
+    /// "↑ 0.2.0" in the icon bar: install the new version.
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -377,6 +383,12 @@ struct App {
     /// Mouse pointer shape currently set on the window.
     cursor_icon: winit::window::CursorIcon,
     git: git::Git,
+    /// Action chosen in the command palette, run once the loop is idle
+    /// (actions need the event loop).
+    pending_action: Option<String>,
+    /// Palette commands used lately, newest first.
+    recent_cmds: Vec<String>,
+    updates: updates::Updates,
     lsp: lsp::Lsp,
     scroll_accum: f32,
     focused: bool,
@@ -461,6 +473,9 @@ impl App {
             watch: None,
             cursor_icon: winit::window::CursorIcon::Default,
             git: git::Git::default(),
+            pending_action: None,
+            recent_cmds: Vec::new(),
+            updates: updates::Updates::default(),
             lsp,
             scroll_accum: 0.0,
             focused: true,
@@ -710,6 +725,17 @@ impl App {
                     self.open_quick();
                 }
                 self.redraw();
+            }
+            "check_updates" => self.check_updates(true),
+            "update_app" => self.start_update(),
+            "command_palette" => {
+                let open = self.quick.as_ref().is_some_and(|q| q.icons || q.query.text().starts_with('>'));
+                if open {
+                    self.quick = None;
+                    self.redraw();
+                } else {
+                    self.open_palette();
+                }
             }
             "next_file" | "prev_file" => {
                 let n = self.files.len();
@@ -1346,6 +1372,7 @@ impl App {
             Hit::Find(c) => self.click_find(c),
             Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
             Hit::Git(h) => self.git_click(h, double),
+            Hit::Update => self.start_update(),
             Hit::Divider => {}
             Hit::CompletionItem(i) => self.click_completion(i),
             Hit::Quick(i) => self.quick_open_selected(Some(i)),
@@ -2288,6 +2315,19 @@ impl App {
         }
         // Settings, right-aligned.
         let rect = Rect { x: sb.x + sb.w - cw - bw, y: y + lw, w: bw, h: h - 2.0 * lw };
+        // A new version: "↑ 0.2.0" just left of the gear.
+        if let Some(rel) = &self.updates.available {
+            let label = format!("↑ {}", crate::update::fmt(rel.version));
+            let n = label.chars().count();
+            let pw = (n as f32 + 2.0) * cw;
+            let pr = Rect { x: rect.x - pw - cw * 0.5, y: y + h * 0.18, w: pw, h: h * 0.64 };
+            if pr.x > x {
+                let hover = pr.contains(mx, my);
+                r.rrect(pr.x, pr.y, pr.w, pr.h, pr.h / 2.0, with_alpha(accent, if hover { 0.4 } else { 0.22 }));
+                r.text(pr.x + cw, ty, &label, if hover { sb_fg } else { accent }, true, n);
+                self.hits.push((pr, Hit::Update));
+            }
+        }
         let hover = rect.contains(mx, my);
         if hover {
             r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, sb_active, 0.6));
@@ -2719,6 +2759,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FileChanged(p) => self.on_file_changed(p),
             UserEvent::Git(s) => self.on_git(*s),
             UserEvent::GitDone(d) => self.on_git_done(d),
+            UserEvent::Update(ev) => self.on_update(ev),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
@@ -2727,6 +2768,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(a) = self.pending_action.take() {
+            self.action(&a, el);
+        }
         // The tab list shows every session, so keep the list fresh.
         if self.sidebar_visible && self.last_sessions_req.elapsed() >= Duration::from_secs(2) {
             self.last_sessions_req = Instant::now();
@@ -2738,6 +2782,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_state();
             self.update_watch();
             self.git_tick(false);
+            self.update_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
                 self.redraw();

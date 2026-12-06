@@ -105,6 +105,8 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 ### Personalización
 
 - **Icono de la app elegible**: cuatro montañas (Mulhacén, Teide, Aneto, Cervino) en tres estilos: `alba` (colores de amanecer), `noche` (cresta como línea verde de terminal) y `minimo` (solo la silueta); el sol que asoma es el cursor del terminal. Se elige con `icon = "<montaña>-<estilo>"` en `[window]` (por defecto `mulhacen-minimo`) y el Dock cambia al guardar la config. `wicterm icon` los lista y `wicterm icon NOMBRE TAMAÑO salida.png` exporta uno. El icono del Finder sale de `scripts/bundle.sh` (`ICON=teide-alba scripts/bundle.sh` para usar otro).
+- **Paleta de comandos** (⇧⌘P), como en VS Code: todos los comandos de wicterm agrupados por categoría (Preferences, File, Edit, Go, View, Terminal, Session, Window) con su atajo, búsqueda difusa y los usados recientemente arriba. Desde ella se abre la configuración y se cambia el icono de la app con vista previa en el Dock (se guarda en `config.toml`). Comparte la caja con ⌘P: escribir `>` pasa a comandos y borrarlo vuelve a archivos.
+- **Actualizaciones desde GitHub**: comprueba al arrancar y cada 6 horas si hay una versión nueva en las releases. Si la hay, aparece un botón «↑ 0.2.0» en la barra del sidebar; un clic (o ⇧⌘P › *Update to Latest Version*) la descarga, verifica su SHA-256, sustituye `Wicterm.app` y ofrece reiniciar (las sesiones siguen vivas). En `[updates]` decides de qué te avisa: `notify = "patch"` (todas, por defecto), `"minor"` (minor y major) o `"major"`; `check = false` lo desactiva. También desde el terminal: `wicterm update` o `wicterm update --check`.
 - **Configuración por dotfile** (`~/.config/wicterm/config.toml`) con **recarga en caliente**: fuente, colores, sidebar, shell, scrollback y keybindings.
 
 ### Además
@@ -138,6 +140,7 @@ wicterm kill-server         para el daemon (mata todas las sesiones)
 wicterm config [--init]     muestra la ruta de la config / crea un ejemplo
 wicterm agents [install|uninstall|status]
                             conecta Claude Code, Codex, Gemini CLI y opencode
+wicterm update [--check]    instala la última versión de GitHub (--check: solo mira)
 wicterm icon [list | NOMBRE TAMAÑO salida.png]
                             lista los iconos o exporta uno como PNG
 ```
@@ -153,6 +156,7 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘Y | panel de histórico de la tab en el sidebar |
 | ⌘⌥G | panel de Git en el sidebar |
 | ⌘P | abrir archivo por nombre |
+| ⇧⌘P | paleta de comandos |
 | ⌘J | alternar foco editor / terminal |
 | ⌘N | archivo nuevo |
 | ⌘S / ⇧⌘S | guardar / guardar como |
@@ -208,6 +212,10 @@ block_spacing = 0.8    # espacio alrededor del separador entre comandos
 args = ["-l"]
 integration = true     # bloques + histórico (zsh/bash/fish)
 
+[updates]
+check = true           # buscar versiones nuevas al arrancar y cada 6 horas
+notify = "patch"       # avisar de: "patch" (todas), "minor" (minor y major), "major"
+
 [colors]
 background = "#16181d"
 accent = "#7aa2f7"
@@ -232,6 +240,7 @@ accent = "#7aa2f7"
 - `src/gui/git.rs`: panel de Git (llama a `git` en hilos aparte).
 - `src/mcp.rs`, `src/agents.rs`, `src/gui/agent.rs`, `src/gui/watch.rs`: servidor MCP para agentes, instalador de su configuración, socket de cada ventana con la revisión de diffs, y vigilancia de los archivos que cambian los agentes.
 - `src/icon.rs`: los doce iconos, dibujados con tiny-skia.
+- `src/update.rs`, `src/gui/updates.rs`, `src/gui/palette.rs`: actualización desde las releases de GitHub y paleta de comandos.
 - Socket, pid y log del daemon: `~/Library/Application Support/wicterm/` (o `$WICTERM_RUNTIME_DIR`).
 
 ## Pendiente para próximas versiones

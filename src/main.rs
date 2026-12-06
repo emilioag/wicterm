@@ -5,6 +5,7 @@ mod gui;
 mod mcp;
 mod agents;
 mod icon;
+mod update;
 mod proto;
 mod pty;
 
@@ -29,6 +30,7 @@ USAGE:
     wicterm agents [install|uninstall|status] [claude codex gemini opencode]
                                 connect coding agents to the terminal and editor
     wicterm mcp                 MCP server the agents launch (not run by hand)
+    wicterm update [--check]    install the latest release from GitHub (--check: only look)
     wicterm icon [list | NAME SIZE OUT.png]
                                 list the app icons, or write one as PNG
     wicterm config [--init]     print the config path (--init writes an example)
@@ -78,6 +80,7 @@ fn main() {
         "mcp" => mcp::run(),
         "agents" => agents::cmd(&args[1..]),
         "icon" => icon::cli(&args[1..]),
+        "update" => update::cli(&args[1..], &config::Config::load().updates.repo),
         "config" => config_cmd(args.get(1).map(String::as_str)),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");

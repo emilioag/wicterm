@@ -33,6 +33,16 @@ pub struct QuickOpen {
     pub root: PathBuf,
     pub files: Vec<String>,
     pub sel: usize,
+    /// Files are listed on first need (the palette may never need them).
+    pub loaded: bool,
+    /// Picking the app icon (palette › Change App Icon…).
+    pub icons: bool,
+}
+
+/// A row of the quick-open box.
+pub enum QuickItem {
+    File(String),
+    Cmd(super::palette::Entry),
 }
 
 pub enum SaveChoice {
@@ -118,7 +128,7 @@ pub struct EditorGeom {
     pub cols: usize,
 }
 
-fn fuzzy(hay: &str, needle: &str) -> Option<i32> {
+pub(super) fn fuzzy(hay: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -1355,6 +1365,24 @@ impl App {
             .clone()
             .or_else(|| self.files.get(self.active_file).and_then(|f| f.path.parent().map(Path::to_path_buf)))
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| "/".into()));
+        self.quick = Some(QuickOpen { query: TextField::default(), root, files: Vec::new(), sel: 0, loaded: false, icons: false });
+        self.ensure_quick_files();
+        self.redraw();
+    }
+
+    /// True while the box lists commands (query starts with `>`) or icons.
+    fn quick_is_palette(q: &QuickOpen) -> bool {
+        q.icons || q.query.text().starts_with('>')
+    }
+
+    /// List the files under the root the first time they are needed.
+    fn ensure_quick_files(&mut self) {
+        let Some(q) = &mut self.quick else { return };
+        if q.loaded || Self::quick_is_palette(q) {
+            return;
+        }
+        q.loaded = true;
+        let root = q.root.clone();
         let mut files = Vec::new();
         let mut stack = vec![root.clone()];
         const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache", "Library"];
@@ -1378,13 +1406,31 @@ impl App {
             }
         }
         files.sort();
-        self.quick = Some(QuickOpen { query: TextField::default(), root, files, sel: 0 });
-        self.redraw();
+        q.files = files;
     }
 
-    fn quick_matches(&self) -> Vec<String> {
+    pub(super) fn quick_matches(&self) -> Vec<QuickItem> {
         let Some(q) = &self.quick else { return vec![] };
-        let query = q.query.text();
+        let text = q.query.text();
+        if Self::quick_is_palette(q) {
+            let query = if q.icons { text.trim() } else { text[1..].trim() };
+            let mut scored: Vec<(i32, usize, super::palette::Entry)> = self
+                .palette_entries()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    // Match the words after "Category: " first, then the whole label.
+                    let tail = e.label.split_once(": ").map(|(_, t)| t).unwrap_or(&e.label);
+                    let s = fuzzy(tail, query).map(|s| s + 200).or_else(|| fuzzy(&e.label, query))?;
+                    Some((s, i, e))
+                })
+                .collect();
+            if !query.is_empty() {
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            }
+            return scored.into_iter().map(|(_, _, e)| QuickItem::Cmd(e)).collect();
+        }
+        let query = text;
         let mut scored: Vec<(i32, &String)> = q
             .files
             .iter()
@@ -1395,16 +1441,32 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
-        scored.into_iter().take(200).map(|(_, f)| f.clone()).collect()
+        scored.into_iter().take(200).map(|(_, f)| QuickItem::File(f.clone())).collect()
     }
 
     pub(super) fn quick_key(&mut self, ev: &winit::event::KeyEvent) {
-        let n = self.quick_matches().len();
+        let matches = self.quick_matches();
+        let n = matches.len();
         let Some(q) = &mut self.quick else { return };
+        let icons = q.icons;
         match &ev.logical_key {
-            Key::Named(NamedKey::Escape) => self.quick = None,
-            Key::Named(NamedKey::ArrowDown) => q.sel = (q.sel + 1).min(n.saturating_sub(1)),
-            Key::Named(NamedKey::ArrowUp) => q.sel = q.sel.saturating_sub(1),
+            Key::Named(NamedKey::Escape) => {
+                self.quick = None;
+                if icons {
+                    self.apply_icon(); // drop the preview
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
+                q.sel = if matches!(ev.logical_key, Key::Named(NamedKey::ArrowDown)) {
+                    (q.sel + 1).min(n.saturating_sub(1))
+                } else {
+                    q.sel.saturating_sub(1)
+                };
+                let sel = q.sel;
+                if let Some(QuickItem::Cmd(e)) = matches.get(sel) {
+                    self.palette_preview(Some(&e.cmd));
+                }
+            }
             Key::Named(NamedKey::Enter) => self.quick_open_selected(None),
             _ => {}
         }
@@ -1413,9 +1475,16 @@ impl App {
 
     pub(super) fn quick_open_selected(&mut self, i: Option<usize>) {
         let matches = self.quick_matches();
-        let Some(q) = self.quick.take() else { return };
-        if let Some(f) = matches.get(i.unwrap_or(q.sel)) {
-            self.open_file(&q.root.join(f));
+        let Some(q) = &self.quick else { return };
+        let k = i.unwrap_or(q.sel);
+        match matches.into_iter().nth(k) {
+            Some(QuickItem::File(f)) => {
+                let path = q.root.join(f);
+                self.quick = None;
+                self.open_file(&path);
+            }
+            Some(QuickItem::Cmd(e)) => self.run_palette(e.cmd),
+            None => {}
         }
         self.redraw();
     }
@@ -1424,6 +1493,7 @@ impl App {
         if let Some(q) = &mut self.quick {
             q.sel = 0;
         }
+        self.ensure_quick_files();
     }
 
     pub(super) fn draw_quick(&mut self, r: &mut Renderer, l: &Layout) {
@@ -1447,21 +1517,44 @@ impl App {
         r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, th.sb_bg);
         let x0 = x + cw;
         let ty = y + ch * 0.6;
-        let used = r.text(x0, ty, "Open ", th.sb_fg, true, cols);
+        let palette = Self::quick_is_palette(q);
+        let title = if q.icons { "App Icon " } else if palette { "" } else { "Open " };
+        let used = r.text(x0, ty, title, th.sb_fg, true, cols);
         q.query.draw(r, x0 + used as f32 * cw, ty, cols.saturating_sub(used + 2), th.accent, th.accent, false);
         let mut ry = y + ch * 2.1;
         if matches.is_empty() {
-            r.text(x0, ry, if q.files.is_empty() { "no files" } else { "no matches" }, th.sb_muted, false, cols);
+            let msg = if palette { "no matching commands" } else if q.files.is_empty() { "no files" } else { "no matches" };
+            r.text(x0, ry, msg, th.sb_muted, false, cols);
         }
         let first = q.sel.saturating_sub(shown - 1);
         let ic = self.icons(r);
         let mut hits = Vec::new();
-        for (k, f) in matches.iter().enumerate().skip(first).take(shown) {
+        for (k, item) in matches.iter().enumerate().skip(first).take(shown) {
             let rect = Rect { x: x + 4.0 * l.scale, y: ry, w: w - 8.0 * l.scale, h: row_h };
             if k == q.sel {
                 r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), th.sb_active);
             }
             let ty = ry + ((row_h - ch) / 2.0).round();
+            let f = match item {
+                QuickItem::Cmd(e) => {
+                    let dn = e.detail.chars().count();
+                    let room = cols.saturating_sub(dn + 3);
+                    // "Category: " muted, the command itself in full colour.
+                    let (cat, name) = match e.label.split_once(": ") {
+                        Some((c, n)) => (format!("{c}: "), n.to_string()),
+                        None => (String::new(), e.label.clone()),
+                    };
+                    let used = r.text(x0, ty, &cat, th.sb_muted, false, room);
+                    r.text(x0 + used as f32 * cw, ty, &name, th.sb_fg, k == q.sel, room.saturating_sub(used));
+                    if dn > 0 {
+                        r.text(x0 + (cols - dn - 1) as f32 * cw, ty, &e.detail, th.sb_muted, false, dn);
+                    }
+                    hits.push((rect, Hit::Quick(k)));
+                    ry += row_h;
+                    continue;
+                }
+                QuickItem::File(f) => f,
+            };
             let (base, dir) = match f.rsplit_once('/') {
                 Some((d, b)) => (b, d),
                 None => (f.as_str(), ""),
