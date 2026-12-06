@@ -1,6 +1,6 @@
 [package]
 name = "wicterm"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "GPU-accelerated terminal for macOS with persistent sessions"
 license = "MIT"
@@ -36,5 +36,5 @@ codegen-units = 1
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", features = ["NSData"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSWindow", "NSView", "NSButton", "NSControl"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry"] }

@@ -5,6 +5,7 @@ mod edit;
 mod agent;
 mod git;
 mod palette;
+mod macwin;
 mod updates;
 mod watch;
 mod editor;
@@ -153,6 +154,8 @@ enum Hit {
     Git(git::GitHit),
     /// "↑ 0.2.0" in the icon bar: install the new version.
     Update,
+    /// Title bar buttons (theme "wicterm"): run this action.
+    Action(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,6 +188,9 @@ impl Rect {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 }
+
+/// Title bar height (points) when the tabs live in it.
+const TAB_BAR_H: f32 = 38.0;
 
 struct Layout {
     scale: f32,
@@ -389,6 +395,8 @@ struct App {
     /// Palette commands used lately, newest first.
     recent_cmds: Vec<String>,
     updates: updates::Updates,
+    /// Title bar height in points (taller with tabs in the title bar).
+    titlebar_h: f32,
     lsp: lsp::Lsp,
     scroll_accum: f32,
     focused: bool,
@@ -476,6 +484,7 @@ impl App {
             pending_action: None,
             recent_cmds: Vec::new(),
             updates: updates::Updates::default(),
+            titlebar_h: 28.0,
             lsp,
             scroll_accum: 0.0,
             focused: true,
@@ -559,7 +568,7 @@ impl App {
         let (w, h) = (r.width as f32, r.height as f32);
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let pad = self.cfg.window.padding * scale;
-        let top = 28.0 * scale;
+        let top = self.titlebar_h * scale;
         let sb_w = if self.sidebar_visible {
             (self.cfg.sidebar.width as f32 * cw + 2.0 * cw).min(w * 0.6)
         } else {
@@ -654,6 +663,9 @@ impl App {
                 self.show_files = cfg.sidebar.show_files;
                 self.panel = cfg.sidebar.panel;
                 let icon_changed = cfg.window.icon != self.cfg.window.icon;
+                if cfg.window.theme.titlebar_tabs() != self.cfg.window.theme.titlebar_tabs() {
+                    self.toast("theme changed: reopen wicterm to update the title bar");
+                }
                 self.tree.set_show_hidden(cfg.sidebar.show_hidden);
                 if font_changed {
                     self.font_size = cfg.font.size;
@@ -1373,6 +1385,7 @@ impl App {
             Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
             Hit::Git(h) => self.git_click(h, double),
             Hit::Update => self.start_update(),
+            Hit::Action(a) => self.pending_action = Some(a.into()),
             Hit::Divider => {}
             Hit::CompletionItem(i) => self.click_completion(i),
             Hit::Quick(i) => self.quick_open_selected(Some(i)),
@@ -1749,6 +1762,7 @@ impl App {
         }
         self.r = Some(r);
         self.update_cursor_icon();
+        self.place_traffic_lights();
     }
 
     fn draw_terminal(&mut self, r: &mut Renderer, l: &Layout) {
@@ -1884,6 +1898,10 @@ impl App {
     }
 
     fn draw_titlebar(&mut self, r: &mut Renderer, l: &Layout) {
+        if self.file_tabs_in_titlebar() {
+            self.draw_tab_strip(r, l);
+            return;
+        }
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let Some(s) = &self.session else { return };
         let title = s
@@ -1897,6 +1915,131 @@ impl App {
         let x = l.term.x + (l.term.w - n as f32 * cw) / 2.0;
         let y = ((l.top - ch) / 2.0).max(0.0);
         r.text(x, y, &title, self.theme.sb_muted, false, max);
+    }
+
+    /// Theme "wicterm" puts the open files' tabs in the (taller) title bar.
+    fn file_tabs_in_titlebar(&self) -> bool {
+        self.cfg.window.theme.titlebar_tabs() && self.titlebar_h > 28.0
+    }
+
+    /// Theme "wicterm": the open files as pills in the title bar, next to the
+    /// traffic lights, with a sidebar toggle, "+", search and settings.
+    fn draw_tab_strip(&mut self, r: &mut Renderer, l: &Layout) {
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (bar_bg, fg, muted) = (th.sb_bg, th.sb_fg, th.sb_muted);
+        let s = l.scale;
+        let (w, h) = (r.width as f32, l.top);
+        let lw = s.max(1.0);
+        r.rect(0.0, 0.0, w, h, bar_bg);
+        r.rect(0.0, h - lw, w, lw, mix(bar_bg, fg, 0.08));
+        let (mx, my) = self.mouse;
+        let ic = self.icons(r);
+        let pill_h = (h - 12.0 * s).round();
+        let py = ((h - pill_h) / 2.0).round();
+        let radius = (7.0 * s).round();
+        let ty = py + ((pill_h - ch) / 2.0).round();
+        let gap = (4.0 * s).round();
+        let hover_bg = with_alpha(fg, 0.07);
+        let active_bg = mix(bar_bg, [1.0, 1.0, 1.0, 1.0], 0.11);
+        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let mut hits = Vec::new();
+        // A square icon button; returns its rect.
+        let button = |r: &mut Renderer, x: f32, glyph: &str, hit: Hit, hits: &mut Vec<(Rect, Hit)>| {
+            let b = Rect { x, y: py, w: pill_h, h: pill_h };
+            let over = b.contains(mx, my);
+            if over {
+                r.rrect(b.x, b.y, b.w, b.h, radius, hover_bg);
+            }
+            r.text(b.x + (b.w - icon_w) / 2.0, ty, glyph, if over { fg } else { muted }, false, 1);
+            hits.push((b, hit));
+            b
+        };
+
+        // Left: traffic lights (AppKit), then the sidebar toggle.
+        let tog = button(r, (78.0 * s).round(), ic.sidebar(), Hit::Action("toggle_sidebar"), &mut hits);
+        let mut x = tog.x + tog.w + gap * 2.0;
+
+        // Right: settings, then a search field that opens the palette.
+        let gear = button(r, w - pill_h - 10.0 * s, ic.settings(), Hit::Settings, &mut hits);
+        let keys = palette::chord_label("cmd+shift+p");
+        let sw = (cw * 24.0).min((w * 0.22).max(cw * 12.0));
+        let search = Rect { x: gear.x - gap * 2.0 - sw, y: py, w: sw, h: pill_h };
+        let over = search.contains(mx, my);
+        r.rrect(search.x, search.y, search.w, search.h, radius, if over { hover_bg } else { with_alpha(fg, 0.045) });
+        let mut sx = search.x + cw;
+        if !ic.search().is_empty() {
+            r.text(sx, ty, ic.search(), muted, false, 1);
+            sx += cw * 2.2;
+        }
+        let room = ((search.x + search.w - sx) / cw) as usize;
+        r.text(sx, ty, "Search", if over { fg } else { muted }, false, room.saturating_sub(keys.chars().count() + 1));
+        let kn = keys.chars().count();
+        if room > kn + 8 {
+            r.text(search.x + search.w - cw * (kn as f32 + 1.0), ty, &keys, with_alpha(muted, 0.8), false, kn);
+        }
+        hits.push((search, Hit::Action("command_palette")));
+
+        // Open files, as wide as their names within limits, shrinking to fit.
+        // With none open, the terminal's title sits in the middle as before.
+        let end = search.x - gap * 3.0 - pill_h - gap;
+        if self.files.is_empty() {
+            let title = self
+                .session
+                .as_ref()
+                .and_then(|s| s.tabs.iter().find(|t| Some(t.id) == s.active_tab))
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            let max = ((end - x) / cw).max(0.0) as usize;
+            let n = title.chars().map(char_width).sum::<usize>().min(max);
+            let tx = (x + (end - x - n as f32 * cw) / 2.0).max(x);
+            r.text(tx, ty, &title, muted, false, max);
+        } else {
+            let focused = self.editor_focused() && self.focused;
+            let files: Vec<(String, bool)> = self.files.iter().map(|f| (f.name(), f.dirty)).collect();
+            let want = |n: &String| (n.chars().map(char_width).sum::<usize>().clamp(6, 26) as f32 + 6.5) * cw;
+            let total: f32 = files.iter().map(|(n, _)| want(n) + gap).sum();
+            let avail = (end - x).max(0.0);
+            let fit = (total > avail).then(|| ((avail / files.len() as f32) - gap).max(cw * 7.0));
+            for (i, (name, dirty)) in files.iter().enumerate() {
+                let tw = fit.unwrap_or_else(|| want(name)).round();
+                if x + tw > end + 0.5 {
+                    break;
+                }
+                let rect = Rect { x, y: py, w: tw, h: pill_h };
+                let active = i == self.active_file;
+                let hover = rect.contains(mx, my);
+                if active {
+                    r.shadow(rect.x, rect.y + s, rect.w, rect.h, radius, 3.0 * s, [0.0, 0.0, 0.0, 0.3]);
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, radius, if focused { active_bg } else { mix(bar_bg, active_bg, 0.7) });
+                } else if hover {
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, radius, hover_bg);
+                }
+                let (glyph, gcolor) = ic.file(name);
+                r.text(x + cw, ty, glyph, gcolor.map(parse_color).unwrap_or(muted), false, 1);
+                let label_color = if active { fg } else if hover { mix(fg, muted, 0.3) } else { muted };
+                let lx = x + cw * 3.2;
+                let room = ((x + tw - lx) / cw - 2.6).max(1.0) as usize;
+                r.text(lx, ty, name, label_color, active, room);
+                hits.push((rect, Hit::FileTab(i)));
+                let size = (pill_h * 0.68).round();
+                let close = Rect { x: x + tw - size - gap, y: py + (pill_h - size) / 2.0, w: size, h: size };
+                let over = close.contains(mx, my);
+                if over {
+                    r.rrect(close.x, close.y, close.w, close.h, (5.0 * s).round(), with_alpha(fg, 0.12));
+                }
+                let cx = close.x + (close.w - cw) / 2.0;
+                if *dirty && !over {
+                    r.text(cx, ty, "●", if active { fg } else { muted }, false, 1);
+                } else if hover || active {
+                    r.text(cx, ty, "×", if over { fg } else { muted }, false, 1);
+                }
+                hits.push((close, Hit::FileTabClose(i)));
+                x += tw + gap;
+            }
+            button(r, x + gap, "+", Hit::Action("new_file"), &mut hits);
+        }
+        self.hits.extend(hits);
     }
 
     fn draw_sidebar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect) {
@@ -2683,6 +2826,15 @@ impl App {
 }
 
 impl App {
+    /// Keep the traffic lights centred in the taller title bar.
+    fn place_traffic_lights(&self) {
+        if let Some(w) = &self.window {
+            if self.titlebar_h > 28.0 {
+                macwin::place_traffic_lights(w, self.titlebar_h as f64, 14.0);
+            }
+        }
+    }
+
     /// Open config.toml in wicterm's own editor (creating it from the
     /// example first). Saving it applies the changes within a second.
     fn open_config(&mut self) {
@@ -2731,6 +2883,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         window.set_ime_allowed(true);
+        if self.cfg.window.theme.titlebar_tabs() {
+            self.titlebar_h = TAB_BAR_H;
+            macwin::place_traffic_lights(&window, TAB_BAR_H as f64, 14.0);
+        }
         self.apply_icon();
         let scale = window.scale_factor() as f32;
         let glyphs = Glyphs::new(
@@ -2829,6 +2985,7 @@ impl ApplicationHandler<UserEvent> for App {
                     r.resize(size.width, size.height);
                 }
                 self.sync_size(false);
+                self.place_traffic_lights();
                 self.redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => self.apply_font(),
@@ -2980,7 +3137,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let sb = self.layout().and_then(|l| l.sidebar);
                 let in_sb = sb.is_some_and(|s| s.contains(self.mouse.0, self.mouse.1));
                 let was_sb = sb.is_some_and(|s| s.contains(old.0, old.1));
-                if in_sb || was_sb || self.overlay.is_some() || self.hist.is_some() {
+                let top = self.layout().map(|l| l.top).unwrap_or(0.0);
+                let in_bar = self.titlebar_h > 28.0 && (self.mouse.1 < top || old.1 < top);
+                if in_sb || was_sb || in_bar || self.overlay.is_some() || self.hist.is_some() {
                     self.redraw();
                 }
             }
@@ -3093,6 +3252,22 @@ impl ApplicationHandler<UserEvent> for App {
                             self.redraw();
                         }
                     }
+                }
+                // Theme "wicterm": the title bar holds the tabs and buttons.
+                // Empty space there is left to AppKit (drag / double-click).
+                let in_bar = self.cfg.window.theme.titlebar_tabs()
+                    && self.layout().is_some_and(|l| self.titlebar_h > 28.0 && y < l.top);
+                if in_bar {
+                    if pressed && (bcode == 0 || bcode == 2) {
+                        if let Some(h) = self.sidebar_hit(x, y) {
+                            if bcode == 2 {
+                                self.open_menu(&h, x, y);
+                            } else {
+                                self.click_hit(h);
+                            }
+                        }
+                    }
+                    return;
                 }
                 let in_sidebar = self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y));
                 if in_sidebar {

@@ -38,6 +38,15 @@ impl Icons {
         if self.nerd { "\u{f013}" } else { "⚙" }
     }
 
+    /// Show / hide the sidebar (title bar button).
+    pub fn sidebar(&self) -> &'static str {
+        if self.nerd { "\u{f0db}" } else { "\u{2261}" }
+    }
+
+    pub fn search(&self) -> &'static str {
+        if self.nerd { "\u{f002}" } else { "" }
+    }
+
     pub fn new_tab(&self) -> &'static str {
         if self.nerd { "\u{f067}" } else { "+" }
     }

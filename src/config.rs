@@ -51,6 +51,25 @@ pub struct WindowConfig {
     /// Dock icon: "<mountain>-<style>", mountains mulhacen, teide, aneto,
     /// cervino; styles alba, noche, minimo (`wicterm icon` lists them).
     pub icon: String,
+    /// Look of the window: "wicterm" (graphite, file tabs in the title bar) or
+    /// "classic" (blue-grey, file tabs above the editor). `[colors]` overrides the
+    /// theme's colours one by one.
+    pub theme: ThemeName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeName {
+    #[default]
+    Wicterm,
+    Classic,
+}
+
+impl ThemeName {
+    /// Open files as pill tabs in the title bar (else above the editor).
+    pub fn titlebar_tabs(self) -> bool {
+        self == ThemeName::Wicterm
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +215,14 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1200, height: 760, padding: 6.0, option_as_alt: true, icon: crate::icon::DEFAULT.into() }
+        Self {
+            width: 1200,
+            height: 760,
+            padding: 6.0,
+            option_as_alt: true,
+            icon: crate::icon::DEFAULT.into(),
+            theme: ThemeName::default(),
+        }
     }
 }
 
@@ -229,6 +255,38 @@ impl Default for TerminalConfig {
 
 impl Default for ColorsConfig {
     fn default() -> Self {
+        Self::for_theme(ThemeName::default())
+    }
+}
+
+impl ColorsConfig {
+    pub fn for_theme(theme: ThemeName) -> Self {
+        match theme {
+            ThemeName::Wicterm => Self::graphite(),
+            ThemeName::Classic => Self::classic(),
+        }
+    }
+
+    /// Neutral greys with near-white highlights (the "wicterm" theme).
+    fn graphite() -> Self {
+        let s = |v: &[&str; 8]| v.map(String::from);
+        Self {
+            foreground: "#e4e4e7".into(),
+            background: "#111112".into(),
+            cursor: "#e4e4e7".into(),
+            selection: "#3a3a40".into(),
+            sidebar_background: "#18181a".into(),
+            sidebar_foreground: "#d4d4d8".into(),
+            sidebar_active: "#2a2a2e".into(),
+            sidebar_muted: "#77777f".into(),
+            accent: "#e4e4e7".into(),
+            normal: s(&["#2a2a2e", "#ef6f6c", "#8fd18b", "#e8c46a", "#7ab0f5", "#c792ea", "#6fd0c8", "#d4d4d8"]),
+            bright: s(&["#5a5a63", "#ff8b88", "#a8e6a3", "#f5d68a", "#9cc6ff", "#dcaeff", "#8fe3db", "#fafafa"]),
+        }
+    }
+
+    /// The original blue-grey palette (the "classic" theme).
+    fn classic() -> Self {
         let s = |v: &[&str; 8]| v.map(String::from);
         Self {
             foreground: "#d4d7e0".into(),
@@ -284,8 +342,28 @@ impl Config {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&path)?;
-        let cfg: Config = toml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    /// Parse a config file. Colours start from the theme's palette and each
+    /// key in `[colors]` replaces one. Values equal to the classic palette
+    /// (what older example configs spelled out) count as unset under another
+    /// theme, so those configs get the new default look.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut cfg: Config = toml::from_str(text)?;
+        let doc: toml::Table = toml::from_str(text)?;
+        let theme = cfg.window.theme;
+        let mut colors = toml::Table::try_from(ColorsConfig::for_theme(theme))?;
+        let classic = toml::Table::try_from(ColorsConfig::classic())?;
+        if let Some(user) = doc.get("colors").and_then(|v| v.as_table()) {
+            for (k, v) in user {
+                if theme != ThemeName::Classic && classic.get(k) == Some(v) {
+                    continue;
+                }
+                colors.insert(k.clone(), v.clone());
+            }
+        }
+        cfg.colors = colors.try_into()?;
         Ok(cfg)
     }
 
@@ -426,6 +504,7 @@ option_as_alt = true
 # Styles: alba (dawn colours), noche (night, green terminal ridge), minimo
 # (plain silhouette). See them with `wicterm icon`.
 icon = "mulhacen-minimo"
+theme = "wicterm"      # "wicterm" (graphite, open files as tabs in the title bar) | "classic"
 
 [sidebar]
 visible = true
@@ -463,18 +542,18 @@ check = true           # look at startup and every 6 hours
 notify = "patch"       # smallest release to be told about: "patch" (all), "minor", "major"
 repo = "emilioag/wicterm"
 
-[colors]
-foreground = "#d4d7e0"
-background = "#16181d"
-cursor = "#f2c66d"
-selection = "#3a4256"
-sidebar_background = "#1c1f26"
-sidebar_foreground = "#c3c8d4"
-sidebar_active = "#2c3240"
-sidebar_muted = "#6b7385"
-accent = "#7aa2f7"
-normal = ["#2a2e38", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#c8ccd4"]
-bright = ["#5c6370", "#ff7a85", "#b5e890", "#ffd68a", "#82c4ff", "#de9bf0", "#7fd4df", "#ffffff"]
+[colors]               # overrides the theme's colours; uncomment what you want to change
+# foreground = "#e4e4e7"
+# background = "#111112"
+# cursor = "#e4e4e7"
+# selection = "#3a3a40"
+# sidebar_background = "#18181a"
+# sidebar_foreground = "#d4d4d8"
+# sidebar_active = "#2a2a2e"
+# sidebar_muted = "#77777f"
+# accent = "#e4e4e7"
+# normal = ["#2a2a2e", "#ef6f6c", "#8fd18b", "#e8c46a", "#7ab0f5", "#c792ea", "#6fd0c8", "#d4d4d8"]
+# bright = ["#5a5a63", "#ff8b88", "#a8e6a3", "#f5d68a", "#9cc6ff", "#dcaeff", "#8fe3db", "#fafafa"]
 
 # Actions: new_tab close_tab next_tab prev_tab select_tab_N toggle_sidebar
 # toggle_files toggle_history history prev_command next_command copy_last_output
@@ -491,6 +570,24 @@ bright = ["#5c6370", "#ff7a85", "#b5e890", "#ffd68a", "#82c4ff", "#de9bf0", "#7f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn themes_and_color_overrides() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.window.theme, ThemeName::Wicterm);
+        assert_eq!(c.colors.background, "#111112");
+        let c = Config::parse("[window]\ntheme = \"classic\"\n").unwrap();
+        assert_eq!(c.colors.background, "#16181d");
+        // A single override keeps the rest of the theme.
+        let c = Config::parse("[colors]\naccent = \"#ff0000\"\n").unwrap();
+        assert_eq!((c.colors.accent.as_str(), c.colors.background.as_str()), ("#ff0000", "#111112"));
+        // Classic values copied from an old example config do not pin the old look...
+        let c = Config::parse("[colors]\nbackground = \"#16181d\"\nforeground = \"#abcdef\"\n").unwrap();
+        assert_eq!((c.colors.background.as_str(), c.colors.foreground.as_str()), ("#111112", "#abcdef"));
+        // ...and the example itself parses to the default look.
+        let c = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(c.colors.background, "#111112");
+    }
 
     #[test]
     fn default_bindings_are_normalized() {

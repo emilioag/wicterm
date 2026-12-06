@@ -107,6 +107,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 - **Icono de la app elegible**: cuatro montañas (Mulhacén, Teide, Aneto, Cervino) en tres estilos: `alba` (colores de amanecer), `noche` (cresta como línea verde de terminal) y `minimo` (solo la silueta); el sol que asoma es el cursor del terminal. Se elige con `icon = "<montaña>-<estilo>"` en `[window]` (por defecto `mulhacen-minimo`) y el Dock cambia al guardar la config. `wicterm icon` los lista y `wicterm icon NOMBRE TAMAÑO salida.png` exporta uno. El icono del Finder sale de `scripts/bundle.sh` (`ICON=teide-alba scripts/bundle.sh` para usar otro).
 - **Paleta de comandos** (⇧⌘P), como en VS Code: todos los comandos de wicterm agrupados por categoría (Preferences, File, Edit, Go, View, Terminal, Session, Window) con su atajo, búsqueda difusa y los usados recientemente arriba. Desde ella se abre la configuración y se cambia el icono de la app con vista previa en el Dock (se guarda en `config.toml`). Comparte la caja con ⌘P: escribir `>` pasa a comandos y borrarlo vuelve a archivos.
 - **Actualizaciones desde GitHub**: comprueba al arrancar y cada 6 horas si hay una versión nueva en las releases. Si la hay, aparece un botón «↑ 0.2.0» en la barra del sidebar; un clic (o ⇧⌘P › *Update to Latest Version*) la descarga, verifica su SHA-256, sustituye `Wicterm.app` y ofrece reiniciar (las sesiones siguen vivas). En `[updates]` decides de qué te avisa: `notify = "patch"` (todas, por defecto), `"minor"` (minor y major) o `"major"`; `check = false` lo desactiva. También desde el terminal: `wicterm update` o `wicterm update --check`.
+- **Tema `wicterm`** (por defecto): paleta grafito neutra y los archivos abiertos como pestañas redondeadas en la barra de título, junto a los semáforos, con botón para mostrar u ocultar el sidebar, un campo *Search* que abre la paleta y el engranaje de ajustes. Las terminales siguen en el sidebar. `[window] theme = "classic"` vuelve al aspecto anterior (pestañas de archivos sobre el editor). Los colores de `[colors]` sustituyen uno a uno los del tema.
 - **Configuración por dotfile** (`~/.config/wicterm/config.toml`) con **recarga en caliente**: fuente, colores, sidebar, shell, scrollback y keybindings.
 
 ### Además
@@ -204,6 +205,7 @@ show_hidden = false
 
 [window]
 icon = "mulhacen-minimo"   # <montaña>-<estilo>; `wicterm icon` los lista
+theme = "wicterm"          # "wicterm" (archivos como pestañas en la barra de título) | "classic"
 
 [terminal]
 block_spacing = 0.8    # espacio alrededor del separador entre comandos
@@ -216,8 +218,7 @@ integration = true     # bloques + histórico (zsh/bash/fish)
 check = true           # buscar versiones nuevas al arrancar y cada 6 horas
 notify = "patch"       # avisar de: "patch" (todas), "minor" (minor y major), "major"
 
-[colors]
-background = "#16181d"
+[colors]               # sustituye colores del tema, uno a uno
 accent = "#7aa2f7"
 ```
 

@@ -1051,13 +1051,18 @@ impl App {
         r.rect(area.x, area.y, area.w, area.h, bg);
 
         // ---- tab bar
-        let tb = (ch * 1.8).round();
-        r.rect(area.x, area.y, area.w, tb, sb_bg);
-        r.rect(area.x, area.y + tb - l.scale, area.w, l.scale.max(1.0), mix(sb_bg, fg, 0.1));
+        // Theme "wicterm" shows the file tabs in the title bar instead.
+        let in_titlebar = self.file_tabs_in_titlebar();
+        let tb = if in_titlebar { 0.0 } else { (ch * 1.8).round() };
+        if !in_titlebar {
+            r.rect(area.x, area.y, area.w, tb, sb_bg);
+            r.rect(area.x, area.y + tb - l.scale, area.w, l.scale.max(1.0), mix(sb_bg, fg, 0.1));
+        }
         let ic = self.icons(r);
         let mut x = area.x;
         let ty = area.y + ((tb - ch) / 2.0).round();
-        let names: Vec<(String, bool)> = self.files.iter().map(|f| (f.name(), f.dirty)).collect();
+        let names: Vec<(String, bool)> =
+            if in_titlebar { Vec::new() } else { self.files.iter().map(|f| (f.name(), f.dirty)).collect() };
         for (i, (name, dirty)) in names.iter().enumerate() {
             let label_cells = name.chars().count().min(24);
             let w = (label_cells as f32 + 6.0) * cw;
