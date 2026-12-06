@@ -1,0 +1,92 @@
+name: Release
+
+# Push a tag like v0.1.0 (matching `version` in Cargo.toml) to build the macOS
+# app and publish it as a GitHub release. Notes come from
+# .github/release-notes/<tag>.md when present, else they are generated.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: Build macOS app (universal)
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $VERSION"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build Apple Silicon and Intel binaries
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Make a universal binary
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/wicterm \
+            target/aarch64-apple-darwin/release/wicterm \
+            target/x86_64-apple-darwin/release/wicterm
+          lipo -info dist/wicterm
+
+      - name: Bundle Wicterm.app
+        run: BIN=dist/wicterm scripts/bundle.sh
+
+      - name: Package .dmg and .zip
+        run: |
+          NAME="Wicterm-${VERSION}-macos-universal"
+          STAGE=$(mktemp -d)/Wicterm
+          mkdir -p "$STAGE"
+          cp -R target/release/Wicterm.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Wicterm ${VERSION}" -srcfolder "$STAGE" \
+            -ov -format UDZO "dist/${NAME}.dmg"
+          (cd target/release && ditto -c -k --keepParent Wicterm.app "../../dist/${NAME}.zip")
+          cp dist/wicterm "dist/wicterm-${VERSION}-macos-universal"
+          (cd dist && shasum -a 256 "${NAME}.dmg" "${NAME}.zip" "wicterm-${VERSION}-macos-universal" > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NAME="Wicterm-${VERSION}-macos-universal"
+          NOTES=".github/release-notes/${TAG}.md"
+          if [ -f "$NOTES" ]; then ARGS=(--notes-file "$NOTES"); else ARGS=(--generate-notes); fi
+          FILES=("dist/${NAME}.dmg" "dist/${NAME}.zip" "dist/wicterm-${VERSION}-macos-universal" dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" --title "Wicterm ${VERSION}" "${ARGS[@]}" "${FILES[@]}"
+          fi

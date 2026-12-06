@@ -2,15 +2,19 @@
 # Build target/release/Wicterm.app (and optionally copy it to /Applications).
 #   scripts/bundle.sh            # build bundle
 #   scripts/bundle.sh --install  # build and copy to /Applications
+#   BIN=path/to/wicterm scripts/bundle.sh   # bundle a prebuilt binary (CI)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release
+if [[ -z "${BIN:-}" ]]; then
+  cargo build --release
+  BIN=target/release/wicterm
+fi
 VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
 APP=target/release/Wicterm.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/wicterm "$APP/Contents/MacOS/wicterm"
+cp "$BIN" "$APP/Contents/MacOS/wicterm"
 
 # App icon for Finder/Launchpad (the Dock uses `icon` from the config while
 # running). ICON=teide-alba scripts/bundle.sh picks another; `wicterm icon` lists them.
@@ -18,8 +22,8 @@ ICON=${ICON:-mulhacen-minimo}
 SET=$(mktemp -d)/wicterm.iconset
 mkdir -p "$SET"
 for s in 16 32 128 256 512; do
-  target/release/wicterm icon "$ICON" $s "$SET/icon_${s}x${s}.png"
-  target/release/wicterm icon "$ICON" $((s * 2)) "$SET/icon_${s}x${s}@2x.png"
+  "$BIN" icon "$ICON" $s "$SET/icon_${s}x${s}.png"
+  "$BIN" icon "$ICON" $((s * 2)) "$SET/icon_${s}x${s}@2x.png"
 done
 iconutil -c icns "$SET" -o "$APP/Contents/Resources/wicterm.icns"
 
