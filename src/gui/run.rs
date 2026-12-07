@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 const RERUN_DELAY: Duration = Duration::from_millis(450);
 /// A new tab's shell gets this long to start before we type into it.
 const NEW_TAB_DELAY: Duration = Duration::from_millis(300);
+/// After ■, how long a run may take to exit before its tab is closed anyway
+/// (docker compose waits up to 10 s for a container to stop).
+const STOP_GRACE: Duration = Duration::from_secs(12);
 /// Python files looked at when searching for apps and scripts.
 const MAX_SCAN: usize = 3000;
 
@@ -99,8 +102,8 @@ pub enum Pick {
     DlgAdd(u16),
     /// Dialog environment: 0 project default, n = environment n-1, MAX none.
     DlgEnv(u16),
-    /// Copy the Docker environment's libraries again (for the editor).
-    DockerSync,
+    /// Restart the editor's language server in the Docker environment.
+    LspRestart,
 }
 
 /// Command waiting to be typed into the run tab.
@@ -127,10 +130,8 @@ pub struct Run {
     toml_env: Option<String>,
     /// Where the selector was drawn (the menu opens under it).
     pub button: Option<Rect>,
-    /// Docker libraries being copied for the editor: (environment, result slot).
-    sync: Option<(String, super::docker::SyncResult)>,
-    /// Docker environments whose copy failed (not retried on their own).
-    sync_failed: std::collections::HashSet<String>,
+    /// Stopped run tab to close once its command has exited (or at the deadline).
+    closing: Option<(TabId, Instant)>,
     /// (project, environment) last told to the language server.
     applied: Option<(Option<PathBuf>, Option<String>)>,
     scanned: Option<Instant>,
@@ -751,52 +752,34 @@ impl App {
         let Some(root) = self.run.root.clone() else { return };
         let env = self.run_env().cloned();
         let mut v = serde_json::json!({});
+        let mut docker = None;
         match env.as_ref().map(|e| (&e.setup, &e.python)) {
-            Some((Setup::Docker(t), _)) => match super::docker::load_synced(t) {
-                Some(s) => {
-                    v = serde_json::json!({
-                        "pythonPath": s.shim,
-                        "analysis": {"extraPaths": s.paths, "autoSearchPaths": true, "useLibraryCodeForTypes": true}
-                    });
-                }
-                None => self.run_docker_sync(false),
-            },
+            // The server runs in the container and finds its interpreter there.
+            Some((Setup::Docker(t), _)) => docker = Some(t.clone()),
             Some((_, Some(py))) if py.exists() => v = serde_json::json!({"pythonPath": py}),
             _ => {}
         }
+        let to_docker = docker.as_ref().map(|t| t.service.clone());
         self.lsp.set_python(&root, v);
+        if self.lsp.set_docker(&root, docker) {
+            if let Some(svc) = to_docker {
+                self.toast(format!("Python language server: running in the \"{svc}\" container (the first start installs basedpyright there)"));
+            }
+            self.run_reopen_python(&root);
+        }
     }
 
-    /// Start copying the selected Docker environment's libraries.
-    fn run_docker_sync(&mut self, force: bool) {
-        let Some(env) = self.run_env().cloned() else { return };
-        let Setup::Docker(t) = &env.setup else { return };
-        if self.run.sync.is_some() || (!force && self.run.sync_failed.contains(&env.name)) {
-            return;
+    /// Hand the open Python files of the project to its (new) language server.
+    fn run_reopen_python(&mut self, root: &Path) {
+        let open: Vec<(PathBuf, String, i32)> = self
+            .files
+            .iter()
+            .filter(|ed| ed.path.starts_with(root) && super::editor::language_id(&ed.path) == "python")
+            .map(|ed| (ed.path.clone(), ed.text(), ed.version))
+            .collect();
+        for (path, text, version) in open {
+            self.lsp.did_open(&path, &text, version);
         }
-        self.toast(format!("{}: copying the container's libraries for the editor…", env.name));
-        self.run.sync = Some((env.name.clone(), super::docker::start_sync(t)));
-    }
-
-    /// A finished copy: report it and hand the libraries to the editor.
-    fn run_sync_tick(&mut self) -> Option<Instant> {
-        let (name, slot) = self.run.sync.as_ref()?;
-        let done = slot.lock().unwrap().take();
-        let Some(r) = done else { return Some(Instant::now() + Duration::from_millis(400)) };
-        let name = name.clone();
-        self.run.sync = None;
-        match r {
-            Ok(s) => {
-                let n: usize = s.paths.iter().filter_map(|p| std::fs::read_dir(p).ok()).map(|d| d.count()).sum();
-                self.toast(format!("{name}: {n} libraries ready for the editor"));
-                self.run_apply_python();
-            }
-            Err(e) => {
-                self.run.sync_failed.insert(name.clone());
-                self.toast(format!("{name}: {e}"));
-            }
-        }
-        None
     }
 
     fn run_save_selection(&self) {
@@ -856,6 +839,8 @@ impl App {
         };
         let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
         let line = command_line(&c, env);
+        // ▶ right after ■: keep the tab, it runs again.
+        self.run.closing = None;
         if self.terminal_hidden && !self.files.is_empty() {
             self.toggle_terminal();
         }
@@ -881,8 +866,11 @@ impl App {
     pub(super) fn run_stop(&mut self) {
         match self.run_tab_alive() {
             Some(tab) => {
+                // Ctrl-C lets the program shut down cleanly (docker compose
+                // removes its container); the tab closes when it has exited.
                 self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
                 self.run.pending = None;
+                self.run.closing = Some((tab, Instant::now() + STOP_GRACE));
             }
             None => self.toast("nothing is running"),
         }
@@ -904,8 +892,8 @@ impl App {
 
     /// Type the waiting command when its time comes. Returns when to look again.
     pub(super) fn run_tick(&mut self) -> Option<Instant> {
-        let sync_next = self.run_sync_tick();
-        let Some(p) = self.run.pending.as_ref() else { return sync_next };
+        let closing = self.run_close_tick();
+        let Some(p) = self.run.pending.as_ref() else { return closing };
         if Instant::now() < p.at {
             return Some(p.at);
         }
@@ -913,6 +901,23 @@ impl App {
         if let Some(tab) = p.tab {
             self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
         }
+        self.redraw();
+        None
+    }
+
+    /// Close the stopped run tab once nothing runs in it any more.
+    fn run_close_tick(&mut self) -> Option<Instant> {
+        let (tab, deadline) = self.run.closing?;
+        if self.run.tab != Some(tab) || self.run_tab_alive().is_none() {
+            self.run.closing = None;
+            return None;
+        }
+        if self.run_running() && Instant::now() < deadline {
+            return Some(Instant::now() + Duration::from_millis(100));
+        }
+        self.run.closing = None;
+        self.run.tab = None;
+        self.send(ClientMsg::CloseTab { tab });
         self.redraw();
         None
     }
@@ -942,8 +947,7 @@ impl App {
             items.push((format!("{}{}\t{}", check(on), e.name, e.detail), MenuAction::Run(Pick::Env(i as u16))));
         }
         if matches!(self.run_env().map(|e| &e.setup), Some(Setup::Docker(_))) {
-            let state = if self.run.sync.is_some() { "copying…" } else { "for the editor" };
-            items.push((format!("   Refresh Docker Libraries\t{state}"), MenuAction::Run(Pick::DockerSync)));
+            items.push(("   Restart Language Server\tin the container".into(), MenuAction::Run(Pick::LspRestart)));
         }
         items.push(("".into(), MenuAction::Header));
         items.push(("   Edit Configurations…".into(), MenuAction::Run(Pick::Edit)));
@@ -974,10 +978,15 @@ impl App {
             }
             Pick::Edit => self.run_dialog_open(),
             Pick::DlgAdd(_) | Pick::DlgEnv(_) => self.run_dialog_pick(pick),
-            Pick::DockerSync => {
-                if let Some(n) = self.run.env.clone() {
-                    self.run.sync_failed.remove(&n);
-                    self.run_docker_sync(true);
+            Pick::LspRestart => {
+                if let Some(root) = self.run.root.clone() {
+                    // Library files copied out of the container may be stale.
+                    if let Some(Setup::Docker(t)) = self.run_env().map(|e| e.setup.clone()) {
+                        let _ = std::fs::remove_dir_all(super::docker::cache_dir(&t).join("files"));
+                    }
+                    self.lsp.restart("python", &root);
+                    self.run_reopen_python(&root);
+                    self.toast("Python language server restarted");
                 }
             }
         }

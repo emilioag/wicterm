@@ -4,6 +4,7 @@
 //! `UserEvent::Lsp`.
 
 use super::UserEvent;
+use super::docker::{self, Target};
 use super::editor::language_id;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -91,6 +92,8 @@ struct Shared {
     /// The server's project root and the Python settings of every project.
     root: PathBuf,
     python: PySettings,
+    /// The server runs in this container: library paths it reports are copied out.
+    docker: Option<Target>,
 }
 
 /// Python settings per project root (interpreter, extra import paths), sent
@@ -230,7 +233,7 @@ pub fn default_command(lang: &str) -> Option<Vec<&'static str>> {
 }
 
 /// Project root: nearest ancestor with a VCS dir or a language manifest.
-fn find_root(path: &Path) -> PathBuf {
+pub(super) fn find_root(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new("/"));
     let markers = [".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "compile_commands.json", "Package.swift"];
     for m in [".git"].iter().chain(markers.iter().skip(1)) {
@@ -249,11 +252,13 @@ pub struct Lsp {
     overrides: HashMap<String, Vec<String>>,
     pub enabled: bool,
     python: PySettings,
+    /// Projects whose Python language server runs in a Docker container.
+    docker: Vec<(PathBuf, Target)>,
 }
 
 impl Lsp {
     pub fn new(proxy: EventLoopProxy<UserEvent>, overrides: HashMap<String, Vec<String>>, enabled: bool) -> Self {
-        Lsp { proxy, servers: HashMap::new(), failed: HashSet::new(), overrides, enabled, python: Default::default() }
+        Lsp { proxy, servers: HashMap::new(), failed: HashSet::new(), overrides, enabled, python: Default::default(), docker: Vec::new() }
     }
 
     /// Python interpreter / import paths for the project at `root`; running
@@ -270,6 +275,34 @@ impl Lsp {
         for ((lang, sroot), server) in &self.servers {
             if lang == "python" && (sroot.starts_with(root) || root.starts_with(sroot)) {
                 server.notify("workspace/didChangeConfiguration", json!({"settings": {"python": settings}}));
+            }
+        }
+    }
+
+    /// Run the Python language server of the project at `root` in this
+    /// container (None: on this machine). Returns whether that changed, in
+    /// which case its running servers were stopped: reopen its files.
+    pub fn set_docker(&mut self, root: &Path, target: Option<Target>) -> bool {
+        let now = self.docker.iter().find(|(r, _)| r == root).map(|(_, t)| t);
+        if now == target.as_ref() {
+            return false;
+        }
+        self.docker.retain(|(r, _)| r != root);
+        if let Some(t) = target {
+            self.docker.push((root.to_path_buf(), t));
+        }
+        self.restart("python", root);
+        true
+    }
+
+    /// Stop the `lang` servers of the project at `root`; the next request starts them again.
+    pub fn restart(&mut self, lang: &str, root: &Path) {
+        let related = |k: &(String, PathBuf)| k.0 == lang && (k.1.starts_with(root) || root.starts_with(&k.1));
+        self.failed.retain(|k| !related(k));
+        let keys: Vec<_> = self.servers.keys().filter(|k| related(k)).cloned().collect();
+        for k in keys {
+            if let Some(s) = self.servers.remove(&k) {
+                stop(s);
             }
         }
     }
@@ -321,11 +354,23 @@ impl Lsp {
             Some(c) => c.clone(),
             None => default_command(lang)?.into_iter().map(String::from).collect(),
         };
-        // Python: pyright, or basedpyright (same settings) if that is what is installed.
         let mut cmd = cmd;
-        if lang == "python" && which(&cmd[0]).is_none() && !self.overrides.contains_key(lang) {
+        let mut name = cmd[0].clone();
+        let docker = match lang {
+            "python" if !self.overrides.contains_key(lang) => {
+                self.docker.iter().find(|(r, _)| root.starts_with(r)).map(|(_, t)| t.clone())
+            }
+            _ => None,
+        };
+        if let Some(t) = &docker {
+            // In the project's container, with its interpreter and libraries.
+            cmd = docker::lsp_command(t, root);
+            name = format!("pyright (Docker: {})", t.service);
+        } else if lang == "python" && which(&cmd[0]).is_none() && !self.overrides.contains_key(lang) {
+            // pyright, or basedpyright (same settings) if that is what is installed.
             if which("basedpyright-langserver").is_some() {
                 cmd = vec!["basedpyright-langserver".into(), "--stdio".into()];
+                name = cmd[0].clone();
             }
         }
         let exe = which(&cmd[0])?;
@@ -339,7 +384,7 @@ impl Lsp {
             .spawn()
             .map_err(|e| log::warn!("lsp {}: {e}", cmd[0]))
             .ok()?;
-        let name = cmd[0].clone();
+        let in_container = docker.is_some();
         let shared = Arc::new(Shared {
             out: Mutex::new(Out { stdin: child.stdin.take()?, ready: false, queue: Vec::new() }),
             pending: Mutex::new(HashMap::new()),
@@ -348,6 +393,7 @@ impl Lsp {
             symbols: Mutex::new(None),
             root: root.to_path_buf(),
             python: self.python.clone(),
+            docker,
         });
         let last_err = Arc::new(Mutex::new(String::new()));
         // stderr: keep the last line, to explain why a server died.
@@ -377,7 +423,7 @@ impl Lsp {
         let _ = server.request(
             "initialize",
             json!({
-                "processId": std::process::id(),
+                "processId": if in_container { Value::Null } else { json!(std::process::id()) },
                 "rootUri": root_uri,
                 "workspaceFolders": [{"uri": root_uri, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}],
                 "clientInfo": {"name": "wicterm", "version": env!("CARGO_PKG_VERSION")},
@@ -418,6 +464,13 @@ impl Lsp {
     pub fn did_change(&mut self, path: &Path, text: &str, version: i32) {
         let Some(s) = self.server(path) else { return };
         if !s.open.contains(path) {
+            // A restarted server: it gets the whole text anyway.
+            s.open.insert(path.to_path_buf());
+            let lang = language_id(path);
+            s.notify(
+                "textDocument/didOpen",
+                json!({"textDocument": {"uri": path_to_uri(path), "languageId": lang, "version": version, "text": text}}),
+            );
             return;
         }
         s.notify(
@@ -503,12 +556,24 @@ impl Lsp {
     }
 
     pub fn shutdown(&mut self) {
-        for (_, mut s) in self.servers.drain() {
-            let _ = s.request("shutdown", Value::Null, Pending::Ignore);
-            s.notify("exit", Value::Null);
-            let _ = s.child.kill();
+        for (_, s) in self.servers.drain() {
+            stop(s);
         }
     }
+}
+
+/// Ask a server to exit, and kill it if it has not soon. A server in a
+/// container gets a moment, so the container is removed rather than left behind.
+fn stop(mut s: Server) {
+    let _ = s.request("shutdown", Value::Null, Pending::Ignore);
+    s.notify("exit", Value::Null);
+    if s.shared.docker.is_some() {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while std::time::Instant::now() < until && matches!(s.child.try_wait(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let _ = s.child.kill();
 }
 
 fn read_loop(stdout: impl Read, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
@@ -625,7 +690,14 @@ fn handle(msg: Value, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
                     let first = if result.is_array() { result.get(0).unwrap_or(&Value::Null) } else { result };
                     let uri = first["uri"].as_str().or_else(|| first["targetUri"].as_str());
                     let range = if first["targetSelectionRange"].is_object() { &first["targetSelectionRange"] } else { &first["range"] };
-                    let target = uri.and_then(uri_to_path).map(|p| (p, pos(&range["start"])));
+                    let mut target = uri.and_then(uri_to_path).map(|p| (p, pos(&range["start"])));
+                    // A library inside the container: open a local copy.
+                    if let (Some((p, _)), Some(t)) = (&mut target, &sh.docker)
+                        && !p.exists()
+                        && let Some(local) = docker::fetch_file(t, p)
+                    {
+                        *p = local;
+                    }
                     let utf8 = *sh.utf8.lock().unwrap();
                     let _ = proxy.send_event(UserEvent::Lsp(LspEvent::Definition { id, target, utf8 }));
                 }

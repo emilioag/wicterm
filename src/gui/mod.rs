@@ -20,6 +20,7 @@ mod input;
 mod render;
 mod textfield;
 mod outline;
+mod gotodef;
 mod run;
 mod docker;
 mod rundialog;
@@ -405,10 +406,19 @@ struct App {
     hover_at: Option<(usize, Instant, bool)>,
     hover_req: Option<i64>,
     def_req: Option<i64>,
+    /// File and char of that request: searched without the server if it finds nothing.
+    def_from: Option<(PathBuf, usize)>,
     /// Where go-to-definition jumps came from (Ctrl+- goes back).
     nav_back: Vec<(PathBuf, usize)>,
     state_restored: bool,
     state_written: Option<String>,
+    /// Files per session ([editor] files_per_session): the session `files`
+    /// belong to, the other sessions' open files, and saved ones not loaded yet.
+    editor_session: Option<proto::SessionId>,
+    editor_stash: HashMap<proto::SessionId, workspace::EditorSet>,
+    editor_saved: std::collections::BTreeMap<String, workspace::SessionFiles>,
+    /// Files saved before files were per session: they go to the first session.
+    editor_legacy: Option<workspace::SessionFiles>,
     /// Changes proposed by agents, waiting for the user.
     reviews: std::collections::VecDeque<agent::Review>,
     last_focus: Instant,
@@ -508,9 +518,14 @@ impl App {
             hover_at: None,
             hover_req: None,
             def_req: None,
+            def_from: None,
             nav_back: Vec::new(),
             state_restored: false,
             state_written: None,
+            editor_session: None,
+            editor_stash: HashMap::new(),
+            editor_saved: Default::default(),
+            editor_legacy: None,
             reviews: Default::default(),
             last_focus: Instant::now(),
             agent_listener: None,
@@ -738,8 +753,11 @@ impl App {
                     self.apply_icon();
                 }
                 let syn_theme = highlight::theme(&self.cfg.editor.theme);
-                for f in &mut self.files {
+                for f in self.files.iter_mut().chain(self.editor_stash.values_mut().flat_map(|s| s.files.iter_mut())) {
                     f.hl.set_theme(syn_theme);
+                }
+                if !self.cfg.editor.files_per_session {
+                    self.merge_editor_sessions();
                 }
                 self.lsp.set_config(self.cfg.editor.servers.clone(), self.cfg.editor.lsp);
                 if font_changed {
@@ -1591,7 +1609,9 @@ impl App {
             ServerMsg::Attached(info) => {
                 self.frame = None;
                 self.selection = None;
+                let (id, name) = (info.id, info.name.clone());
                 self.session = Some(info);
+                self.switch_editor_session(id, &name);
                 self.on_session_changed();
                 self.sync_size(true);
                 self.last_sessions_req = Instant::now();

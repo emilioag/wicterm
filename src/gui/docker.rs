@@ -6,14 +6,15 @@
 //!   mounted over the image's WORKDIR (keeping the image's .venv), the
 //!   configuration's folder as working dir, its ports published and servers
 //!   told to listen on 0.0.0.0.
-//! * Editor: the container's site-packages are copied to a local cache and
-//!   handed to the language server, with a small interpreter shim that
-//!   answers pyright's questions (Python version, sys.path) the way the
-//!   container's interpreter would.
+//! * Editor: the Python language server runs inside the container, with the
+//!   project mounted at its own path, so it sees the image's interpreter and
+//!   libraries and the paths it reports are the editor's. basedpyright is
+//!   installed on first use into a shared volume (unless the image has
+//!   pyright or basedpyright). Library files it points at (go to definition)
+//!   are copied out on demand.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
@@ -349,32 +350,6 @@ pub fn cache_dir(t: &Target) -> PathBuf {
         .join(format!("{name}-{:08x}-{}", h as u32, t.service))
 }
 
-/// What a finished copy left: local import paths and the Python version.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct Synced {
-    pub paths: Vec<PathBuf>,
-    pub version: Vec<serde_json::Value>,
-    pub shim: PathBuf,
-}
-
-pub fn load_synced(t: &Target) -> Option<Synced> {
-    let text = std::fs::read_to_string(cache_dir(t).join("synced.json")).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-pub type SyncResult = Arc<Mutex<Option<Result<Synced, String>>>>;
-
-/// Copy the container's libraries in the background; the result lands in the returned slot.
-pub fn start_sync(t: &Target) -> SyncResult {
-    let slot: SyncResult = Default::default();
-    let (t, out) = (t.clone(), slot.clone());
-    std::thread::spawn(move || {
-        let r = sync(&t);
-        *out.lock().unwrap() = Some(r);
-    });
-    slot
-}
-
 fn docker(t: &Target) -> Command {
     let mut c = Command::new("docker");
     c.current_dir(&t.root).env("PATH", super::lsp::login_path()).stdin(Stdio::null());
@@ -392,83 +367,76 @@ fn run_in(t: &Target, entrypoint: &str) -> Command {
     c
 }
 
-fn last_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+/// Volume the language server is installed into, shared by all projects.
+const LSP_VOLUME: &str = "wicterm-lsp";
+
+/// Shell script run in the container: the image's own pyright or
+/// basedpyright if it has one, else basedpyright from the shared volume
+/// (installed there the first time, per architecture and Python version).
+/// Everything but the protocol goes to stderr.
+fn lsp_script(wd: &str) -> String {
+    format!(
+        r#"W={wd}
+for s in basedpyright-langserver pyright-langserver; do
+  if [ -x "$W/.venv/bin/$s" ]; then export PATH="$W/.venv/bin:$PATH"; exec "$s" --stdio; fi
+  if command -v "$s" >/dev/null 2>&1; then [ -d "$W/.venv/bin" ] && export PATH="$W/.venv/bin:$PATH"; exec "$s" --stdio; fi
+done
+P=$(command -v python3 || command -v python) || {{ echo "no Python in the container" >&2; exit 1; }}
+L=/opt/{LSP_VOLUME}/$("$P" -c 'import sys,platform;print(platform.machine()+"-"+sys.version.split()[0])')
+if [ ! -x "$L/bin/basedpyright-langserver" ]; then
+  {{
+    echo "installing basedpyright in the container (first time only)"
+    rm -rf "$L"
+    if "$P" -m venv "$L" 2>/dev/null; then "$L/bin/python" -m pip install -q --disable-pip-version-check basedpyright
+    elif command -v uv >/dev/null; then uv venv -q -p "$P" "$L" && uv pip install -q -p "$L/bin/python" basedpyright
+    else echo "the container has neither venv nor uv to install basedpyright"; exit 1; fi
+  }} >&2 || {{ rm -rf "$L"; exit 1; }}
+fi
+[ -d "$W/.venv/bin" ] && export PATH="$W/.venv/bin:$PATH"
+exec "$L/bin/basedpyright-langserver" --stdio
+"#
+    )
 }
 
-fn sync(t: &Target) -> Result<Synced, String> {
-    if !t.compose {
-        let df = t.dockerfile.display().to_string();
-        let o = docker(t).args(["build", "-q", "-t", &t.image, "-f", &df, "."]).output().map_err(|e| format!("docker: {e}"))?;
-        if !o.status.success() {
-            return Err(format!("docker build: {}", last_line(&o.stderr)));
-        }
-    }
-    let wd = t.workdir.trim_end_matches('/');
-    let probe = format!(
-        "P=python3; command -v python3 >/dev/null || P=python; [ -x {wd}/.venv/bin/python ] && P={wd}/.venv/bin/python; \
-         \"$P\" -c 'import sys, json; print(json.dumps({{\"path\": sys.path, \"version\": list(sys.version_info)}}))'"
+/// Command line that starts the Python language server in the container,
+/// for a server rooted at `dir` (inside the project). The project is
+/// mounted at its own path, so file URIs need no translation.
+pub fn lsp_command(t: &Target, dir: &Path) -> Vec<String> {
+    let root = q(&t.root.display().to_string());
+    let common = format!(
+        "-u 0 -v {root}:{root} -v {LSP_VOLUME}:/opt/{LSP_VOLUME} -w {} --entrypoint sh",
+        q(&dir.display().to_string())
     );
-    let o = run_in(t, "sh").args(["-c", &probe]).output().map_err(|e| format!("docker: {e}"))?;
+    let script = q(&lsp_script(t.workdir.trim_end_matches('/')));
+    let line = if t.compose {
+        format!("cd {root} && exec docker compose run --rm --no-deps -T {common} {} -c {script}", q(&t.service))
+    } else {
+        let df = q(&t.dockerfile.display().to_string());
+        format!(
+            "cd {root} && docker build -q -t {img} -f {df} . >/dev/null && exec docker run --rm -i {common} {img} -c {script}",
+            img = t.image
+        )
+    };
+    vec!["sh".into(), "-c".into(), line]
+}
+
+/// A file of the container that does not exist here (a library the
+/// language server pointed at): a local copy of it, fetched once.
+pub fn fetch_file(t: &Target, path: &Path) -> Option<PathBuf> {
+    let local = cache_dir(t).join("files").join(path.strip_prefix("/").ok()?);
+    if local.is_file() {
+        return Some(local);
+    }
+    let o = run_in(t, "cat").arg(path).stderr(Stdio::null()).output().ok()?;
     if !o.status.success() {
-        return Err(format!("docker: {}", last_line(&o.stderr)));
+        return None;
     }
-    let v: serde_json::Value = serde_json::from_str(&last_line(&o.stdout)).map_err(|_| "could not ask the container's Python".to_string())?;
-    let libs: Vec<String> = v["path"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|p| p.as_str()).filter(|p| p.contains("site-packages") || p.contains("dist-packages")).map(String::from).collect())
-        .unwrap_or_default();
-    if libs.is_empty() {
-        return Err("the container's Python has no site-packages".into());
-    }
-    let dir = cache_dir(t);
-    let files = dir.join("files");
-    let _ = std::fs::remove_dir_all(&files);
-    std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
-    // Stream the folders out with tar (no container to clean up).
-    let mut src = run_in(t, "tar");
-    src.args(["-C", "/", "-cf", "-"]).args(libs.iter().map(|p| p.trim_start_matches('/'))).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = src.spawn().map_err(|e| format!("docker: {e}"))?;
-    let stdout = child.stdout.take().ok_or("docker: no output")?;
-    let untar = Command::new("tar")
-        .args(["-xf", "-", "-C"])
-        .arg(&files)
-        .stdin(Stdio::from(stdout))
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("tar: {e}"))?;
-    let _ = child.wait();
-    if !untar.success() {
-        return Err("could not copy the container's libraries".into());
-    }
-    let paths: Vec<PathBuf> = libs.iter().map(|p| files.join(p.trim_start_matches('/'))).filter(|p| p.is_dir()).collect();
-    let version: Vec<serde_json::Value> = v["version"].as_array().cloned().unwrap_or_default();
-    let shim = write_shim(&dir, &paths, &version).map_err(|e| e.to_string())?;
-    let synced = Synced { paths, version, shim };
-    let _ = std::fs::write(dir.join("synced.json"), serde_json::to_string_pretty(&synced).unwrap_or_default());
-    Ok(synced)
-}
-
-/// A `python` for the language server: answers the version and sys.path
-/// questions with the container's answers (local copies of its libraries),
-/// anything else goes to the host's python3.
-fn write_shim(dir: &Path, paths: &[PathBuf], version: &[serde_json::Value]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(local.parent()?).ok()?;
+    std::fs::write(&local, &o.stdout).ok()?;
+    // Read-only: editing a copy would change nothing in the container.
     use std::os::unix::fs::PermissionsExt;
-    let ver = serde_json::to_string(version).unwrap_or_else(|_| "[]".into());
-    let sp = serde_json::to_string(&serde_json::json!({"path": paths, "prefix": "/usr/local"})).unwrap_or_default();
-    let sq = |s: &str| s.replace('\'', "'\\''");
-    let text = format!(
-        "#!/bin/sh\n# wicterm: the Docker interpreter, as the language server sees it.\n\
-         case \"$*\" in\n  *version_info*) printf '%s' '{}' ;;\n  *sys.path*) printf '%s' '{}' ;;\n  *) exec python3 \"$@\" ;;\nesac\n",
-        sq(&ver),
-        sq(&sp)
-    );
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin)?;
-    let p = bin.join("python");
-    std::fs::write(&p, text)?;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
-    Ok(p)
+    let _ = std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o444));
+    Some(local)
 }
 
 #[cfg(test)]
@@ -538,5 +506,31 @@ mod tests {
             "cd /p && docker compose run --rm -p 8000:8000 -v /p:/app -v /app/.venv -v /app/node_modules -w /app api sh -c \
              '[ -d /app/.venv/bin ] && export PATH=/app/.venv/bin:$PATH; python -m uvicorn apps.api.main:create_app --factory --reload --host 0.0.0.0'"
         );
+    }
+
+    #[test]
+    fn lsp_in_container() {
+        let t = Target {
+            root: "/Users/me/my app".into(),
+            compose: true,
+            service: "api".into(),
+            image: String::new(),
+            dockerfile: "/Users/me/my app/Dockerfile".into(),
+            workdir: "/app".into(),
+            mount: true,
+            has_ports: false,
+            expose: vec![],
+        };
+        let cmd = lsp_command(&t, Path::new("/Users/me/my app/backend"));
+        assert_eq!(cmd[..2], ["sh", "-c"]);
+        assert!(cmd[2].starts_with(
+            "cd '/Users/me/my app' && exec docker compose run --rm --no-deps -T -u 0 \
+             -v '/Users/me/my app':'/Users/me/my app' -v wicterm-lsp:/opt/wicterm-lsp -w '/Users/me/my app/backend' --entrypoint sh api -c '"
+        ));
+        assert!(cmd[2].contains("W=/app"));
+        if let Ok(out) = std::env::var("WICTERM_PRINT_LSP") {
+            let real = Target { root: out.clone().into(), workdir: "/app".into(), ..t };
+            println!("{}", serde_json::to_string(&lsp_command(&real, Path::new(&out))).unwrap());
+        }
     }
 }

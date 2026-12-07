@@ -60,9 +60,27 @@ struct EditorState {
     focus_editor: bool,
     #[serde(default)]
     terminal_hidden: bool,
+    /// Open files of each session, by session name ([editor] files_per_session).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    sessions: std::collections::BTreeMap<String, SessionFiles>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// The open files of one session, as saved.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+pub struct SessionFiles {
+    files: Vec<FileState>,
+    active: usize,
+    focus_editor: bool,
+}
+
+/// The open files of a session that is not the attached one.
+pub struct EditorSet {
+    pub files: Vec<super::editor::Editor>,
+    active: usize,
+    focus_editor: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct FileState {
     path: PathBuf,
     cursor: usize,
@@ -416,6 +434,22 @@ impl App {
     /// Before quitting: ask about every file with unsaved changes.
     /// Returns false if the user cancelled.
     pub(super) fn resolve_unsaved(&mut self) -> bool {
+        // Other sessions' files first, each shown in turn while it is asked about.
+        let ids: Vec<_> = self.editor_stash.iter().filter(|(_, s)| s.files.iter().any(|f| f.dirty)).map(|(id, _)| *id).collect();
+        for id in ids {
+            let Some(mut set) = self.editor_stash.remove(&id) else { continue };
+            self.swap_editor_set(&mut set);
+            let ok = self.resolve_unsaved_here();
+            self.swap_editor_set(&mut set);
+            self.editor_stash.insert(id, set);
+            if !ok {
+                return false;
+            }
+        }
+        self.resolve_unsaved_here()
+    }
+
+    fn resolve_unsaved_here(&mut self) -> bool {
         let mut i = 0;
         while i < self.files.len() {
             if self.files[i].dirty {
@@ -451,26 +485,127 @@ impl App {
         crate::proto::runtime_dir().join("editor.json")
     }
 
-    fn state_json(&self) -> String {
-        let files: Vec<FileState> = self
-            .files
+    /// The open files as saved, with the index of the active one.
+    fn files_state(files: &[super::editor::Editor], active: usize, focus_editor: bool) -> SessionFiles {
+        let list: Vec<FileState> = files
             .iter()
             .filter(|f| !f.is_untitled())
             .map(|f| FileState { path: f.path.clone(), cursor: f.cursor, scroll_y: f.scroll_y, scroll_x: f.scroll_x })
             .collect();
-        let active = self
-            .files
-            .get(self.active_file)
-            .and_then(|a| files.iter().position(|f| f.path == a.path))
-            .unwrap_or(0);
+        let active = files.get(active).and_then(|a| list.iter().position(|f| f.path == a.path)).unwrap_or(0);
+        SessionFiles { files: list, active, focus_editor }
+    }
+
+    fn session_name(&self, id: crate::proto::SessionId) -> Option<String> {
+        if let Some(s) = self.session.as_ref().filter(|s| s.id == id) {
+            return Some(s.name.clone());
+        }
+        self.sessions_cache.iter().find(|s| s.id == id).map(|s| s.name.clone())
+    }
+
+    fn state_json(&self) -> String {
+        let here = Self::files_state(&self.files, self.active_file, self.focus_editor);
+        let mut sessions = self.editor_saved.clone();
+        let top = if self.cfg.editor.files_per_session {
+            for (id, set) in &self.editor_stash {
+                if let Some(name) = self.session_name(*id) {
+                    sessions.insert(name, Self::files_state(&set.files, set.active, set.focus_editor));
+                }
+            }
+            if let Some(name) = self.editor_session.and_then(|id| self.session_name(id)) {
+                sessions.insert(name, here);
+            }
+            // Not handed to a session yet: keep it where it was.
+            self.editor_legacy.clone().unwrap_or_default()
+        } else {
+            here
+        };
         let st = EditorState {
-            files,
-            active,
+            files: top.files,
+            active: top.active,
             split: self.split,
-            focus_editor: self.focus_editor,
+            focus_editor: top.focus_editor,
             terminal_hidden: self.terminal_hidden,
+            sessions,
         };
         serde_json::to_string_pretty(&st).unwrap_or_default()
+    }
+
+    /// Exchange the shown files with `set`.
+    fn swap_editor_set(&mut self, set: &mut EditorSet) {
+        std::mem::swap(&mut self.files, &mut set.files);
+        std::mem::swap(&mut self.active_file, &mut set.active);
+        std::mem::swap(&mut self.focus_editor, &mut set.focus_editor);
+        self.completion = None;
+        self.hover = None;
+        self.find = None;
+    }
+
+    /// The window now shows session `id`: put the previous session's files
+    /// aside and bring this one's back (or open the ones saved for it).
+    pub(super) fn switch_editor_session(&mut self, id: crate::proto::SessionId, name: &str) {
+        if !self.cfg.editor.files_per_session || !self.state_restored || self.editor_session == Some(id) {
+            return;
+        }
+        let mut set = EditorSet { files: Vec::new(), active: 0, focus_editor: false };
+        self.swap_editor_set(&mut set);
+        if let Some(old) = self.editor_session
+            && !set.files.is_empty()
+        {
+            self.editor_stash.insert(old, set);
+        }
+        self.editor_session = Some(id);
+        if let Some(mut set) = self.editor_stash.remove(&id) {
+            self.swap_editor_set(&mut set);
+        } else if let Some(saved) = self.editor_saved.remove(name).or_else(|| self.editor_legacy.take()) {
+            self.open_saved(&saved);
+        }
+        self.sync_size(false);
+        self.redraw();
+    }
+
+    /// [editor] files_per_session turned off: every session's files, together.
+    pub(super) fn merge_editor_sessions(&mut self) {
+        for (_, set) in std::mem::take(&mut self.editor_stash) {
+            for ed in set.files {
+                if !self.files.iter().any(|f| f.path == ed.path && !f.is_untitled()) || ed.is_untitled() {
+                    self.files.push(ed);
+                }
+            }
+        }
+        for saved in std::mem::take(&mut self.editor_saved).into_values().chain(self.editor_legacy.take()) {
+            let keep = self.active_file;
+            self.open_saved(&saved);
+            self.active_file = keep.min(self.files.len().saturating_sub(1));
+        }
+        self.editor_session = None;
+        self.sync_size(false);
+    }
+
+    /// Open saved files (those that still exist), with cursor and scroll.
+    fn open_saved(&mut self, saved: &SessionFiles) {
+        let mut active = None;
+        for (k, f) in saved.files.iter().enumerate() {
+            if !f.path.is_file() || !self.open_file(&f.path) {
+                continue;
+            }
+            let Some(ed) = self.files.get_mut(self.active_file) else { continue };
+            if ed.path != f.path {
+                continue;
+            }
+            ed.cursor = f.cursor.min(ed.rope.len_chars());
+            ed.scroll_y = f.scroll_y.min(ed.rope.len_lines().saturating_sub(1));
+            ed.scroll_x = f.scroll_x;
+            if k == saved.active {
+                active = Some(self.active_file);
+            }
+        }
+        if !self.files.is_empty() {
+            if let Some(a) = active {
+                self.active_file = a;
+            }
+            self.focus_editor = saved.focus_editor;
+        }
     }
 
     /// Write the open files to disk if they changed since the last write.
@@ -502,22 +637,16 @@ impl App {
             self.split = st.split.clamp(0.15, 0.9);
         }
         self.terminal_hidden = st.terminal_hidden;
-        let mut active = None;
-        for (k, f) in st.files.iter().enumerate() {
-            if !f.path.is_file() || !self.open_file(&f.path) {
-                continue;
+        let top = SessionFiles { files: st.files, active: st.active, focus_editor: st.focus_editor };
+        self.editor_saved = st.sessions;
+        if self.cfg.editor.files_per_session {
+            // Opened when the window knows its session.
+            self.editor_legacy = (!top.files.is_empty()).then_some(top);
+            if let Some((id, name)) = self.session.as_ref().map(|s| (s.id, s.name.clone())) {
+                self.switch_editor_session(id, &name);
             }
-            let ed = self.files.last_mut().unwrap();
-            ed.cursor = f.cursor.min(ed.rope.len_chars());
-            ed.scroll_y = f.scroll_y.min(ed.rope.len_lines().saturating_sub(1));
-            ed.scroll_x = f.scroll_x;
-            if k == st.active {
-                active = Some(self.files.len() - 1);
-            }
-        }
-        if !self.files.is_empty() {
-            self.active_file = active.unwrap_or(0);
-            self.focus_editor = st.focus_editor;
+        } else {
+            self.open_saved(&top);
         }
         self.state_written = Some(self.state_json());
         self.sync_size(false);
@@ -534,8 +663,26 @@ impl App {
         let pos = lsp_pos(ed, c, utf8);
         self.sync_lsp();
         match self.lsp.definition(&path, pos) {
-            Some(id) => self.def_req = Some(id),
-            None => self.toast("no language server for this file"),
+            Some(id) => {
+                self.def_req = Some(id);
+                self.def_from = Some((path, c));
+            }
+            None => self.goto_definition_scan(&path, c),
+        }
+    }
+
+    /// Go to definition without a language server: imports and a text scan.
+    fn goto_definition_scan(&mut self, path: &Path, c: usize) {
+        let Some(ed) = self.files.iter().find(|f| f.path == path) else { return };
+        let (s, e) = ed.word_at(c);
+        let word = ed.rope.slice(s..e).to_string();
+        let (line, col) = ed.line_col(s);
+        let text = ed.text();
+        let root = lsp::find_root(path);
+        let q = gotodef::Query { path, text: &text, line, col, word: &word, root: &root };
+        match gotodef::find(&q) {
+            Some(f) => self.jump_to(&f.path, (f.line as u32, f.col as u32), false),
+            None => self.toast(format!("no definition found for `{word}`")),
         }
     }
 
@@ -873,9 +1020,13 @@ impl App {
                     return;
                 }
                 self.def_req = None;
+                let from = self.def_from.take();
                 match target {
                     Some((path, pos)) => self.jump_to(&path, pos, utf8),
-                    None => self.toast("no definition found"),
+                    None => match from {
+                        Some((path, c)) => self.goto_definition_scan(&path, c),
+                        None => self.toast("no definition found"),
+                    },
                 }
             }
             LspEvent::Hover { id, text } => {
@@ -1649,5 +1800,25 @@ impl App {
             ry += row_h;
         }
         self.hits.extend(hits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_state_old_and_per_session() {
+        // Saved before files were per session: no "sessions".
+        let old = r#"{"files":[{"path":"/p/a.rs","cursor":3,"scroll_y":0}],"active":0,"split":0.6,"focus_editor":true}"#;
+        let st: EditorState = serde_json::from_str(old).unwrap();
+        assert_eq!(st.files.len(), 1);
+        assert!(st.sessions.is_empty());
+        let mut st = st;
+        st.sessions.insert("work".into(), SessionFiles { files: st.files.clone(), active: 0, focus_editor: true });
+        st.files.clear();
+        let back: EditorState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert!(back.files.is_empty());
+        assert_eq!(back.sessions["work"].files[0].path, PathBuf::from("/p/a.rs"));
     }
 }

@@ -203,6 +203,8 @@ pub struct EditorConfig {
     pub servers: HashMap<String, Vec<String>>,
     /// Suggest words from open files when no language server answers.
     pub word_completion: bool,
+    /// Each session has its own open files (false: every session shows the same ones).
+    pub files_per_session: bool,
 }
 
 impl Default for EditorConfig {
@@ -214,6 +216,7 @@ impl Default for EditorConfig {
             lsp: true,
             servers: HashMap::new(),
             word_completion: true,
+            files_per_session: true,
         }
     }
 }
@@ -646,6 +649,7 @@ split = 0.6            # editor height fraction (drag the divider to change it)
 theme = "base16-ocean.dark"   # also: base16-eighties.dark, base16-mocha.dark, "Solarized (dark)"
 lsp = true             # completion + diagnostics from language servers on your PATH
 word_completion = true # fall back to words from open files
+files_per_session = true # each session has its own open files (false: shared by all)
 # [editor.servers]     # override the server per language ([] = disable)
 # python = ["pylsp"]
 # rust = ["rust-analyzer"]
