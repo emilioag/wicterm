@@ -590,7 +590,7 @@ impl App {
     fn editor_char_under(&self, x: f32, y: f32) -> Option<usize> {
         let g = self.editor_geom?;
         let r = self.r.as_ref()?;
-        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (cw, ch) = r.cell(crate::config::FontArea::Editor);
         let ed = self.files.get(self.active_file)?;
         let line = ed.scroll_y + ((y - g.text.y) / ch).floor().max(0.0) as usize;
         if line >= ed.rope.len_lines() || x < g.x0 {
@@ -646,6 +646,7 @@ impl App {
     }
 
     pub(super) fn draw_hover(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Editor);
         let (Some(h), Some(g)) = (&self.hover, self.editor_geom) else { return };
         let Some(ed) = self.files.get(self.active_file) else { return };
         let th = &self.theme;
@@ -964,7 +965,7 @@ impl App {
     pub(super) fn editor_char_at(&self, x: f32, y: f32) -> Option<usize> {
         let g = self.editor_geom?;
         let r = self.r.as_ref()?;
-        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (cw, ch) = r.cell(crate::config::FontArea::Editor);
         let ed = self.files.get(self.active_file)?;
         let last = ed.rope.len_lines().saturating_sub(1);
         let line = (ed.scroll_y as isize + ((y - g.text.y) / ch).floor() as isize).clamp(0, last as isize) as usize;
@@ -1039,6 +1040,7 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     pub(super) fn draw_editor(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Editor);
         let (Some(area), Some(div)) = (l.editor, l.divider) else {
             self.editor_geom = None;
             return;
@@ -1295,6 +1297,7 @@ impl App {
     }
 
     pub(super) fn draw_completion(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Editor);
         let (Some(c), Some(g)) = (&self.completion, self.editor_geom) else { return };
         if !self.editor_focused() || c.shown.is_empty() {
             return;
@@ -1502,6 +1505,7 @@ impl App {
     }
 
     pub(super) fn draw_quick(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Ui);
         if self.quick.is_none() {
             return;
         }

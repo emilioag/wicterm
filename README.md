@@ -111,6 +111,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 - **Actualizaciones desde GitHub**: comprueba al arrancar y cada 6 horas si hay una versión nueva en las releases. Si la hay, aparece un botón «↑ 0.2.0» en la barra del sidebar; un clic (o ⇧⌘P › *Update to Latest Version*) la descarga, verifica su SHA-256, sustituye `Wicterm.app` y ofrece reiniciar (las sesiones siguen vivas). En `[updates]` decides de qué te avisa: `notify = "patch"` (todas, por defecto), `"minor"` (minor y major) o `"major"`; `check = false` lo desactiva. También desde el terminal: `wicterm update` o `wicterm update --check`.
 - **Tema `wicterm`** (por defecto): paleta grafito neutra y los archivos abiertos como pestañas redondeadas en la barra de título, junto a los semáforos, con botón para mostrar u ocultar el sidebar, un campo *Search* que abre la paleta y el engranaje de ajustes. Las terminales siguen en el sidebar. `[window] theme = "classic"` vuelve al aspecto anterior (pestañas de archivos sobre el editor). Los colores de `[colors]` sustituyen uno a uno los del tema.
 - **Configuración por dotfile** (`~/.config/wicterm/config.toml`) con **recarga en caliente**: fuente, colores, sidebar, shell, scrollback y keybindings.
+- **Fuente por zona**: `[font]` es la fuente base y `[font.terminal]`, `[font.editor]`, `[font.sidebar]` (pestañas y barra de paneles), `[font.files]` (árbol de archivos, historial, git, review) y `[font.ui]` (barra de título, paleta, menús) cambian `family`, `size` o `line_height` de cada zona; lo que no pongas se hereda de `[font]`. ⌘= / ⌘- agrandan o reducen todas a la vez.
 
 ### Además
 
@@ -183,7 +184,7 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘D / ⌘Q / cerrar ventana | desconectarse (la sesión sigue viva) |
 | ⌘C / ⌘V | copiar / pegar |
 | ⌘K | limpiar scrollback |
-| ⌘= ⌘- ⌘0 | tamaño de fuente |
+| ⌘= ⌘- ⌘0 | tamaño de fuente (todas las zonas) |
 | ⌘, | abrir la config en el editor de wicterm |
 | ⇧PgUp / ⇧PgDn | desplazar el scrollback |
 
@@ -198,6 +199,9 @@ Todos se pueden redefinir en `[keybindings]` (`"cmd+shift+t" = "new_tab"`, `"cmd
 family = "Menlo"
 fallback = []          # vacío = Nerd Fonts instaladas
 size = 14.0
+
+[font.files]           # también: terminal, editor, sidebar, ui
+size = 12.0            # lo que falte sale de [font]
 
 [sidebar]
 position = "right"     # "left" | "right"

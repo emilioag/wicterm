@@ -283,6 +283,16 @@ impl Renderer {
     }
 
     /// Draw one character (or grapheme cluster) whose cell's top-left is at (x, y).
+    /// Draw text in `area`'s font from now on (`glyphs.cell_w`/`cell_h` follow).
+    pub fn font(&mut self, area: crate::config::FontArea) {
+        self.glyphs.select(area as usize);
+    }
+
+    /// Cell size of `area`'s font, whichever font is selected.
+    pub fn cell(&self, area: crate::config::FontArea) -> (f32, f32) {
+        self.glyphs.metrics(area as usize)
+    }
+
     pub fn cell_glyph(&mut self, x: f32, y: f32, text: &str, bold: bool, italic: bool, color: Rgba) {
         let mut style = 0;
         if bold {

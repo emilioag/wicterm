@@ -840,7 +840,7 @@ impl App {
         if self.mods.super_key() {
             return false;
         }
-        let page = self.pr_area().zip(self.r.as_ref()).map(|(a, r)| (a.h / r.glyphs.cell_h) as usize).unwrap_or(20).saturating_sub(4).max(1);
+        let page = self.pr_area().zip(self.r.as_ref()).map(|(a, r)| (a.h / r.cell(crate::config::FontArea::Editor).1) as usize).unwrap_or(20).saturating_sub(4).max(1);
         match &ev.logical_key {
             Key::Named(NamedKey::Escape) => self.pr.open = false,
             Key::Named(NamedKey::ArrowDown) => self.pr_scroll(-1),
@@ -912,7 +912,7 @@ impl App {
 
     fn pr_cols(&self) -> usize {
         match (self.pr_area(), self.r.as_ref()) {
-            (Some(a), Some(r)) => (a.w / r.glyphs.cell_w) as usize,
+            (Some(a), Some(r)) => (a.w / r.cell(crate::config::FontArea::Editor).0) as usize,
             _ => 80,
         }
     }
@@ -997,6 +997,7 @@ impl App {
 
     /// The diff view, over the editor and terminal.
     pub(super) fn draw_pr_view(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Editor);
         // (self.r is taken while drawing, so self.layout() is not available here.)
         if !self.pr.open {
             return;
@@ -1204,6 +1205,7 @@ impl App {
     }
 
     pub(super) fn draw_review_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        r.font(crate::config::FontArea::Files);
         let th = self.theme.clone();
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);

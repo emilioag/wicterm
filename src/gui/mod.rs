@@ -22,13 +22,13 @@ mod textfield;
 
 use crate::Target;
 use crate::client;
-use crate::config::{self, Config, SidebarPanel, SidebarPosition, parse_color};
+use crate::config::{self, Config, FontArea, SidebarPanel, SidebarPosition, parse_color};
 use crate::proto::{
     self, BlockId, BlockInfo, ClientMsg, Frame, HistoryEntry, ServerMsg, SessionInfo, TabId, TabInfo, WColor,
     flags, mode,
 };
 use filetree::{FileTree, shell_quote, tilde};
-use glyphs::Glyphs;
+use glyphs::{FaceSpec, Glyphs};
 use render::{Layer, Renderer, Rgba, char_width};
 use textfield::{Outcome, TextField};
 use std::collections::HashMap;
@@ -316,7 +316,8 @@ struct App {
     last_cfg_check: Instant,
     bindings: HashMap<String, String>,
     theme: Theme,
-    font_size: f32,
+    /// ⌘+ / ⌘- steps, in points, added to every area's font size.
+    font_zoom: f32,
 
     session: Option<SessionInfo>,
     frame: Option<Frame>,
@@ -428,7 +429,7 @@ impl App {
             last_cfg_check: Instant::now(),
             bindings: cfg.bindings(),
             theme,
-            font_size: cfg.font.size,
+            font_zoom: 0.0,
             session: None,
             frame: None,
             sent_size: (0, 0),
@@ -575,11 +576,13 @@ impl App {
         let r = self.r.as_ref()?;
         let scale = self.window.as_ref()?.scale_factor() as f32;
         let (w, h) = (r.width as f32, r.height as f32);
-        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (cw, ch) = r.cell(FontArea::Terminal);
+        let (sb_cw, _) = r.cell(FontArea::Sidebar);
+        let (_, ed_ch) = r.cell(FontArea::Editor);
         let pad = self.cfg.window.padding * scale;
         let top = self.titlebar_h * scale;
         let sb_w = if self.sidebar_visible {
-            (self.cfg.sidebar.width as f32 * cw + 2.0 * cw).min(w * 0.6)
+            (self.cfg.sidebar.width as f32 * sb_cw + 2.0 * sb_cw).min(w * 0.6)
         } else {
             0.0
         };
@@ -604,7 +607,7 @@ impl App {
         } else {
             let avail = term.h - top;
             let dh = (ch * 0.6).round();
-            let eh = (avail * self.split).round().clamp(ch * 8.0, (avail - ch * 4.0 - dh).max(ch * 8.0));
+            let eh = (avail * self.split).round().clamp(ed_ch * 8.0, (avail - ch * 4.0 - dh).max(ed_ch * 8.0));
             (
                 Some(Rect { x: term.x, y: top, w: term.w, h: eh }),
                 Some(Rect { x: term.x, y: top + eh, w: term.w, h: dh }),
@@ -634,18 +637,28 @@ impl App {
         if force || self.sent_size != (l.cols, l.rows) {
             self.sent_size = (l.cols, l.rows);
             let r = self.r.as_ref().unwrap();
-            let (cw, ch) = (r.glyphs.cell_w as u16, r.glyphs.cell_h as u16);
+            let (cw, ch) = r.cell(FontArea::Terminal);
+            let (cw, ch) = (cw as u16, ch as u16);
             self.send(ClientMsg::Resize { cols: l.cols, rows: l.rows, cell_w: cw, cell_h: ch });
         }
     }
 
+    /// The font of every area, in `FontArea` order, at `scale` × (size + zoom).
+    fn face_specs(&self, scale: f32) -> Vec<FaceSpec> {
+        FontArea::ALL
+            .iter()
+            .map(|&a| {
+                let (family, size, line_height) = self.cfg.font.resolve(a);
+                FaceSpec { family, size_px: (size + self.font_zoom).clamp(6.0, 72.0) * scale, line_height }
+            })
+            .collect()
+    }
+
     fn apply_font(&mut self) {
         let Some(win) = &self.window else { return };
-        let scale = win.scale_factor() as f32;
-        let fam = self.cfg.font.family.clone();
-        let lh = self.cfg.font.line_height;
+        let specs = self.face_specs(win.scale_factor() as f32);
         if let Some(r) = &mut self.r {
-            r.glyphs.set_font(&fam, self.font_size * scale, lh);
+            r.glyphs.set_fonts(&specs);
         }
         self.sync_size(false);
         self.redraw();
@@ -662,9 +675,7 @@ impl App {
         self.cfg_mtime = m;
         match Config::try_load() {
             Ok(cfg) => {
-                let font_changed = cfg.font.family != self.cfg.font.family
-                    || cfg.font.size != self.cfg.font.size
-                    || cfg.font.line_height != self.cfg.font.line_height;
+                let font_changed = cfg.font != self.cfg.font;
                 self.theme = Theme::from(&cfg.colors);
                 self.bindings = cfg.bindings();
                 self.sidebar_visible = cfg.sidebar.visible;
@@ -677,7 +688,7 @@ impl App {
                 }
                 self.tree.set_show_hidden(cfg.sidebar.show_hidden);
                 if font_changed {
-                    self.font_size = cfg.font.size;
+                    self.font_zoom = 0.0;
                 }
                 self.cfg = cfg;
                 self.pr.ai = crate::agents::explainer(&self.cfg.ai);
@@ -839,15 +850,15 @@ impl App {
                 }
             }
             "font_bigger" => {
-                self.font_size = (self.font_size + 1.0).min(72.0);
+                self.font_zoom = (self.font_zoom + 1.0).min(48.0);
                 self.apply_font();
             }
             "font_smaller" => {
-                self.font_size = (self.font_size - 1.0).max(6.0);
+                self.font_zoom = (self.font_zoom - 1.0).max(-12.0);
                 self.apply_font();
             }
             "font_reset" => {
-                self.font_size = self.cfg.font.size;
+                self.font_zoom = 0.0;
                 self.apply_font();
             }
             "open_config" => self.open_config(),
@@ -1195,9 +1206,10 @@ impl App {
         if !l.term.contains(x, y) || (l.editor.is_some() && y < l.grid_y - 2.0) {
             return None;
         }
-        let col = ((x - l.grid_x) / r.glyphs.cell_w).floor().clamp(0.0, (l.cols - 1) as f32) as u16;
+        let (cw, ch) = r.cell(FontArea::Terminal);
+        let col = ((x - l.grid_x) / cw).floor().clamp(0.0, (l.cols - 1) as f32) as u16;
         let row = if self.row_ys.is_empty() {
-            ((y - l.grid_y) / r.glyphs.cell_h).floor().clamp(0.0, (l.rows - 1) as f32) as u16
+            ((y - l.grid_y) / ch).floor().clamp(0.0, (l.rows - 1) as f32) as u16
         } else {
             // Last row starting at or above y (a click in a gap selects the row above it).
             self.row_ys.iter().rposition(|&ry| ry <= y).unwrap_or(0).min(l.rows as usize - 1) as u16
@@ -1559,7 +1571,7 @@ impl App {
                     self.frame = Some(f);
                     if let (Some(w), Some(l), Some(fr)) = (&self.window, self.layout(), &self.frame) {
                         let r = self.r.as_ref().unwrap();
-                        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+                        let (cw, ch) = r.cell(FontArea::Terminal);
                         w.set_ime_cursor_area(
                             PhysicalPosition::new(
                                 l.grid_x + fr.cursor.0 as f32 * cw,
@@ -1782,6 +1794,7 @@ impl App {
     }
 
     fn draw_terminal(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Terminal);
         let Some(f) = self.frame.take() else { return };
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let sel = self.sel_range();
@@ -1914,6 +1927,7 @@ impl App {
     }
 
     fn draw_titlebar(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         if self.file_tabs_in_titlebar() {
             self.draw_tab_strip(r, l);
             return;
@@ -1941,6 +1955,7 @@ impl App {
     /// Theme "wicterm": the open files as pills in the title bar, next to the
     /// traffic lights, with a sidebar toggle, "+", search and settings.
     fn draw_tab_strip(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (bar_bg, fg, muted) = (th.sb_bg, th.sb_fg, th.sb_muted);
@@ -2059,6 +2074,7 @@ impl App {
     }
 
     fn draw_sidebar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect) {
+        r.font(FontArea::Sidebar);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent, red) =
@@ -2405,6 +2421,7 @@ impl App {
     }
 
     fn draw_menu(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         let Some(menu) = &self.menu else { return };
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
@@ -2449,6 +2466,7 @@ impl App {
     }
 
     fn draw_panel_bar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32, h: f32) {
+        r.font(FontArea::Sidebar);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);
@@ -2525,6 +2543,7 @@ impl App {
     }
 
     fn draw_files_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        r.font(FontArea::Files);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);
@@ -2650,6 +2669,7 @@ impl App {
 
     /// Sidebar bottom panel: commands run in the active tab, newest first.
     fn draw_history_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        r.font(FontArea::Files);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted);
@@ -2700,6 +2720,7 @@ impl App {
 
     /// Global history search overlay (⌘R).
     fn draw_hist(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         let Some(h) = &self.hist else { return };
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
@@ -2764,6 +2785,7 @@ impl App {
     }
 
     fn draw_overlay(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         let Some(ov) = &self.overlay else { return };
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
@@ -2838,6 +2860,7 @@ impl App {
     }
 
     fn draw_status(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(FontArea::Ui);
         let Some((msg, t)) = &self.status else { return };
         if t.elapsed() > Duration::from_secs(3) {
             self.status = None;
@@ -2916,12 +2939,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.apply_icon();
         let scale = window.scale_factor() as f32;
-        let glyphs = Glyphs::new(
-            &self.cfg.font.family,
-            &self.cfg.font.fallback,
-            self.font_size * scale,
-            self.cfg.font.line_height,
-        );
+        let glyphs = Glyphs::new(&self.face_specs(scale), &self.cfg.font.fallback);
         match Renderer::new(window.clone(), glyphs) {
             Ok(r) => self.r = Some(r),
             Err(e) => {
@@ -3164,7 +3182,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 if let Some(d) = &mut self.drag {
-                    let ch = self.r.as_ref().map(|r| r.glyphs.cell_h).unwrap_or(16.0);
+                    let ch = self.r.as_ref().map(|r| r.cell(FontArea::Sidebar).1).unwrap_or(16.0);
                     if !d.active && (self.mouse.1 - d.start_y).abs() > ch * 0.6 {
                         d.active = true;
                     }
@@ -3367,7 +3385,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let ch = self.r.as_ref().map(|r| r.glyphs.cell_h).unwrap_or(16.0);
+                let ch = self.r.as_ref().map(|r| r.cell(FontArea::Terminal).1).unwrap_or(16.0);
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * self.cfg.terminal.scroll_multiplier,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / ch,

@@ -29,7 +29,7 @@ pub struct Config {
     pub keybindings: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontConfig {
     pub family: String,
@@ -38,6 +38,63 @@ pub struct FontConfig {
     pub size: f32,
     /// Multiplier applied to the font size to get the cell height.
     pub line_height: f32,
+    /// Per-area overrides of the font above; unset fields inherit it.
+    pub terminal: FontOverride,
+    pub editor: FontOverride,
+    /// Tab list and panel switcher of the sidebar.
+    pub sidebar: FontOverride,
+    /// Sidebar panels: file tree, command history, git, PR review.
+    pub files: FontOverride,
+    /// Title bar, command palette, menus, overlays and toasts.
+    pub ui: FontOverride,
+}
+
+/// Where a font is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontArea {
+    Terminal,
+    Editor,
+    Sidebar,
+    Files,
+    Ui,
+}
+
+impl FontArea {
+    pub const ALL: [FontArea; 5] =
+        [FontArea::Terminal, FontArea::Editor, FontArea::Sidebar, FontArea::Files, FontArea::Ui];
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
+}
+
+impl FontConfig {
+    fn area(&self, area: FontArea) -> &FontOverride {
+        match area {
+            FontArea::Terminal => &self.terminal,
+            FontArea::Editor => &self.editor,
+            FontArea::Sidebar => &self.sidebar,
+            FontArea::Files => &self.files,
+            FontArea::Ui => &self.ui,
+        }
+    }
+
+    /// (family, size in points, line height) for `area`, falling back to `[font]`.
+    pub fn resolve(&self, area: FontArea) -> (String, f32, f32) {
+        let o = self.area(area);
+        (
+            o.family.clone().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| self.family.clone()),
+            o.size.filter(|s| *s > 0.0).unwrap_or(self.size),
+            o.line_height.filter(|l| *l > 0.0).unwrap_or(self.line_height),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +290,17 @@ impl Default for Config {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        Self { family: "Menlo".into(), fallback: Vec::new(), size: 14.0, line_height: 1.25 }
+        Self {
+            family: "Menlo".into(),
+            fallback: Vec::new(),
+            size: 14.0,
+            line_height: 1.25,
+            terminal: FontOverride::default(),
+            editor: FontOverride::default(),
+            sidebar: FontOverride::default(),
+            files: FontOverride::default(),
+            ui: FontOverride::default(),
+        }
     }
 }
 
@@ -519,6 +586,20 @@ family = "Menlo"
 fallback = []
 size = 14.0
 line_height = 1.25
+# Each area can use its own font: set any of family, size, line_height and the
+# rest comes from [font] above. ⌘+ / ⌘- zoom every area by the same step.
+# [font.terminal]
+# family = "JetBrains Mono"
+# size = 13.0
+# [font.editor]        # open files, find bar, completion, PR diff view
+# size = 13.0
+# [font.sidebar]       # tab list and the panel switcher
+# size = 13.0
+# [font.files]         # sidebar panels: file tree, history, git, review
+# family = "Menlo"
+# size = 12.0
+# line_height = 1.4
+# [font.ui]            # title bar, command palette, menus, overlays
 
 [window]
 width = 1200
@@ -617,6 +698,20 @@ mod tests {
         // ...and the example itself parses to the default look.
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.colors.background, "#111112");
+    }
+
+    #[test]
+    fn font_areas_inherit_the_base_font() {
+        let c = Config::parse(
+            "[font]\nfamily = \"Menlo\"\nsize = 14.0\n[font.files]\nsize = 12.0\n\
+             [font.terminal]\nfamily = \"Monaco\"\nline_height = 1.4\n",
+        )
+        .unwrap();
+        assert_eq!(c.font.resolve(FontArea::Files), ("Menlo".into(), 12.0, 1.25));
+        assert_eq!(c.font.resolve(FontArea::Terminal), ("Monaco".into(), 14.0, 1.4));
+        assert_eq!(c.font.resolve(FontArea::Sidebar), ("Menlo".into(), 14.0, 1.25));
+        // The commented example parses with no overrides.
+        assert_eq!(Config::parse(EXAMPLE).unwrap().font, FontConfig::default());
     }
 
     #[test]

@@ -455,6 +455,7 @@ impl App {
 
     /// Draw the diff over the editor text area.
     pub(super) fn draw_review(&mut self, r: &mut Renderer, l: &Layout) {
+        r.font(crate::config::FontArea::Editor);
         let (Some(k), Some(g)) = (self.review_index(), self.editor_geom) else { return };
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);

@@ -36,20 +36,40 @@ struct Shelf {
     row_h: u32,
 }
 
+/// One font slot: what an area of the window draws with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceSpec {
+    pub family: String,
+    pub size_px: f32,
+    pub line_height: f32,
+}
+
+#[derive(Clone, Debug)]
+struct Face {
+    spec: FaceSpec,
+    line_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    baseline: f32,
+    /// Index of the first face with the same spec: glyphs are cached per slot.
+    slot: u8,
+}
+
 pub struct Glyphs {
     fs: FontSystem,
     swash: SwashCache,
-    family: String,
     /// Families tried, in order, for characters the primary font lacks.
     fallbacks: Vec<String>,
     family_ids: HashMap<String, HashSet<fontdb::ID>>,
-    pub size_px: f32,
+    faces: Vec<Face>,
+    cur: usize,
+    /// Metrics of the selected face (see `select`).
     pub cell_w: f32,
     pub cell_h: f32,
     pub baseline: f32,
     buffer: Buffer,
-    chars: HashMap<(char, u8), Vec<Piece>>,
-    clusters: HashMap<(String, u8), Vec<Piece>>,
+    chars: HashMap<(u8, char, u8), Vec<Piece>>,
+    clusters: HashMap<(u8, String, u8), Vec<Piece>>,
     shelf: Shelf,
     pub uploads: Vec<Upload>,
     /// Set when the atlas overflowed and was cleared; caller should redraw.
@@ -57,7 +77,8 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
-    pub fn new(family: &str, fallbacks: &[String], size_px: f32, line_height: f32) -> Self {
+    /// `faces[i]` is the font of face `i`; `select(i)` switches between them.
+    pub fn new(faces: &[FaceSpec], fallbacks: &[String]) -> Self {
         let mut fs = FontSystem::new();
         // Default fallbacks: installed Nerd Fonts (powerline separators, icons).
         let fallbacks: Vec<String> = if fallbacks.is_empty() {
@@ -74,14 +95,15 @@ impl Glyphs {
         } else {
             fallbacks.to_vec()
         };
-        let buffer = Buffer::new(&mut fs, Metrics::new(size_px, size_px * line_height));
+        let size = faces.first().map(|f| f.size_px).unwrap_or(14.0);
+        let buffer = Buffer::new(&mut fs, Metrics::new(size, size * 1.25));
         let mut g = Self {
             fs,
             swash: SwashCache::new(),
-            family: family.to_string(),
             fallbacks,
             family_ids: HashMap::new(),
-            size_px,
+            faces: Vec::new(),
+            cur: 0,
             cell_w: 8.0,
             cell_h: 16.0,
             baseline: 12.0,
@@ -92,20 +114,38 @@ impl Glyphs {
             uploads: Vec::new(),
             reset: false,
         };
-        g.set_font(family, size_px, line_height);
+        g.set_fonts(faces);
         g
     }
 
-    pub fn set_font(&mut self, family: &str, size_px: f32, line_height: f32) {
-        self.family = family.to_string();
-        self.size_px = size_px;
-        let line_px = (size_px * line_height).round().max(1.0);
+    /// Replace every face's font; cached glyphs are dropped.
+    pub fn set_fonts(&mut self, specs: &[FaceSpec]) {
+        let mut faces: Vec<Face> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(same) = faces.iter().find(|f| f.spec == *spec) {
+                faces.push(same.clone());
+                continue;
+            }
+            let mut face = self.measure(spec);
+            face.slot = faces.len() as u8;
+            faces.push(face);
+        }
+        if faces.is_empty() {
+            faces.push(self.measure(&FaceSpec { family: "Menlo".into(), size_px: 14.0, line_height: 1.25 }));
+        }
+        self.faces = faces;
+        self.cur = self.cur.min(self.faces.len() - 1);
+        self.clear();
+        self.select(self.cur);
+    }
+
+    fn measure(&mut self, spec: &FaceSpec) -> Face {
+        let size_px = spec.size_px.max(1.0);
+        let line_px = (size_px * spec.line_height).round().max(1.0);
         self.buffer.set_metrics(Metrics::new(size_px, line_px));
         self.buffer.set_size(None, None);
-        self.cell_h = line_px;
         // Measure the cell from a reference glyph.
-        let fam = self.family.clone();
-        let attrs = Attrs::new().family(Family::Name(&fam));
+        let attrs = Attrs::new().family(Family::Name(&spec.family));
         self.buffer.set_text("M", &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.fs, false);
         let (mut w, mut base) = (size_px * 0.6, size_px);
@@ -115,12 +155,33 @@ impl Glyphs {
             }
             base = run.line_y;
         }
-        if !self.has_family(family) {
-            log::warn!("font family '{family}' not found; using fallback");
+        if !self.has_family(&spec.family) {
+            log::warn!("font family '{}' not found; using fallback", spec.family);
         }
-        self.cell_w = w.round().max(1.0);
-        self.baseline = base.round();
-        self.clear();
+        Face {
+            spec: FaceSpec { size_px, ..spec.clone() },
+            line_px,
+            cell_w: w.round().max(1.0),
+            cell_h: line_px,
+            baseline: base.round(),
+            slot: 0,
+        }
+    }
+
+    /// Draw with face `i` from now on: `cell_w`, `cell_h` and `baseline` follow it.
+    pub fn select(&mut self, i: usize) {
+        let i = i.min(self.faces.len() - 1);
+        self.cur = i;
+        let f = &self.faces[i];
+        self.cell_w = f.cell_w;
+        self.cell_h = f.cell_h;
+        self.baseline = f.baseline;
+    }
+
+    /// Cell width and height of face `i`, without selecting it.
+    pub fn metrics(&self, i: usize) -> (f32, f32) {
+        let f = &self.faces[i.min(self.faces.len() - 1)];
+        (f.cell_w, f.cell_h)
     }
 
     fn has_family(&self, family: &str) -> bool {
@@ -136,25 +197,27 @@ impl Glyphs {
 
     /// Whether Nerd Font icons can be drawn (primary font or a fallback is a Nerd Font).
     pub fn has_nerd_font(&self) -> bool {
-        self.family.contains("Nerd") || self.fallbacks.iter().any(|f| f.contains("Nerd"))
+        self.faces[self.cur].spec.family.contains("Nerd") || self.fallbacks.iter().any(|f| f.contains("Nerd"))
     }
 
     pub fn get_char(&mut self, c: char, style: u8) -> Vec<Piece> {
-        if let Some(p) = self.chars.get(&(c, style)) {
+        let slot = self.faces[self.cur].slot;
+        if let Some(p) = self.chars.get(&(slot, c, style)) {
             return p.clone();
         }
         let mut tmp = [0u8; 4];
         let pieces = self.rasterize(c.encode_utf8(&mut tmp), style);
-        self.chars.insert((c, style), pieces.clone());
+        self.chars.insert((slot, c, style), pieces.clone());
         pieces
     }
 
     pub fn get_cluster(&mut self, s: &str, style: u8) -> Vec<Piece> {
-        if let Some(p) = self.clusters.get(&(s.to_string(), style)) {
+        let slot = self.faces[self.cur].slot;
+        if let Some(p) = self.clusters.get(&(slot, s.to_string(), style)) {
             return p.clone();
         }
         let pieces = self.rasterize(s, style);
-        self.clusters.insert((s.to_string(), style), pieces.clone());
+        self.clusters.insert((slot, s.to_string(), style), pieces.clone());
         pieces
     }
 
@@ -182,6 +245,8 @@ impl Glyphs {
         if style & STYLE_ITALIC != 0 {
             attrs = attrs.style(Style::Italic);
         }
+        let face = &self.faces[self.cur];
+        self.buffer.set_metrics(Metrics::new(face.spec.size_px, face.line_px));
         self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.fs, false);
         let mut keys = Vec::new();
@@ -199,7 +264,7 @@ impl Glyphs {
     }
 
     fn rasterize(&mut self, text: &str, style: u8) -> Vec<Piece> {
-        let family = self.family.clone();
+        let family = self.faces[self.cur].spec.family.clone();
         let (mut keys, native) = self.shape(&family, text, style);
         if !native && !text.trim().is_empty() {
             for fb in self.fallbacks.clone() {
@@ -277,13 +342,37 @@ mod tests {
 
     #[test]
     fn powerline_glyph_has_full_height() {
-        let mut g = Glyphs::new("Menlo", &[], 28.0, 1.25);
+        let spec = FaceSpec { family: "Menlo".into(), size_px: 28.0, line_height: 1.25 };
+        let mut g = Glyphs::new(&[spec], &[]);
         let m = g.get_char('M', 0);
         let p = g.get_char('\u{e0b0}', 0);
         eprintln!("cell {}x{} base {} M={:?} pl={:?}", g.cell_w, g.cell_h, g.baseline, m, p);
         assert!(!p.is_empty());
         let e = g.get_char('\u{1f680}', 0);
         eprintln!("emoji={e:?}");
+    }
+
+    #[test]
+    fn faces_have_their_own_metrics() {
+        let small = FaceSpec { family: "Menlo".into(), size_px: 12.0, line_height: 1.25 };
+        let big = FaceSpec { family: "Menlo".into(), size_px: 24.0, line_height: 1.5 };
+        let mut g = Glyphs::new(&[small.clone(), big, small], &[]);
+        let (w0, h0) = g.metrics(0);
+        let (w1, h1) = g.metrics(1);
+        assert!(w1 > w0 && h1 > h0);
+        assert_eq!(g.metrics(2), (w0, h0));
+        g.select(1);
+        assert_eq!((g.cell_w, g.cell_h), (w1, h1));
+        // Same char, different face: rasterised separately.
+        let a = g.get_char('M', 0);
+        g.select(0);
+        let b = g.get_char('M', 0);
+        assert!(a[0].h > b[0].h);
+        // Faces with the same spec share cached glyphs.
+        g.select(2);
+        let n = g.uploads.len();
+        g.get_char('M', 0);
+        assert_eq!(g.uploads.len(), n);
     }
 }
 

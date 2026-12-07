@@ -685,6 +685,7 @@ impl App {
     }
 
     pub(super) fn draw_git_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
+        r.font(crate::config::FontArea::Files);
         let th = self.theme.clone();
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent) = (th.sb_bg, th.sb_fg, th.sb_active, th.sb_muted, th.accent);
