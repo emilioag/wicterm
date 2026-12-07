@@ -78,7 +78,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 
 - **Pestañas verticales estilo Arc/Dia, agrupadas por sesión (estilo Rex)**: cada sesión es un grupo plegable con sus pestañas; filas redondeadas con icono del proceso (vim, python, ssh, git, top…), la activa elevada con sombra, × al pasar el ratón, arrastrar para reordenar. Clic en una pestaña de otra sesión cambia a esa sesión; «+» en la cabecera crea una pestaña en ella; «New Session» al final. Botón derecho sobre una sesión o pestaña: cambiar nombre de sesión (edición en línea, Enter/Esc), nueva pestaña, cerrar sesión/pestaña. Si se cierra la sesión actual, la ventana pasa a otra; solo se cierra cuando no queda ninguna.
 - **Sidebar de tabs** a la izquierda o a la derecha (configurable, o ⌘⇧E en caliente). Cada tab muestra título, proceso en primer plano y cwd.
-- **Barra de iconos en el sidebar**: cambia el panel inferior entre Archivos, Historial y Git, y el engranaje abre la config en el editor de wicterm (al guardar se aplica sola). Pulsar el icono activo pliega el panel.
+- **Barra de iconos en el sidebar**: cambia el panel inferior entre Archivos, Historial, Git y Review, y el engranaje abre la config en el editor de wicterm (al guardar se aplica sola). Pulsar el icono activo pliega el panel.
 - **Árbol de ficheros** con iconos y colores por tipo (Nerd Font, detectada automáticamente) y carpetas tabuladas con guías por nivel, del cwd de la tab activa: clic para expandir; doble clic en un directorio hace `cd`; clic en un fichero escribe su ruta; doble clic lo abre.
 
 ### Editor
@@ -94,6 +94,8 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 ### Git
 
 - **Panel Git** (⌘⌥G), al estilo de PyCharm. En la pestaña **Commit** muestra la rama con commits por subir/bajar (↑/↓) y los archivos cambiados agrupados en *Changes* y *Unversioned Files*, con casillas para elegir qué entra en el commit y colores por estado (modificado, añadido, borrado, sin versionar). Un clic muestra el diff con HEAD en el editor, con **Rollback…** (pide confirmación) y **Close** (Esc); doble clic abre el archivo; el clic derecho ofrece Show Diff, Open File, Copy Path y Rollback/Delete. Abajo, el mensaje y los botones **Commit** y **Commit and Push** (Enter hace commit dentro del mensaje); en la barra, actualizar ⟳, pull ↓ (`--ff-only`) y push ↑. La pestaña **Log** lista los últimos commits con sus ramas y etiquetas; al desplegar uno se ven sus archivos y un clic muestra el diff de ese commit.
+
+- **Revisión de PR** (⌘⌥R, o el icono junto al de Git). El panel lista lo que se puede revisar: **esta rama** frente a su base (`origin/HEAD`, o `main`/`master`), con los commits que lleva por delante, y las **pull requests abiertas** del repositorio, que obtiene con `gh`. Al elegir una se abre su diff sobre el editor y el terminal: archivos con `+`/`−`, números de línea y cada cambio (hunk) con su cabecera. En la barra de arriba, **✦ Explain** pregunta a un agente de código qué hace el cambio actual y por qué importa ("añade el parámetro `x` a `y` para…") y muestra la respuesta debajo de su cabecera; el cambio actual se elige con un clic o con ← →. **✦ Explain all** explica todos los que faltan (tres agentes a la vez; el resto espera turno). **Change by change** recorre los cambios uno a uno (← →, o ‹ Prev / Next ›) y explica cada uno al llegar. El agente es el primero instalado de Claude Code, Codex, Gemini CLI y opencode, o el que elijas en `[ai]`, donde también vale un comando propio (por ejemplo `ollama run llama3.2`). Sin ninguno, **Explain** aparece deshabilitado. Las explicaciones salen en el idioma del sistema. Teclas en la vista: ↑↓ y espacio para desplazarse, `e` explica el cambio actual, `a` explica todos, `m` cambia de modo y Esc cierra.
 
 ### Agentes de código
 
@@ -156,6 +158,7 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘E | panel de ficheros en el sidebar |
 | ⌘Y | panel de histórico de la tab en el sidebar |
 | ⌘⌥G | panel de Git en el sidebar |
+| ⌘⌥R | revisión de PR en el sidebar |
 | ⌘P | abrir archivo por nombre |
 | ⇧⌘P | paleta de comandos |
 | ⌘J | alternar foco editor / terminal |
@@ -218,6 +221,11 @@ integration = true     # bloques + histórico (zsh/bash/fish)
 check = true           # buscar versiones nuevas al arrancar y cada 6 horas
 notify = "patch"       # avisar de: "patch" (todas), "minor" (minor y major), "major"
 
+[ai]                   # quién explica los cambios en la revisión de PR
+agent = "auto"         # "auto", "claude", "codex", "gemini", "opencode" o "none"
+command = ""           # o un comando propio: el prompt por stdin, la respuesta por stdout
+language = "auto"      # idioma de las explicaciones ("auto" = el del sistema)
+
 [colors]               # sustituye colores del tema, uno a uno
 accent = "#7aa2f7"
 ```
@@ -239,6 +247,7 @@ accent = "#7aa2f7"
 - `src/gui/`: ventana, renderer (`render.rs`, `shader.wgsl`), atlas de glifos (`glyphs.rs`), teclado (`input.rs`), árbol de ficheros (`filetree.rs`).
 - `src/gui/editor.rs`, `highlight.rs`, `lsp.rs`, `find.rs`, `workspace.rs`: editor, resaltado (syntect), cliente LSP, buscar/reemplazar y pestañas de archivos.
 - `src/gui/git.rs`: panel de Git (llama a `git` en hilos aparte).
+- `src/gui/prreview.rs`: revisión de PR (diff de la rama o de una PR con `gh`) y explicaciones por cambio con el agente de `[ai]` (`agents::explainer`).
 - `src/mcp.rs`, `src/agents.rs`, `src/gui/agent.rs`, `src/gui/watch.rs`: servidor MCP para agentes, instalador de su configuración, socket de cada ventana con la revisión de diffs, y vigilancia de los archivos que cambian los agentes.
 - `src/icon.rs`: los doce iconos, dibujados con tiny-skia.
 - `src/update.rs`, `src/gui/updates.rs`, `src/gui/palette.rs`: actualización desde las releases de GitHub y paleta de comandos.

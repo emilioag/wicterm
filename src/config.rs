@@ -23,6 +23,7 @@ pub struct Config {
     pub editor: EditorConfig,
     pub colors: ColorsConfig,
     pub updates: UpdatesConfig,
+    pub ai: AiConfig,
     /// Map of key chord ("cmd+t", "cmd+shift+]") to action name.
     /// Entries here are merged over the default bindings; use "none" to unbind.
     pub keybindings: HashMap<String, String>,
@@ -85,6 +86,8 @@ pub enum SidebarPanel {
     Files,
     History,
     Git,
+    /// Pull request review: branch / PR diffs with AI explanations.
+    Review,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +188,26 @@ pub struct UpdatesConfig {
     pub repo: String,
 }
 
+/// The AI that explains changes in the PR review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// "auto" (the first installed of claude, codex, gemini, opencode), one of
+    /// those, or "none" to turn explanations off.
+    pub agent: String,
+    /// A custom command instead (run with `sh -c`): it gets the prompt on
+    /// stdin and answers on stdout, e.g. "ollama run llama3.2".
+    pub command: String,
+    /// Language of the explanations; "auto" follows macOS's.
+    pub language: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self { agent: "auto".into(), command: String::new(), language: "auto".into() }
+    }
+}
+
 impl Default for UpdatesConfig {
     fn default() -> Self {
         Self { check: true, notify: crate::update::Level::Patch, repo: "emilioag/wicterm".into() }
@@ -202,6 +225,7 @@ impl Default for Config {
             editor: EditorConfig::default(),
             colors: ColorsConfig::default(),
             updates: UpdatesConfig::default(),
+            ai: AiConfig::default(),
             keybindings: HashMap::new(),
         }
     }
@@ -399,6 +423,7 @@ impl Config {
             ("cmd+b", "toggle_sidebar"),
             ("cmd+y", "toggle_history"),
             ("cmd+alt+g", "toggle_git"),
+            ("cmd+alt+r", "toggle_review"),
             ("cmd+r", "history"),
             ("cmd+up", "prev_command"),
             ("cmd+down", "next_command"),
@@ -511,7 +536,7 @@ visible = true
 position = "left"      # "left" | "right"
 width = 30             # in cells
 show_files = true      # bottom panel below the tabs
-panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands)
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review)
 show_hidden = false
 tabs_fraction = 0.4
 
@@ -541,6 +566,11 @@ word_completion = true # fall back to words from open files
 check = true           # look at startup and every 6 hours
 notify = "patch"       # smallest release to be told about: "patch" (all), "minor", "major"
 repo = "emilioag/wicterm"
+
+[ai]                   # explains changes in the PR review (the "Explain" button)
+agent = "auto"         # "auto" (first found: claude, codex, gemini, opencode), one of them, or "none"
+command = ""           # or your own command: prompt on stdin, answer on stdout ("ollama run llama3.2")
+language = "auto"      # language of the explanations ("auto" = the system's)
 
 [colors]               # overrides the theme's colours; uncomment what you want to change
 # foreground = "#e4e4e7"

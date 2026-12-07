@@ -4,6 +4,7 @@ mod filetree;
 mod edit;
 mod agent;
 mod git;
+mod prreview;
 mod palette;
 mod macwin;
 mod updates;
@@ -57,6 +58,8 @@ pub enum UserEvent {
     GitDone(git::Done),
     /// Update check / download / install progress.
     Update(updates::UpdateEvent),
+    /// PR review: sources, diffs and explanations.
+    Pr(prreview::PrEvent),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -156,6 +159,8 @@ enum Hit {
     Update,
     /// Title bar buttons (theme "wicterm"): run this action.
     Action(&'static str),
+    /// Something in the PR review panel or view.
+    Pr(prreview::PrHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -389,6 +394,7 @@ struct App {
     /// Mouse pointer shape currently set on the window.
     cursor_icon: winit::window::CursorIcon,
     git: git::Git,
+    pr: prreview::PrReview,
     /// Action chosen in the command palette, run once the loop is idle
     /// (actions need the event loop).
     pending_action: Option<String>,
@@ -481,6 +487,7 @@ impl App {
             watch: None,
             cursor_icon: winit::window::CursorIcon::Default,
             git: git::Git::default(),
+            pr: prreview::PrReview::default(),
             pending_action: None,
             recent_cmds: Vec::new(),
             updates: updates::Updates::default(),
@@ -671,6 +678,7 @@ impl App {
                     self.font_size = cfg.font.size;
                 }
                 self.cfg = cfg;
+                self.pr.ai = crate::agents::explainer(&self.cfg.ai);
                 if icon_changed {
                     self.apply_icon();
                 }
@@ -786,6 +794,7 @@ impl App {
             "toggle_files" => self.toggle_panel(SidebarPanel::Files),
             "toggle_history" => self.toggle_panel(SidebarPanel::History),
             "toggle_git" => self.toggle_panel(SidebarPanel::Git),
+            "toggle_review" => self.toggle_panel(SidebarPanel::Review),
             "prev_command" | "next_command" => {
                 if let Some(t) = self.active_tab() {
                     let dir = if name == "prev_command" { -1 } else { 1 };
@@ -876,6 +885,7 @@ impl App {
         }
         self.panel = want;
         self.git_tick(true);
+        self.pr_tick(false);
         self.redraw();
     }
 
@@ -1384,6 +1394,7 @@ impl App {
             Hit::Find(c) => self.click_find(c),
             Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
             Hit::Git(h) => self.git_click(h, double),
+            Hit::Pr(h) => self.pr_click(h),
             Hit::Update => self.start_update(),
             Hit::Action(a) => self.pending_action = Some(a.into()),
             Hit::Divider => {}
@@ -1740,6 +1751,8 @@ impl App {
         self.draw_titlebar(&mut r, &l);
 
         r.layer = Layer::Overlay;
+        // Above the terminal's text (base text is drawn after base rects).
+        self.draw_pr_view(&mut r, &l);
         if self.overlay.is_some() {
             self.draw_overlay(&mut r, &l);
         }
@@ -2253,6 +2266,7 @@ impl App {
             SidebarPanel::History => self.draw_history_panel(r, l, sb, y),
             SidebarPanel::Files => self.draw_files_panel(r, l, sb, y),
             SidebarPanel::Git => self.draw_git_panel(r, l, sb, y),
+            SidebarPanel::Review => self.draw_review_panel(r, l, sb, y),
         }
     }
 
@@ -2436,6 +2450,7 @@ impl App {
             (ic.panel_files(), Hit::Panel(SidebarPanel::Files)),
             (ic.panel_history(), Hit::Panel(SidebarPanel::History)),
             (ic.panel_git(), Hit::Panel(SidebarPanel::Git)),
+            (ic.panel_review(), Hit::Panel(SidebarPanel::Review)),
         ];
         let bw = (cw * 4.0).round();
         // Nerd Font icons are ~1.5 cells wide.
@@ -2923,6 +2938,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Git(s) => self.on_git(*s),
             UserEvent::GitDone(d) => self.on_git_done(d),
             UserEvent::Update(ev) => self.on_update(ev),
+            UserEvent::Pr(ev) => self.on_pr(ev),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
@@ -2945,6 +2961,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_state();
             self.update_watch();
             self.git_tick(false);
+            self.pr_tick(false);
             self.update_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
@@ -3022,6 +3039,10 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.git_key(&event) {
+                    return;
+                }
+                let modal = self.overlay.is_some() || self.hist.is_some() || self.quick.is_some() || self.menu.is_some();
+                if !modal && self.renaming.is_none() && self.pr_key(&event) {
                     return;
                 }
                 if self.quick.is_some() && !self.mods.super_key() {
@@ -3127,6 +3148,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }) {
                     self.redraw();
                 }
+                if self.pr_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
+                    self.redraw();
+                }
                 if let Some(d) = &mut self.drag {
                     let ch = self.r.as_ref().map(|r| r.glyphs.cell_h).unwrap_or(16.0);
                     if !d.active && (self.mouse.1 - d.start_y).abs() > ch * 0.6 {
@@ -3203,6 +3227,17 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                     }
+                }
+                // The PR review view covers the editor and the terminal.
+                if self.pr_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 0 {
+                        if let Some(h @ Hit::Pr(_)) = self.sidebar_hit(x, y) {
+                            self.click_hit(h);
+                        }
+                    }
+                    self.selecting = false;
+                    self.editor_selecting = false;
+                    return;
                 }
                 // Editor: completion list, divider drag, tabs, text.
                 if bcode == 0 && !pressed {
@@ -3340,6 +3375,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                     return;
                 }
+                if self.pr_area().is_some_and(|a| a.contains(x, y)) {
+                    self.pr_scroll(n);
+                    return;
+                }
                 if self.layout().and_then(|l| l.editor).is_some_and(|e| e.contains(x, y)) {
                     if self.review_scroll(n) {
                         return;
@@ -3351,6 +3390,9 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.panel == SidebarPanel::History {
                         let s = self.hist_scroll as i32 - n;
                         self.hist_scroll = s.max(0) as usize;
+                    } else if self.panel == SidebarPanel::Review {
+                        let s = self.pr.list_scroll as i32 - n;
+                        self.pr.list_scroll = s.max(0) as usize;
                     } else if self.panel == SidebarPanel::Git {
                         let g = &mut self.git;
                         let sc = if g.tab == 0 { &mut g.scroll } else { &mut g.log_scroll };

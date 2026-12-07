@@ -68,7 +68,7 @@ pub fn listen(proxy: EventLoopProxy<UserEvent>) -> Option<Listener> {
     Some(Listener { path })
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Same,
     Add,

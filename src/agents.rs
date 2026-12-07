@@ -321,6 +321,158 @@ fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+// ------------------------------------------------------------ explainer
+
+/// A coding agent run non-interactively to answer one prompt (the PR
+/// review's "Explain" button).
+#[derive(Clone, Debug)]
+pub struct Explainer {
+    pub label: String,
+    program: PathBuf,
+    args: Vec<String>,
+    /// The prompt goes on stdin instead of as the last argument.
+    stdin: bool,
+    /// Codex: read the answer from `--output-last-message`.
+    codex: bool,
+}
+
+/// The agent `[ai]` asks for, if it is installed; None turns "Explain" off.
+pub fn explainer(cfg: &crate::config::AiConfig) -> Option<Explainer> {
+    let custom = cfg.command.trim();
+    if !custom.is_empty() {
+        let label = custom.split_whitespace().next().unwrap_or("command").rsplit('/').next().unwrap_or("command").to_string();
+        return Some(Explainer { label, program: "/bin/sh".into(), args: vec!["-c".into(), custom.to_string()], stdin: true, codex: false });
+    }
+    let want = cfg.agent.trim().to_lowercase();
+    let candidates: Vec<Agent> = match want.as_str() {
+        "none" | "off" | "false" | "" => return None,
+        "auto" => ALL.to_vec(),
+        other => vec![Agent::parse(other)?],
+    };
+    candidates.into_iter().find_map(|a| {
+        let program = which(a.binary())?;
+        let args: Vec<String> = match a {
+            Agent::Claude => vec!["-p".into(), "--output-format".into(), "text".into()],
+            Agent::Codex => vec!["exec".into(), "--skip-git-repo-check".into(), "--sandbox".into(), "read-only".into()],
+            Agent::Gemini => vec!["-p".into()],
+            Agent::Opencode => vec!["run".into()],
+        };
+        Some(Explainer { label: a.label().to_string(), program, args, stdin: false, codex: a == Agent::Codex })
+    })
+}
+
+/// "Reply in …" for `[ai] language`.
+pub fn language(cfg: &str) -> String {
+    let cfg = cfg.trim();
+    if !cfg.is_empty() && !cfg.eq_ignore_ascii_case("auto") {
+        return cfg.to_string();
+    }
+    static SYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SYS.get_or_init(|| {
+        let out = Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output().ok();
+        let first = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .and_then(|s| s.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).find(|t| t.len() >= 2).map(str::to_string))
+            .or_else(|| std::env::var("LANG").ok().map(|l| l.split('.').next().unwrap_or("").to_string()))
+            .filter(|s| !s.is_empty());
+        match first {
+            Some(code) => format!("the language with code \"{code}\""),
+            None => "English".to_string(),
+        }
+    })
+    .clone()
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Explainer {
+    /// Ask `prompt` with `cwd` as the working folder. Gives up after `timeout`.
+    pub fn run(&self, prompt: &str, cwd: &Path, timeout: std::time::Duration) -> Result<String, String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut c = Command::new(&self.program);
+        c.args(&self.args).current_dir(cwd);
+        let last = std::env::temp_dir().join(format!("wicterm-explain-{}-{:x}.txt", std::process::id(), rand_id()));
+        if self.codex {
+            c.arg("--output-last-message").arg(&last);
+        }
+        if !self.stdin {
+            c.arg(prompt);
+        }
+        // A GUI app does not get the shell's PATH; node-based CLIs need it.
+        let home = dirs::home_dir().unwrap_or_default();
+        let mut path = std::env::var("PATH").unwrap_or_default();
+        for extra in [".local/bin", ".opencode/bin", ".npm-global/bin", ".bun/bin", ".cargo/bin", ".volta/bin"] {
+            path.push(':');
+            path.push_str(&home.join(extra).to_string_lossy());
+        }
+        path.push_str(":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        if let Some(dir) = self.program.parent() {
+            path = format!("{}:{path}", dir.display());
+        }
+        c.env("PATH", path).env("NO_COLOR", "1").env("TERM", "dumb");
+        c.stdin(if self.stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().map_err(|e| format!("{}: {e}", self.label))?;
+        if self.stdin {
+            if let Some(mut w) = child.stdin.take() {
+                let _ = w.write_all(prompt.as_bytes());
+            }
+        }
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let out = match rx.recv_timeout(timeout) {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(format!("{}: {e}", self.label)),
+            Err(_) => {
+                let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+                return Err(format!("{} did not answer within {}s", self.label, timeout.as_secs()));
+            }
+        };
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if self.codex {
+            if let Ok(t) = std::fs::read_to_string(&last) {
+                if !t.trim().is_empty() {
+                    text = t;
+                }
+            }
+            let _ = std::fs::remove_file(&last);
+        }
+        let text = strip_ansi(&text).trim().to_string();
+        if !out.status.success() || text.is_empty() {
+            let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            let err = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("no answer").to_string();
+            return Err(format!("{}: {err}", self.label));
+        }
+        Ok(text)
+    }
+}
+
+fn rand_id() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

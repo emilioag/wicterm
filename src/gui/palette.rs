@@ -53,6 +53,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("View: Show Files", "toggle_files"),
     ("View: Show Command History", "toggle_history"),
     ("View: Show Git", "toggle_git"),
+    ("View: Show PR Review", "toggle_review"),
     ("View: Toggle Focus Between Editor and Terminal", "toggle_editor_focus"),
     ("Terminal: New Tab", "new_tab"),
     ("Terminal: Close Tab", "close_tab"),

@@ -34,6 +34,10 @@ impl Icons {
         if self.nerd { "\u{e725}" } else { "⎇" }
     }
 
+    pub fn panel_review(&self) -> &'static str {
+        if self.nerd { "\u{f407}" } else { "⇄" }
+    }
+
     pub fn settings(&self) -> &'static str {
         if self.nerd { "\u{f013}" } else { "⚙" }
     }
