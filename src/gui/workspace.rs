@@ -681,6 +681,8 @@ impl App {
         let root = lsp::find_root(path);
         let q = gotodef::Query { path, text: &text, line, col, word: &word, root: &root };
         match gotodef::find(&q) {
+            // Already on the declaration: show its usages.
+            Some(f) if f.path == path && f.line == line && f.col == col => self.find_usages(s),
             Some(f) => self.jump_to(&f.path, (f.line as u32, f.col as u32), false),
             None => self.toast(format!("no definition found for `{word}`")),
         }
@@ -1021,6 +1023,18 @@ impl App {
                 }
                 self.def_req = None;
                 let from = self.def_from.take();
+                // Already on the declaration: show its usages (as JetBrains, VS Code and Zed do).
+                if let (Some((tp, tpos)), Some((fp, fc))) = (&target, &from)
+                    && tp == fp
+                    && let Some(ed) = self.files.get(self.active_file).filter(|e| &e.path == fp)
+                {
+                    let (s, e) = ed.word_at(*fc);
+                    let t = char_from_lsp(ed, *tpos, utf8);
+                    if s < e && (s..=e).contains(&t) {
+                        self.find_usages(*fc);
+                        return;
+                    }
+                }
                 match target {
                     Some((path, pos)) => self.jump_to(&path, pos, utf8),
                     None => match from {
@@ -1029,6 +1043,7 @@ impl App {
                     },
                 }
             }
+            LspEvent::References { id, locs, utf8 } => self.on_lsp_references(id, locs, utf8),
             LspEvent::Hover { id, text } => {
                 if self.hover_req != Some(id) {
                     return;
@@ -1085,7 +1100,7 @@ impl App {
         }
         self.hover = None;
         match &ev.logical_key {
-            Key::Named(NamedKey::F12) if !mods.super_key() => {
+            Key::Named(NamedKey::F12) if plain => {
                 if let Some(c) = self.files.get(self.active_file).map(|e| e.cursor) {
                     self.goto_definition(c);
                 }
@@ -1180,7 +1195,12 @@ impl App {
             if let Some(ed) = self.active_editor() {
                 ed.set_cursor(c, false);
             }
-            self.goto_definition(c);
+            // ⌘⇧-click: find usages; ⌘-click: go to definition.
+            if self.mods.shift_key() {
+                self.find_usages(c);
+            } else {
+                self.goto_definition(c);
+            }
             self.redraw();
             return;
         }

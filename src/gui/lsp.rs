@@ -60,6 +60,9 @@ pub enum LspEvent {
     Diagnostics { path: PathBuf, diags: Vec<Diag>, utf8: bool },
     /// Where the symbol is defined (None: the server found nothing).
     Definition { id: i64, target: Option<(PathBuf, LspPos)>, utf8: bool },
+    /// Where the symbol is used: (file, start, end) of each reference.
+    /// None: the server could not answer.
+    References { id: i64, locs: Option<Vec<(PathBuf, LspPos, LspPos)>>, utf8: bool },
     /// Hover text (plain), empty if the server has nothing to say.
     Hover { id: i64, text: String },
     /// Symbols of `path` (None: the server could not answer).
@@ -71,6 +74,7 @@ enum Pending {
     Initialize,
     Completion { path: PathBuf },
     Definition,
+    References,
     Hover,
     Symbols { path: PathBuf },
     Ignore,
@@ -438,6 +442,7 @@ impl Lsp {
                         },
                         "publishDiagnostics": {"relatedInformation": false},
                         "definition": {"linkSupport": true},
+                        "references": {},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}
                     }
@@ -519,6 +524,20 @@ impl Lsp {
 
     pub fn definition(&mut self, path: &Path, pos: LspPos) -> Option<i64> {
         self.position_request("textDocument/definition", path, pos, Pending::Definition)
+    }
+
+    /// Every use of the symbol at `pos`, its declaration included.
+    pub fn references(&mut self, path: &Path, pos: LspPos) -> Option<i64> {
+        let s = self.server(path)?;
+        Some(s.request(
+            "textDocument/references",
+            json!({
+                "textDocument": {"uri": path_to_uri(path)},
+                "position": {"line": pos.0, "character": pos.1},
+                "context": {"includeDeclaration": true}
+            }),
+            Pending::References,
+        ))
     }
 
     pub fn hover(&mut self, path: &Path, pos: LspPos) -> Option<i64> {
@@ -700,6 +719,26 @@ fn handle(msg: Value, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
                     }
                     let utf8 = *sh.utf8.lock().unwrap();
                     let _ = proxy.send_event(UserEvent::Lsp(LspEvent::Definition { id, target, utf8 }));
+                }
+                Pending::References => {
+                    // Location[] | null
+                    let locs = result.as_array().map(|a| {
+                        let mut fetched: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+                        a.iter()
+                            .filter_map(|l| {
+                                let mut p = uri_to_path(l["uri"].as_str()?)?;
+                                // Inside the container only: use a local copy.
+                                if let Some(t) = &sh.docker
+                                    && !p.exists()
+                                {
+                                    p = fetched.entry(p.clone()).or_insert_with(|| docker::fetch_file(t, &p)).clone()?;
+                                }
+                                Some((p, pos(&l["range"]["start"]), pos(&l["range"]["end"])))
+                            })
+                            .collect()
+                    });
+                    let utf8 = *sh.utf8.lock().unwrap();
+                    let _ = proxy.send_event(UserEvent::Lsp(LspEvent::References { id, locs, utf8 }));
                 }
                 Pending::Hover => {
                     let text = hover_text(&result["contents"]);

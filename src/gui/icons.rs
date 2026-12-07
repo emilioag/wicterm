@@ -42,6 +42,10 @@ impl Icons {
         if self.nerd { "\u{f407}" } else { "⇄" }
     }
 
+    pub fn panel_usages(&self) -> &'static str {
+        if self.nerd { "\u{eb36}" } else { "↳" }
+    }
+
     pub fn settings(&self) -> &'static str {
         if self.nerd { "\u{f013}" } else { "⚙" }
     }

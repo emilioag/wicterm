@@ -21,6 +21,7 @@ mod render;
 mod textfield;
 mod outline;
 mod gotodef;
+mod usages;
 mod run;
 mod docker;
 mod rundialog;
@@ -65,6 +66,8 @@ pub enum UserEvent {
     Update(updates::UpdateEvent),
     /// PR review: sources, diffs and explanations.
     Pr(prreview::PrEvent),
+    /// Find usages: the text search finished.
+    Usages(usages::ScanDone),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -139,6 +142,8 @@ enum Hit {
     Panel(SidebarPanel),
     /// A symbol in the outline panel (index into its list).
     Symbol(usize),
+    /// Something in the usages panel.
+    Usage(usages::UsageHit),
     Settings,
     /// Fold/unfold a session group in the tab list.
     SessionToggle(proto::SessionId),
@@ -430,6 +435,9 @@ struct App {
     git: git::Git,
     pr: prreview::PrReview,
     outline: outline::Outline,
+    usages: usages::Usages,
+    /// Usages listed in the other sessions (each session keeps its own).
+    usages_stash: HashMap<proto::SessionId, usages::Usages>,
     run: run::Run,
     run_dialog: Option<rundialog::Dialog>,
     /// Action chosen in the command palette, run once the loop is idle
@@ -534,6 +542,8 @@ impl App {
             git: git::Git::default(),
             pr: prreview::PrReview::default(),
             outline: outline::Outline::default(),
+            usages: usages::Usages::default(),
+            usages_stash: HashMap::new(),
             run: run::Run::default(),
             run_dialog: None,
             pending_action: None,
@@ -792,6 +802,13 @@ impl App {
                     self.goto_definition(c);
                 }
             }
+            "find_usages" => {
+                if let Some(c) = self.files.get(self.active_file).map(|e| e.cursor) {
+                    self.find_usages(c);
+                }
+            }
+            "next_usage" => self.usages_step(true),
+            "prev_usage" => self.usages_step(false),
             "go_back" => self.go_back(),
             "hide" => {
                 use winit::platform::macos::ActiveEventLoopExtMacOS;
@@ -878,6 +895,7 @@ impl App {
             "toggle_git" => self.toggle_panel(SidebarPanel::Git),
             "toggle_review" => self.toggle_panel(SidebarPanel::Review),
             "toggle_outline" => self.toggle_panel(SidebarPanel::Outline),
+            "toggle_usages" => self.toggle_panel(SidebarPanel::Usages),
             "prev_command" | "next_command" => {
                 if let Some(t) = self.active_tab() {
                     let dir = if name == "prev_command" { -1 } else { 1 };
@@ -1419,7 +1437,7 @@ impl App {
             if self.review_index().is_some() {
                 CursorIcon::Default
             } else if self.mods.super_key() {
-                CursorIcon::Pointer // ⌘-click: go to definition
+                CursorIcon::Pointer // ⌘-click: go to definition (⌘⇧: find usages)
             } else {
                 CursorIcon::Text
             }
@@ -1474,6 +1492,7 @@ impl App {
                 }
             }
             Hit::Symbol(i) => self.outline_jump(i),
+            Hit::Usage(h) => self.usages_click(h),
             Hit::Dir(p) => {
                 // First click toggles; a double click undoes that toggle and cds into it.
                 self.tree.toggle(&p);
@@ -1610,7 +1629,9 @@ impl App {
                 self.frame = None;
                 self.selection = None;
                 let (id, name) = (info.id, info.name.clone());
+                let old = self.session.as_ref().map(|s| s.id);
                 self.session = Some(info);
+                self.switch_usages_session(old, id);
                 self.switch_editor_session(id, &name);
                 self.on_session_changed();
                 self.sync_size(true);
@@ -2405,6 +2426,7 @@ impl App {
             SidebarPanel::Git => self.draw_git_panel(r, l, sb, y),
             SidebarPanel::Review => self.draw_review_panel(r, l, sb, y),
             SidebarPanel::Outline => self.draw_outline_panel(r, l, sb, y),
+            SidebarPanel::Usages => self.draw_usages_panel(r, l, sb, y),
         }
     }
 
@@ -2627,14 +2649,33 @@ impl App {
         r.rect(sb.x, y, sb.w, lw, rule);
         r.rect(sb.x, y + h - lw, sb.w, lw, rule);
         let ic = self.icons(r);
-        let buttons = [
-            (ic.panel_files(), Hit::Panel(SidebarPanel::Files)),
-            (ic.panel_outline(), Hit::Panel(SidebarPanel::Outline)),
-            (ic.panel_history(), Hit::Panel(SidebarPanel::History)),
-            (ic.panel_git(), Hit::Panel(SidebarPanel::Git)),
-            (ic.panel_review(), Hit::Panel(SidebarPanel::Review)),
-        ];
-        let bw = (cw * 4.0).round();
+        // In the configured order, each once; none listed: the default.
+        let mut order: Vec<SidebarPanel> = Vec::new();
+        for p in &self.cfg.sidebar.panels {
+            if !order.contains(p) {
+                order.push(*p);
+            }
+        }
+        if order.is_empty() {
+            order = SidebarPanel::DEFAULT_ORDER.to_vec();
+        }
+        let buttons: Vec<(&str, Hit)> = order
+            .into_iter()
+            .map(|p| {
+                let icon = match p {
+                    SidebarPanel::Files => ic.panel_files(),
+                    SidebarPanel::Outline => ic.panel_outline(),
+                    SidebarPanel::Usages => ic.panel_usages(),
+                    SidebarPanel::History => ic.panel_history(),
+                    SidebarPanel::Git => ic.panel_git(),
+                    SidebarPanel::Review => ic.panel_review(),
+                };
+                (icon, Hit::Panel(p))
+            })
+            .collect();
+        // Up to 4 cells a button; narrower when they and the gear don't fit.
+        let n = buttons.len() as f32 + 1.0;
+        let bw = ((sb.w - 2.0 * cw - (n - 1.0) * cw * 0.5) / n).min(cw * 4.0).max(cw * 2.0).floor();
         // Nerd Font icons are ~1.5 cells wide.
         let icon_w = if ic.nerd { cw * 1.5 } else { cw };
         let ty = y + ((h - ch) / 2.0).round();
@@ -3121,6 +3162,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::GitDone(d) => self.on_git_done(d),
             UserEvent::Update(ev) => self.on_update(ev),
             UserEvent::Pr(ev) => self.on_pr(ev),
+            UserEvent::Usages(done) => self.on_usages_scan(done),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
@@ -3616,6 +3658,9 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if self.panel == SidebarPanel::Outline {
                         let s = self.outline.scroll as i32 - n;
                         self.outline.scroll = s.max(0) as usize;
+                    } else if self.panel == SidebarPanel::Usages {
+                        let s = self.usages.scroll as i32 - n;
+                        self.usages.scroll = s.max(0) as usize;
                     } else if self.panel == SidebarPanel::Review {
                         let s = self.pr.list_scroll as i32 - n;
                         self.pr.list_scroll = s.max(0) as usize;

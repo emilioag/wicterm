@@ -96,6 +96,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 ### Git
 
 - **Outline** (⌘⌥O, o el icono ≡ junto al de archivos): las funciones, métodos, clases, structs, enums, variables y constantes del archivo abierto (también las variables locales de cada función, una vez por nombre), anidados como en el código y con su firma o tipo al lado. Marca el símbolo donde está el cursor y lo sigue al moverte; un clic lleva el cursor a ese símbolo (⌃- vuelve atrás). Los símbolos vienen del servidor de lenguaje (LSP) cuando hay uno; si no, de un análisis del texto que reconoce Rust, Python, JavaScript/TypeScript, Go, C/C++, Java, Kotlin, Swift, Lua, Ruby, Zig, shell, y los títulos de Markdown y las secciones de TOML. Abajo del panel se indica de dónde salen.
+- **Usos** (⇧F12 o ⌥F7 con el cursor en un símbolo, ⌘⇧-clic sobre él, o ⌘-clic sobre su propia declaración, como en JetBrains, VS Code o Zed): abre en el sidebar el panel Usages con todos los sitios donde se usa la clase, función o variable, agrupados por archivo (el actual primero) y con la línea de cada uso, el nombre resaltado. Un clic lleva a ese uso con el nombre seleccionado (⌃- vuelve atrás); F4 / ⇧F4 recorren la lista y un clic en un archivo pliega sus usos. Vienen del servidor de lenguaje (`textDocument/references`); sin servidor, o si no encuentra nada, de una búsqueda de la palabra completa en los archivos del proyecto del mismo lenguaje. Abajo se indica cuántos hay y de dónde salen.
 - **Panel Git** (⌘⌥G), al estilo de PyCharm. En la pestaña **Commit** muestra la rama con commits por subir/bajar (↑/↓) y los archivos cambiados agrupados en *Changes* y *Unversioned Files*, con casillas para elegir qué entra en el commit y colores por estado (modificado, añadido, borrado, sin versionar). Un clic muestra el diff con HEAD en el editor, con **Rollback…** (pide confirmación) y **Close** (Esc); doble clic abre el archivo; el clic derecho ofrece Show Diff, Open File, Copy Path y Rollback/Delete. Abajo, el mensaje y los botones **Commit** y **Commit and Push** (Enter hace commit dentro del mensaje); en la barra, actualizar ⟳, pull ↓ (`--ff-only`) y push ↑. La pestaña **Log** lista los últimos commits con sus ramas y etiquetas; al desplegar uno se ven sus archivos y un clic muestra el diff de ese commit.
 
 - **Revisión de PR** (⌘⌥R, o el icono junto al de Git). El panel lista lo que se puede revisar: **esta rama** frente a su base (`origin/HEAD`, o `main`/`master`), con los commits que lleva por delante, y las **pull requests abiertas** del repositorio, que obtiene con `gh`. También puede **comparar commits**: la sección *Compare commits* lista los commits recientes de tus ramas, y un clic compara ese commit con la base que aparece en *against* (por defecto `main`; un clic en ella cambia a otra rama). Si el commit es antiguo y ya está en la base, se ve lo que ha cambiado desde él; si no, lo que su historia añade sobre la base, como en una PR. Con el clic derecho, *Use as Base for Comparisons* lo convierte en la base, para comparar un commit con otro. Los mensajes de los commits del rango se pasan al agente para que explique también por qué se hizo cada cambio. Al elegir una se abre su diff sobre el editor y el terminal: archivos con `+`/`−`, números de línea y cada cambio (hunk) con su cabecera. En la barra de arriba, **✦ Explain** pregunta a un agente de código qué hace el cambio actual y por qué importa ("añade el parámetro `x` a `y` para…") y muestra la respuesta debajo de su cabecera; el cambio actual se elige con un clic o con ← →. **✦ Explain all** explica todos los que faltan (tres agentes a la vez; el resto espera turno). **Change by change** recorre los cambios uno a uno (← →, o ‹ Prev / Next ›) y explica cada uno al llegar. El agente es el primero instalado de Claude Code, Codex, Gemini CLI y opencode, o el que elijas en `[ai]`, donde también vale un comando propio (por ejemplo `ollama run llama3.2`). Sin ninguno, **Explain** aparece deshabilitado. Las explicaciones salen en el idioma del sistema. Teclas en la vista: ↑↓ y espacio para desplazarse, `e` explica el cambio actual, `a` explica todos, `m` cambia de modo y Esc cierra.
@@ -176,6 +177,8 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘F / ⌥⌘F | buscar / buscar y reemplazar |
 | ⌘G / ⇧⌘G | siguiente / anterior coincidencia |
 | F12 o ⌘-clic / Ctrl+- | ir a la definición / volver |
+| ⇧F12, ⌥F7 o ⌘⇧-clic | buscar usos del símbolo (⌘-clic sobre la propia declaración también) |
+| F4 / ⇧F4 | siguiente / anterior uso de la lista |
 | ⌘H / ⌘M | ocultar / minimizar |
 | ⌥← / ⌥→ | palabra anterior / siguiente |
 | ⌘← / ⌘→ | inicio / fin de la línea |
@@ -214,7 +217,8 @@ size = 12.0            # lo que falte sale de [font]
 position = "right"     # "left" | "right"
 width = 30
 show_files = true
-panel = "files"        # "files" | "history" | "git"
+panel = "files"        # "files" | "outline" | "usages" | "history" | "git" | "review"
+panels = ["files", "outline", "usages", "history", "git", "review"]  # botones del panel, en este orden (uno que falte no tiene botón)
 show_hidden = false
 
 [window]

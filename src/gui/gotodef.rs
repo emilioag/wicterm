@@ -93,7 +93,7 @@ pub fn find(q: &Query) -> Option<Found> {
             }
         }
     }
-    project_search(q, fam)
+    project_search(q)
 }
 
 // ------------------------------------------------------------ imports
@@ -578,16 +578,17 @@ const SKIP: [&str; 14] = [
 const MAX_FILES: usize = 5000;
 const MAX_SIZE: u64 = 1 << 20;
 
-/// Every file of the project in the same language family that defines
-/// `word`: the best one (a function or type at the top, nearest the file).
-fn project_search(q: &Query, fam: Family) -> Option<Found> {
-    let my_lang = scan_lang(q.path);
+/// Calls `f` with each text file of the project under `root` in the same
+/// language family as `path` (`path` itself included), and its text.
+/// Dependency, build and hidden folders are skipped; so are big files.
+pub fn each_project_file(root: &Path, path: &Path, mut f: impl FnMut(&Path, &str)) {
+    let fam = family(path);
+    let my_lang = scan_lang(path);
     let same_kind = |p: &Path| match fam {
         Family::Other => scan_lang(p) == my_lang,
         f => family(p) == f,
     };
-    let mut best: Option<((u8, usize, u8, usize), Found)> = None;
-    let mut stack = vec![q.root.to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
     let mut seen = 0;
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -602,30 +603,39 @@ fn project_search(q: &Query, fam: Family) -> Option<Found> {
                 }
                 continue;
             }
-            if !ft.is_file() || p == q.path || !same_kind(&p) {
+            if !ft.is_file() || !same_kind(&p) {
                 continue;
             }
             seen += 1;
             if seen > MAX_FILES {
-                break;
+                return;
             }
             if e.metadata().map(|m| m.len() > MAX_SIZE).unwrap_or(true) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            if !text.contains(q.word) {
-                continue;
-            }
-            let lang = scan_lang(&p);
-            for s in outline::scan(&text, lang).iter().filter(|s| s.name == q.word) {
-                let distance = distance(q.path, &p);
-                let key = (!is_definition(s.kind) as u8, s.depth, (distance > 0) as u8, distance);
-                if best.as_ref().is_none_or(|(k, _)| key < *k) {
-                    best = Some((key, Found { path: p.clone(), line: s.line, col: s.col }));
-                }
-            }
+            f(&p, &text);
         }
     }
+}
+
+/// Every file of the project in the same language family that defines
+/// `word`: the best one (a function or type at the top, nearest the file).
+fn project_search(q: &Query) -> Option<Found> {
+    let mut best: Option<((u8, usize, u8, usize), Found)> = None;
+    each_project_file(q.root, q.path, |p, text| {
+        if p == q.path || !text.contains(q.word) {
+            return;
+        }
+        let lang = scan_lang(p);
+        for s in outline::scan(text, lang).iter().filter(|s| s.name == q.word) {
+            let distance = distance(q.path, p);
+            let key = (!is_definition(s.kind) as u8, s.depth, (distance > 0) as u8, distance);
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, Found { path: p.to_path_buf(), line: s.line, col: s.col }));
+            }
+        }
+    });
     best.map(|(_, f)| f)
 }
 

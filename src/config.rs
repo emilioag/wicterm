@@ -147,6 +147,19 @@ pub enum SidebarPanel {
     Review,
     /// Functions, types and variables of the open file.
     Outline,
+    /// Where the symbol last searched for is used (find usages).
+    Usages,
+}
+
+impl SidebarPanel {
+    pub const DEFAULT_ORDER: [SidebarPanel; 6] = [
+        SidebarPanel::Files,
+        SidebarPanel::Outline,
+        SidebarPanel::Usages,
+        SidebarPanel::History,
+        SidebarPanel::Git,
+        SidebarPanel::Review,
+    ];
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,8 +171,11 @@ pub struct SidebarConfig {
     pub width: u16,
     /// Show the bottom panel (file tree or command history) below the tab list.
     pub show_files: bool,
-    /// Which bottom panel to show: "files", "outline", "history", "git" or "review".
+    /// Which bottom panel to show: "files", "outline", "history", "git", "review" or "usages".
     pub panel: SidebarPanel,
+    /// The panel buttons, in this order (a panel left out has no button; its
+    /// shortcut still shows it).
+    pub panels: Vec<SidebarPanel>,
     /// Show dotfiles in the file tree.
     pub show_hidden: bool,
     /// Fraction of the sidebar height given to the tab list when the file tree is shown.
@@ -330,6 +346,7 @@ impl Default for SidebarConfig {
             width: 30,
             show_files: true,
             panel: SidebarPanel::Files,
+            panels: SidebarPanel::DEFAULT_ORDER.to_vec(),
             show_hidden: false,
             tabs_fraction: 0.4,
         }
@@ -487,6 +504,10 @@ impl Config {
             ("cmd+g", "find_next"),
             ("cmd+shift+g", "find_prev"),
             ("f12", "goto_definition"),
+            ("shift+f12", "find_usages"),
+            ("alt+f7", "find_usages"),
+            ("f4", "next_usage"),
+            ("shift+f4", "prev_usage"),
             ("ctrl+-", "go_back"),
             ("cmd+shift+]", "next_tab"),
             ("cmd+shift+[", "prev_tab"),
@@ -627,7 +648,9 @@ visible = true
 position = "left"      # "left" | "right"
 width = 30             # in cells
 show_files = true      # bottom panel below the tabs
-panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file)
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results)
+# Panel buttons and their order; leave one out to hide its button.
+panels = ["files", "outline", "usages", "history", "git", "review"]
 show_hidden = false
 tabs_fraction = 0.4
 
