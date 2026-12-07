@@ -171,6 +171,8 @@ enum MenuAction {
     CloseTab(TabId),
     /// Git panel file menu: 0 show diff, 1 open, 2 rollback, 3 copy path.
     Git(u8),
+    /// PR review commit menu: 0 compare, 1 use as base, 2 copy hash.
+    Pr(u8),
 }
 
 /// Right-click menu in the sidebar.
@@ -1438,6 +1440,7 @@ impl App {
                         self.send(ClientMsg::ListSessions);
                     }
                     MenuAction::CloseTab(t) => self.send(ClientMsg::CloseTab { tab: t }),
+                    MenuAction::Pr(op) => self.pr_menu(op),
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -2380,6 +2383,15 @@ impl App {
                     ("Open File", MenuAction::Git(1)),
                     ("Copy Path", MenuAction::Git(3)),
                     (if unv { "Delete…" } else { "Rollback…" }, MenuAction::Git(2)),
+                ]
+            }
+            Hit::Pr(prreview::PrHit::Commit(i)) => {
+                let Some(c) = self.pr.commits.get(i) else { return };
+                self.pr.menu_commit = Some(c.hash.clone());
+                vec![
+                    ("Compare With Base", MenuAction::Pr(0)),
+                    ("Use as Base for Comparisons", MenuAction::Pr(1)),
+                    ("Copy Hash", MenuAction::Pr(2)),
                 ]
             }
             Hit::RemoteTab(sid, t) => vec![

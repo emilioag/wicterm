@@ -58,6 +58,17 @@ pub struct DiffFile {
     pub hunks: Vec<Hunk>,
 }
 
+/// What the diff view shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sel {
+    /// This branch against its base.
+    Branch,
+    /// Pull request (index into `prs`).
+    Pr(usize),
+    /// A commit (full hash) against `against`.
+    Commit(String),
+}
+
 #[derive(Debug)]
 pub enum PrEvent {
     Sources {
@@ -67,9 +78,14 @@ pub enum PrEvent {
         base: Option<String>,
         ahead: usize,
         prs: Result<Vec<PrInfo>, String>,
+        commits: Vec<git::Commit>,
+        branches: Vec<String>,
     },
     Diff {
         seq: u64,
+        /// Title and "why" (commit messages) worked out while loading.
+        title: Option<String>,
+        body: Option<String>,
         result: Result<Vec<DiffFile>, String>,
     },
     Explained {
@@ -85,6 +101,10 @@ pub enum PrHit {
     Refresh,
     /// 0 = this branch, i + 1 = pull request i.
     Source(usize),
+    /// Compare commit i (of `commits`) against the comparison base.
+    Commit(usize),
+    /// Cycle the comparison base (base branch, local branches, picked commit).
+    Against,
     File(usize),
     Close,
     /// Switch between all changes and change by change.
@@ -115,8 +135,15 @@ pub struct PrReview {
     last: Option<Instant>,
     /// The agent that explains changes (None: Explain is disabled).
     pub ai: Option<Explainer>,
-    /// Selected source (see PrHit::Source) and what it is called.
-    pub sel: Option<usize>,
+    /// What is shown, and what it is called.
+    pub sel: Option<Sel>,
+    /// Recent commits of the local branches, to compare.
+    pub commits: Vec<git::Commit>,
+    pub branches: Vec<String>,
+    /// What commits are compared against (None: the base branch).
+    pub against: Option<String>,
+    /// Commit the right-click menu is about.
+    pub menu_commit: Option<String>,
     pub title: String,
     pub body: String,
     pub files: Vec<DiffFile>,
@@ -311,7 +338,7 @@ fn find_base(repo: &Path) -> Option<String> {
 fn load_sources(dir: PathBuf) -> PrEvent {
     let repo = git::run(&dir, &["rev-parse", "--show-toplevel"]).ok().map(|s| PathBuf::from(s.trim()));
     let Some(r) = repo.clone() else {
-        return PrEvent::Sources { dir, repo: None, branch: String::new(), base: None, ahead: 0, prs: Ok(Vec::new()) };
+        return PrEvent::Sources { dir, repo: None, branch: String::new(), base: None, ahead: 0, prs: Ok(Vec::new()), commits: Vec::new(), branches: Vec::new() };
     };
     let branch = git::run(&r, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
     let base = find_base(&r);
@@ -338,7 +365,28 @@ fn load_sources(dir: PathBuf) -> PrEvent {
             })
             .unwrap_or_default())
     });
-    PrEvent::Sources { dir, repo, branch, base, ahead, prs }
+    let commits = git::run(&r, &["log", "--branches", "--date-order", "-n", "80", "--format=%h%x1f%H%x1f%s%x1f%an%x1f%ct%x1f%D%x1e"])
+        .map(|o| git::parse_log(&o))
+        .unwrap_or_default();
+    let branches = git::run(&r, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])
+        .map(|o| o.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default();
+    PrEvent::Sources { dir, repo, branch, base, ahead, prs, commits, branches }
+}
+
+/// Commit messages of `range` ("a..b"), newest first, for the agent's "why".
+fn range_log(repo: &Path, range: &str) -> String {
+    let out = git::run(repo, &["log", "-n", "60", "--format=- %h %s%n%w(0,2,2)%b", range]).unwrap_or_default();
+    let n = out.lines().filter(|l| l.starts_with("- ")).count();
+    if n == 0 {
+        return String::new();
+    }
+    let text: String = out.chars().take(3500).collect();
+    format!("Commit messages in this range ({n}, newest first):\n{}", text.trim_end())
+}
+
+fn short(rev: &str) -> String {
+    if rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) { rev[..8].to_string() } else { rev.to_string() }
 }
 
 // ------------------------------------------------------------------ app
@@ -359,6 +407,8 @@ enum PRow {
     Source(usize),
     Note(String),
     File(usize),
+    Against,
+    Commit(usize),
 }
 
 impl App {
@@ -397,7 +447,7 @@ impl App {
 
     pub(super) fn on_pr(&mut self, ev: PrEvent) {
         match ev {
-            PrEvent::Sources { dir, repo, branch, base, ahead, prs } => {
+            PrEvent::Sources { dir, repo, branch, base, ahead, prs, commits, branches } => {
                 let p = &mut self.pr;
                 p.in_flight = false;
                 p.loaded = true;
@@ -412,6 +462,8 @@ impl App {
                 p.branch = branch;
                 p.base = base;
                 p.ahead = ahead;
+                p.commits = commits;
+                p.branches = branches;
                 match prs {
                     Ok(v) => {
                         p.prs = v;
@@ -423,10 +475,16 @@ impl App {
                     }
                 }
             }
-            PrEvent::Diff { seq, result } => {
+            PrEvent::Diff { seq, title, body, result } => {
                 let p = &mut self.pr;
                 if seq != p.seq {
                     return;
+                }
+                if let Some(t) = title {
+                    p.title = t;
+                }
+                if let Some(b) = body {
+                    p.body = b;
                 }
                 p.loading = false;
                 match result {
@@ -466,22 +524,43 @@ impl App {
         self.redraw();
     }
 
-    /// Load the diff of source `i` and show it.
-    fn pr_select(&mut self, i: usize) {
+    /// The comparison base for commits.
+    fn pr_against(&self) -> Option<String> {
+        self.pr.against.clone().or_else(|| self.pr.base.clone())
+    }
+
+    /// Load what `sel` shows and open the diff view.
+    fn pr_load(&mut self, sel: Sel) {
         let Some(repo) = self.pr.repo.clone() else { return };
-        let (title, body, args): (String, String, Vec<String>) = if i == 0 {
-            let Some(base) = self.pr.base.clone() else {
-                self.toast("no base branch found (main / master)");
-                return;
-            };
-            let br = if self.pr.branch.is_empty() { "HEAD".to_string() } else { self.pr.branch.clone() };
-            (format!("{br} → {base}"), String::new(), vec![format!("{base}...HEAD")])
-        } else {
-            let Some(pr) = self.pr.prs.get(i - 1).cloned() else { return };
-            (format!("#{} {}", pr.number, pr.title), pr.body, vec![pr.number.to_string()])
+        enum Job {
+            Git(String),
+            Gh(String),
+            Commit(String, String),
+        }
+        let (title, body, job) = match &sel {
+            Sel::Branch => {
+                let Some(base) = self.pr.base.clone() else {
+                    self.toast("no base branch found (main / master)");
+                    return;
+                };
+                let br = if self.pr.branch.is_empty() { "HEAD".to_string() } else { self.pr.branch.clone() };
+                (format!("{br} → {base}"), String::new(), Job::Git(base))
+            }
+            Sel::Pr(i) => {
+                let Some(pr) = self.pr.prs.get(*i).cloned() else { return };
+                let body = if pr.body.trim().is_empty() { String::new() } else { format!("Pull request description:\n{}", pr.body) };
+                (format!("#{} {}", pr.number, pr.title), body, Job::Gh(pr.number.to_string()))
+            }
+            Sel::Commit(hash) => {
+                let Some(against) = self.pr_against() else {
+                    self.toast("nothing to compare against: no base branch found");
+                    return;
+                };
+                (format!("{} ↔ {}", short(hash), short(&against)), String::new(), Job::Commit(hash.clone(), against))
+            }
         };
         let p = &mut self.pr;
-        p.sel = Some(i);
+        p.sel = Some(sel);
         p.title = title;
         p.body = body;
         p.files.clear();
@@ -497,15 +576,76 @@ impl App {
         let seq = p.seq;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = if i == 0 {
-                git::run(&repo, &["diff", "--no-color", "--no-ext-diff", "-M", &args[0]])
-            } else {
-                gh(&repo, &["pr", "diff", &args[0], "--color", "never"])
-            }
-            .map(|t| parse_diff(&t));
-            let _ = proxy.send_event(UserEvent::Pr(PrEvent::Diff { seq, result }));
+            let diff = |args: &[&str]| -> Result<Vec<DiffFile>, String> {
+                let mut a = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+                a.extend_from_slice(args);
+                git::run(&repo, &a).map(|t| parse_diff(&t))
+            };
+            let (title, body, result) = match job {
+                Job::Git(base) => (None, Some(range_log(&repo, &format!("{base}..HEAD"))), diff(&[&format!("{base}...HEAD")])),
+                Job::Gh(n) => (None, None, gh(&repo, &["pr", "diff", &n, "--color", "never"]).map(|t| parse_diff(&t))),
+                Job::Commit(commit, against) => {
+                    // An older commit of the base: what changed since it. Otherwise
+                    // what the commit's history adds on top of the base (like a PR).
+                    let older = git::run(&repo, &["merge-base", "--is-ancestor", &commit, &against]).is_ok();
+                    let (from, to, result) = if older {
+                        (commit.clone(), against.clone(), diff(&[&commit, &against]))
+                    } else {
+                        (against.clone(), commit.clone(), diff(&[&format!("{against}...{commit}")]))
+                    };
+                    let title = format!("{} → {}", short(&from), short(&to));
+                    (Some(title), Some(range_log(&repo, &format!("{from}..{to}"))), result)
+                }
+            };
+            let _ = proxy.send_event(UserEvent::Pr(PrEvent::Diff { seq, title, body, result }));
         });
         self.redraw();
+    }
+
+    /// Next comparison base: base branch, local branches, then a picked commit.
+    fn pr_cycle_against(&mut self) {
+        let mut opts: Vec<String> = Vec::new();
+        for o in self.pr.base.iter().chain(self.pr.branches.iter()) {
+            if !opts.contains(o) {
+                opts.push(o.clone());
+            }
+        }
+        if let Some(a) = &self.pr.against {
+            if !opts.contains(a) {
+                opts.push(a.clone());
+            }
+        }
+        if opts.is_empty() {
+            return;
+        }
+        let cur = self.pr_against().unwrap_or_default();
+        let next = opts.iter().position(|o| *o == cur).map(|i| (i + 1) % opts.len()).unwrap_or(0);
+        self.pr_set_against(opts[next].clone());
+    }
+
+    pub(super) fn pr_set_against(&mut self, rev: String) {
+        self.pr.against = Some(rev);
+        if matches!(self.pr.sel, Some(Sel::Commit(_))) && self.pr.open {
+            let sel = self.pr.sel.clone().unwrap();
+            self.pr_load(sel);
+        }
+        self.redraw();
+    }
+
+    /// Right-click menu on a commit: 0 compare, 1 use as base, 2 copy hash.
+    pub(super) fn pr_menu(&mut self, op: u8) {
+        let Some(hash) = self.pr.menu_commit.take() else { return };
+        match op {
+            0 => self.pr_load(Sel::Commit(hash)),
+            1 => {
+                self.toast(format!("comparing commits against {}", short(&hash)));
+                self.pr_set_against(hash);
+            }
+            _ => {
+                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(hash));
+                self.toast("hash copied");
+            }
+        }
     }
 
     /// Explain change (fi, hi) now, or queue it if enough agents are running.
@@ -567,15 +707,20 @@ impl App {
                 n += 1;
             }
         }
-        let what = match self.pr.sel {
-            Some(0) | None => format!("the branch {}", self.pr.title),
-            Some(i) => match self.pr.prs.get(i - 1) {
+        let what = match &self.pr.sel {
+            Some(Sel::Pr(i)) => match self.pr.prs.get(*i) {
                 Some(pr) if !pr.head.is_empty() => format!("the pull request {} (branch {})", self.pr.title, pr.head),
                 _ => format!("the pull request {}", self.pr.title),
             },
+            Some(Sel::Commit(_)) => format!("the differences between two commits ({})", self.pr.title),
+            _ => format!("the branch {}", self.pr.title),
         };
-        let body: String = self.pr.body.chars().take(1500).collect();
-        let body = if body.trim().is_empty() { String::new() } else { format!("\nDescription of the change set:\n{body}\n") };
+        let body: String = self.pr.body.chars().take(4000).collect();
+        let body = if body.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n{body}\nUse these messages to explain why the change was made when they say so.\n")
+        };
         let path = match &f.old_path {
             Some(o) => format!("{o} → {}", f.path),
             None => f.path.clone(),
@@ -635,12 +780,20 @@ impl App {
             PrHit::Refresh => {
                 self.pr.last = None;
                 self.pr_tick(true);
-                if let Some(i) = self.pr.sel.filter(|_| self.pr.open) {
-                    self.pr_select(i);
+                if let Some(sel) = self.pr.sel.clone().filter(|_| self.pr.open) {
+                    self.pr_load(sel);
                 }
                 self.toast("refreshing…");
             }
-            PrHit::Source(i) => self.pr_select(i),
+            PrHit::Source(0) => self.pr_load(Sel::Branch),
+            PrHit::Source(i) => self.pr_load(Sel::Pr(i - 1)),
+            PrHit::Commit(i) => {
+                if let Some(c) = self.pr.commits.get(i) {
+                    let hash = c.hash.clone();
+                    self.pr_load(Sel::Commit(hash));
+                }
+            }
+            PrHit::Against => self.pr_cycle_against(),
             PrHit::File(fi) => {
                 self.pr.open = true;
                 if self.pr.step_mode {
@@ -1044,6 +1197,9 @@ impl App {
             rows.push(PRow::Title("FILES"));
             rows.extend((0..p.files.len()).map(PRow::File));
         }
+        rows.push(PRow::Title("COMPARE COMMITS"));
+        rows.push(PRow::Against);
+        rows.extend((0..p.commits.len()).map(PRow::Commit));
         rows
     }
 
@@ -1107,8 +1263,42 @@ impl App {
                 PRow::Note(t) => {
                     r.text(x0 + cw, ry, t, muted, false, inner.saturating_sub(1));
                 }
+                PRow::Against => {
+                    if hovered {
+                        r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, hover_bg);
+                    }
+                    let x = x0 + cw;
+                    let used = r.text(x, ry, "against ", muted, false, inner);
+                    let a = self.pr_against().map(|a| short(&a)).unwrap_or_else(|| "—".into());
+                    let aw = r.text(x + used as f32 * cw, ry, &a, sb_fg, true, inner.saturating_sub(used + 3));
+                    r.text(x + (used + aw + 1) as f32 * cw, ry, "▾", muted, false, 1);
+                    hits.push((rect, Hit::Pr(PrHit::Against)));
+                }
+                PRow::Commit(i) => {
+                    let c = &self.pr.commits[*i];
+                    let selected = self.pr.sel.as_ref() == Some(&Sel::Commit(c.hash.clone()));
+                    let is_base = self.pr.against.as_deref() == Some(c.hash.as_str());
+                    if selected {
+                        r.rrect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, (4.0 * l.scale).round(), sb_active);
+                    } else if hovered {
+                        r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, hover_bg);
+                    }
+                    let x = x0 + cw;
+                    let when = git::ago(c.time);
+                    let wn = when.chars().count();
+                    let sh: String = c.short.chars().take(7).collect();
+                    let hw = r.text(x, ry, &sh, if is_base { th.ansi[3] } else { accent }, is_base, 8);
+                    let room = inner.saturating_sub(hw + wn + 3);
+                    r.text(x + (hw + 1) as f32 * cw, ry, &c.subject, sb_fg, selected, room);
+                    r.text(x0 + (inner - wn) as f32 * cw, ry, &when, muted, false, wn);
+                    hits.push((rect, Hit::Pr(PrHit::Commit(*i))));
+                }
                 PRow::Source(i) => {
-                    let selected = self.pr.sel == Some(*i);
+                    let selected = match &self.pr.sel {
+                        Some(Sel::Branch) => *i == 0,
+                        Some(Sel::Pr(k)) => *i == k + 1,
+                        _ => false,
+                    };
                     if selected {
                         r.rrect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, (4.0 * l.scale).round(), sb_active);
                     } else if hovered {

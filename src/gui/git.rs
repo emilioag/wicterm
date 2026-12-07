@@ -230,7 +230,7 @@ pub fn parse_status(out: &str, s: &mut Snapshot) {
     s.changes.sort_by(|a, b| a.rel.cmp(&b.rel));
 }
 
-fn parse_log(out: &str) -> Vec<Commit> {
+pub(super) fn parse_log(out: &str) -> Vec<Commit> {
     out.split('\x1e')
         .filter_map(|rec| {
             let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
@@ -260,7 +260,7 @@ fn snapshot(dir: PathBuf) -> Snapshot {
     s
 }
 
-fn ago(t: i64) -> String {
+pub(super) fn ago(t: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let d = (now - t).max(0);
     match d {
