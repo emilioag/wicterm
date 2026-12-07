@@ -37,6 +37,22 @@ pub struct Diag {
     pub message: String,
 }
 
+/// A symbol of a document (function, type, variable…), flattened in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawSym {
+    pub name: String,
+    pub detail: String,
+    /// LSP SymbolKind.
+    pub kind: u32,
+    /// Nesting level (0 = top level).
+    pub depth: usize,
+    /// Where the name is (jump target).
+    pub at: LspPos,
+    /// Whole extent, comments and body included.
+    pub start: LspPos,
+    pub end: LspPos,
+}
+
 #[derive(Debug)]
 pub enum LspEvent {
     Completion { id: i64, path: PathBuf, items: Vec<Item>, utf8: bool },
@@ -45,6 +61,8 @@ pub enum LspEvent {
     Definition { id: i64, target: Option<(PathBuf, LspPos)>, utf8: bool },
     /// Hover text (plain), empty if the server has nothing to say.
     Hover { id: i64, text: String },
+    /// Symbols of `path` (None: the server could not answer).
+    Symbols { id: i64, path: PathBuf, syms: Option<Vec<RawSym>>, utf8: bool },
     Status(String),
 }
 
@@ -53,6 +71,7 @@ enum Pending {
     Completion { path: PathBuf },
     Definition,
     Hover,
+    Symbols { path: PathBuf },
     Ignore,
 }
 
@@ -67,6 +86,21 @@ struct Shared {
     pending: Mutex<HashMap<i64, Pending>>,
     utf8: Mutex<bool>,
     triggers: Mutex<Vec<String>>,
+    /// Whether the server lists document symbols (None: not initialised yet).
+    symbols: Mutex<Option<bool>>,
+    /// The server's project root and the Python settings of every project.
+    root: PathBuf,
+    python: PySettings,
+}
+
+/// Python settings per project root (interpreter, extra import paths), sent
+/// to the server when it asks for the "python" configuration section.
+type PySettings = Arc<Mutex<Vec<(PathBuf, Value)>>>;
+
+/// Settings for `root`: those of the project containing it, or inside it.
+fn python_for(py: &PySettings, root: &Path) -> Option<Value> {
+    let list = py.lock().unwrap();
+    list.iter().find(|(r, _)| root.starts_with(r) || r.starts_with(root)).map(|(_, v)| v.clone())
 }
 
 struct Server {
@@ -142,7 +176,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// The user's login-shell PATH: the app started from Finder only gets /usr/bin:/bin.
-fn login_path() -> &'static str {
+pub fn login_path() -> &'static str {
     static P: OnceLock<String> = OnceLock::new();
     P.get_or_init(|| {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -214,11 +248,30 @@ pub struct Lsp {
     failed: HashSet<(String, PathBuf)>,
     overrides: HashMap<String, Vec<String>>,
     pub enabled: bool,
+    python: PySettings,
 }
 
 impl Lsp {
     pub fn new(proxy: EventLoopProxy<UserEvent>, overrides: HashMap<String, Vec<String>>, enabled: bool) -> Self {
-        Lsp { proxy, servers: HashMap::new(), failed: HashSet::new(), overrides, enabled }
+        Lsp { proxy, servers: HashMap::new(), failed: HashSet::new(), overrides, enabled, python: Default::default() }
+    }
+
+    /// Python interpreter / import paths for the project at `root`; running
+    /// servers of that project are told to read their configuration again.
+    pub fn set_python(&mut self, root: &Path, settings: Value) {
+        {
+            let mut list = self.python.lock().unwrap();
+            if list.iter().any(|(r, v)| r == root && *v == settings) {
+                return;
+            }
+            list.retain(|(r, _)| r != root);
+            list.push((root.to_path_buf(), settings.clone()));
+        }
+        for ((lang, sroot), server) in &self.servers {
+            if lang == "python" && (sroot.starts_with(root) || root.starts_with(sroot)) {
+                server.notify("workspace/didChangeConfiguration", json!({"settings": {"python": settings}}));
+            }
+        }
     }
 
     pub fn set_config(&mut self, overrides: HashMap<String, Vec<String>>, enabled: bool) {
@@ -268,6 +321,13 @@ impl Lsp {
             Some(c) => c.clone(),
             None => default_command(lang)?.into_iter().map(String::from).collect(),
         };
+        // Python: pyright, or basedpyright (same settings) if that is what is installed.
+        let mut cmd = cmd;
+        if lang == "python" && which(&cmd[0]).is_none() && !self.overrides.contains_key(lang) {
+            if which("basedpyright-langserver").is_some() {
+                cmd = vec!["basedpyright-langserver".into(), "--stdio".into()];
+            }
+        }
         let exe = which(&cmd[0])?;
         let mut child = Command::new(&exe)
             .args(&cmd[1..])
@@ -285,6 +345,9 @@ impl Lsp {
             pending: Mutex::new(HashMap::new()),
             utf8: Mutex::new(false),
             triggers: Mutex::new(Vec::new()),
+            symbols: Mutex::new(None),
+            root: root.to_path_buf(),
+            python: self.python.clone(),
         });
         let last_err = Arc::new(Mutex::new(String::new()));
         // stderr: keep the last line, to explain why a server died.
@@ -329,7 +392,8 @@ impl Lsp {
                         },
                         "publishDiagnostics": {"relatedInformation": false},
                         "definition": {"linkSupport": true},
-                        "hover": {"contentFormat": ["markdown", "plaintext"]}
+                        "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}
                     }
                 }
             }),
@@ -408,6 +472,19 @@ impl Lsp {
         self.position_request("textDocument/hover", path, pos, Pending::Hover)
     }
 
+    /// Ask for the symbols of `path`; None if no server for it can list them.
+    pub fn document_symbols(&mut self, path: &Path) -> Option<i64> {
+        let s = self.server(path)?;
+        if *s.shared.symbols.lock().unwrap() == Some(false) {
+            return None;
+        }
+        Some(s.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": path_to_uri(path)}}),
+            Pending::Symbols { path: path.to_path_buf() },
+        ))
+    }
+
     /// Whether the server for `path` counts positions in UTF-8 (else UTF-16).
     pub fn utf8(&self, path: &Path) -> bool {
         self.servers.get(&Self::key(path)).is_some_and(|s| *s.shared.utf8.lock().unwrap())
@@ -469,8 +546,18 @@ fn handle(msg: Value, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
         (Some(m), Some(id)) => {
             let result = match m {
                 "workspace/configuration" => {
-                    let n = msg["params"]["items"].as_array().map(|a| a.len()).unwrap_or(0);
-                    Value::Array(vec![Value::Null; n])
+                    let py = python_for(&sh.python, &sh.root);
+                    let items = msg["params"]["items"].as_array().cloned().unwrap_or_default();
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|it| match (it["section"].as_str(), &py) {
+                                (Some("python"), Some(v)) => v.clone(),
+                                (Some("python.analysis" | "basedpyright.analysis"), Some(v)) => v["analysis"].clone(),
+                                _ => Value::Null,
+                            })
+                            .collect(),
+                    )
                 }
                 "workspace/workspaceFolders" => Value::Array(vec![]),
                 _ => Value::Null,
@@ -514,6 +601,8 @@ fn handle(msg: Value, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
                 Pending::Initialize => {
                     let caps = &result["capabilities"];
                     *sh.utf8.lock().unwrap() = caps["positionEncoding"].as_str() == Some("utf-8");
+                    let provider = &caps["documentSymbolProvider"];
+                    *sh.symbols.lock().unwrap() = Some(provider.as_bool().unwrap_or(provider.is_object()));
                     if let Some(t) = caps["completionProvider"]["triggerCharacters"].as_array() {
                         *sh.triggers.lock().unwrap() = t.iter().filter_map(|v| v.as_str().map(String::from)).collect();
                     }
@@ -544,11 +633,70 @@ fn handle(msg: Value, sh: &Shared, proxy: &EventLoopProxy<UserEvent>) {
                     let text = hover_text(&result["contents"]);
                     let _ = proxy.send_event(UserEvent::Lsp(LspEvent::Hover { id, text }));
                 }
+                Pending::Symbols { path } => {
+                    let syms = parse_symbols(result);
+                    let utf8 = *sh.utf8.lock().unwrap();
+                    let _ = proxy.send_event(UserEvent::Lsp(LspEvent::Symbols { id, path, syms, utf8 }));
+                }
                 Pending::Ignore => {}
             }
         }
         _ => {}
     }
+}
+
+/// DocumentSymbol[] (a tree) or SymbolInformation[] (flat, nested here by
+/// range), as a list in document order with depths. None for null/garbage.
+fn parse_symbols(v: &Value) -> Option<Vec<RawSym>> {
+    let arr = v.as_array()?;
+    let mut out = Vec::new();
+    if arr.iter().any(|s| s.get("location").is_some()) {
+        let mut items: Vec<(LspPos, LspPos, &Value)> = arr
+            .iter()
+            .map(|s| (pos(&s["location"]["range"]["start"]), pos(&s["location"]["range"]["end"]), s))
+            .collect();
+        items.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
+        // Ends of the enclosing symbols.
+        let mut stack: Vec<LspPos> = Vec::new();
+        for (start, end, s) in items {
+            while stack.last().is_some_and(|pe| *pe < end) {
+                stack.pop();
+            }
+            out.push(RawSym {
+                name: s["name"].as_str().unwrap_or("").to_string(),
+                detail: String::new(),
+                kind: s["kind"].as_u64().unwrap_or(0) as u32,
+                depth: stack.len(),
+                at: start,
+                start,
+                end,
+            });
+            stack.push(end);
+        }
+    } else {
+        fn walk(list: &[Value], depth: usize, out: &mut Vec<RawSym>) {
+            let mut list: Vec<&Value> = list.iter().collect();
+            list.sort_by_key(|s| pos(&s["range"]["start"]));
+            for s in list {
+                let start = pos(&s["range"]["start"]);
+                let at = if s["selectionRange"].is_object() { pos(&s["selectionRange"]["start"]) } else { start };
+                out.push(RawSym {
+                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    detail: s["detail"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
+                    kind: s["kind"].as_u64().unwrap_or(0) as u32,
+                    depth,
+                    at,
+                    start,
+                    end: pos(&s["range"]["end"]),
+                });
+                if let Some(c) = s["children"].as_array() {
+                    walk(c, depth + 1, out);
+                }
+            }
+        }
+        walk(arr, 0, &mut out);
+    }
+    Some(out)
 }
 
 fn pos(v: &Value) -> LspPos {
@@ -670,6 +818,30 @@ fn parse_item(v: &Value) -> Option<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_tree_and_flat() {
+        let r = |l: u32, c: u32, el: u32| json!({"start": {"line": l, "character": c}, "end": {"line": el, "character": 1}});
+        let tree = json!([
+            {"name": "B", "kind": 23, "range": r(10, 0, 20), "selectionRange": r(10, 7, 10), "children": [
+                {"name": "f", "kind": 6, "detail": "fn(\n  x)", "range": r(12, 4, 14), "selectionRange": r(12, 7, 12)}
+            ]},
+            {"name": "A", "kind": 12, "range": r(1, 0, 5), "selectionRange": r(1, 3, 1)}
+        ]);
+        let s = parse_symbols(&tree).unwrap();
+        let names: Vec<(&str, usize)> = s.iter().map(|x| (x.name.as_str(), x.depth)).collect();
+        assert_eq!(names, [("A", 0), ("B", 0), ("f", 1)]);
+        assert_eq!((s[2].at, s[2].detail.as_str()), ((12, 7), "fn( x)"));
+        let flat = json!([
+            {"name": "f", "kind": 6, "location": {"uri": "file:///a", "range": r(12, 4, 14)}},
+            {"name": "B", "kind": 5, "location": {"uri": "file:///a", "range": r(10, 0, 20)}},
+            {"name": "C", "kind": 5, "location": {"uri": "file:///a", "range": r(21, 0, 22)}}
+        ]);
+        let s = parse_symbols(&flat).unwrap();
+        let names: Vec<(&str, usize)> = s.iter().map(|x| (x.name.as_str(), x.depth)).collect();
+        assert_eq!(names, [("B", 0), ("f", 1), ("C", 0)]);
+        assert!(parse_symbols(&Value::Null).is_none());
+    }
 
     #[test]
     fn snippets_and_uris() {

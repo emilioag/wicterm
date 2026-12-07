@@ -26,6 +26,10 @@ impl Icons {
         if self.nerd { "\u{f0c5}" } else { "▤" }
     }
 
+    pub fn panel_outline(&self) -> &'static str {
+        if self.nerd { "\u{f03a}" } else { "≡" }
+    }
+
     pub fn panel_history(&self) -> &'static str {
         if self.nerd { "\u{f1da}" } else { "↺" }
     }
@@ -43,6 +47,11 @@ impl Icons {
     }
 
     /// Show / hide the sidebar (title bar button).
+    /// Show / hide the terminal under the open files.
+    pub fn terminal(&self) -> &'static str {
+        if self.nerd { "\u{f120}" } else { "⊟" }
+    }
+
     pub fn sidebar(&self) -> &'static str {
         if self.nerd { "\u{f0db}" } else { "\u{2261}" }
     }

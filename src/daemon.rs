@@ -967,6 +967,29 @@ fn conv_color(c: Color) -> WColor {
     }
 }
 
+/// Terminal modes as the GUI gets them.
+fn mode_bits(m: TermMode) -> u32 {
+    let mut mode = 0u32;
+    let mut set = |tm: TermMode, bit: u32| {
+        if m.intersects(tm) {
+            mode |= bit;
+        }
+    };
+    set(TermMode::APP_CURSOR, proto::mode::APP_CURSOR);
+    set(TermMode::APP_KEYPAD, proto::mode::APP_KEYPAD);
+    set(TermMode::BRACKETED_PASTE, proto::mode::BRACKETED_PASTE);
+    set(TermMode::ALT_SCREEN, proto::mode::ALT_SCREEN);
+    // Mouse tracking modes replace each other: drag or motion tracking also
+    // reports clicks and the wheel.
+    set(TermMode::MOUSE_MODE, proto::mode::MOUSE_REPORT);
+    set(TermMode::SGR_MOUSE, proto::mode::SGR_MOUSE);
+    set(TermMode::MOUSE_DRAG, proto::mode::MOUSE_DRAG);
+    set(TermMode::MOUSE_MOTION, proto::mode::MOUSE_MOTION);
+    set(TermMode::ALTERNATE_SCROLL, proto::mode::ALT_SCROLL);
+    set(TermMode::FOCUS_IN_OUT, proto::mode::FOCUS_REPORT);
+    mode
+}
+
 fn snapshot(tab: &Tab) -> Frame {
     let term = tab.term.lock();
     let cols = term.columns();
@@ -1041,23 +1064,7 @@ fn snapshot(tab: &Tab) -> Frame {
         ansi::CursorShape::Underline => CursorShape::Underline,
         _ => CursorShape::Block,
     };
-    let m = content.mode;
-    let mut mode = 0u32;
-    let set = |mode: &mut u32, tm: TermMode, bit: u32| {
-        if m.contains(tm) {
-            *mode |= bit;
-        }
-    };
-    set(&mut mode, TermMode::APP_CURSOR, proto::mode::APP_CURSOR);
-    set(&mut mode, TermMode::APP_KEYPAD, proto::mode::APP_KEYPAD);
-    set(&mut mode, TermMode::BRACKETED_PASTE, proto::mode::BRACKETED_PASTE);
-    set(&mut mode, TermMode::ALT_SCREEN, proto::mode::ALT_SCREEN);
-    set(&mut mode, TermMode::MOUSE_REPORT_CLICK, proto::mode::MOUSE_REPORT);
-    set(&mut mode, TermMode::SGR_MOUSE, proto::mode::SGR_MOUSE);
-    set(&mut mode, TermMode::MOUSE_DRAG, proto::mode::MOUSE_DRAG);
-    set(&mut mode, TermMode::MOUSE_MOTION, proto::mode::MOUSE_MOTION);
-    set(&mut mode, TermMode::ALTERNATE_SCROLL, proto::mode::ALT_SCROLL);
-    set(&mut mode, TermMode::FOCUS_IN_OUT, proto::mode::FOCUS_REPORT);
+    let mode = mode_bits(content.mode);
 
     Frame {
         tab: tab.id,
@@ -1374,5 +1381,27 @@ fn inject_integration(program: &str, args: &mut Vec<String>, env: &mut HashMap<S
             env.insert("XDG_DATA_DIRS".into(), format!("{}:{base}", dir.display()));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::{Config, test::TermSize};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    #[test]
+    fn motion_tracking_still_reports_the_mouse() {
+        // What Claude Code sends: the last tracking mode replaces the others.
+        let mut term = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        p.advance(&mut term, b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        let m = mode_bits(*term.mode());
+        assert_ne!(m & proto::mode::MOUSE_REPORT, 0);
+        assert_ne!(m & proto::mode::MOUSE_MOTION, 0);
+        assert_ne!(m & proto::mode::SGR_MOUSE, 0);
+        p.advance(&mut term, b"\x1b[?1003l");
+        assert_eq!(mode_bits(*term.mode()) & proto::mode::MOUSE_ANY, 0);
     }
 }

@@ -54,7 +54,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("View: Show Command History", "toggle_history"),
     ("View: Show Git", "toggle_git"),
     ("View: Show PR Review", "toggle_review"),
+    ("View: Show Outline", "toggle_outline"),
     ("View: Toggle Focus Between Editor and Terminal", "toggle_editor_focus"),
+    ("View: Show / Hide Terminal", "toggle_terminal"),
+    ("Run: Run Selected Configuration", "run"),
+    ("Run: Stop", "run_stop"),
+    ("Run: Select Configuration / Environment…", "run_menu"),
+    ("Run: Edit Configurations…", "run_edit"),
     ("Terminal: New Tab", "new_tab"),
     ("Terminal: Close Tab", "close_tab"),
     ("Terminal: Next Tab", "next_tab"),
@@ -162,7 +168,7 @@ pub fn set_toml_value(text: &str, section: &str, key: &str, value: &str) -> Stri
 
 impl App {
     /// Shortcut of an action, if one is bound (the shortest chord).
-    fn shortcut_for(&self, action: &str) -> String {
+    pub(super) fn shortcut_for(&self, action: &str) -> String {
         self.bindings
             .iter()
             .filter(|(_, a)| a.as_str() == action)

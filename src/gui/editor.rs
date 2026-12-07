@@ -36,6 +36,27 @@ struct Snapshot {
     rope: Rope,
     cursor: usize,
     anchor: Option<usize>,
+    others: Vec<Sel>,
+}
+
+/// Main cursor, its anchor and the other cursors.
+type Cursors = (usize, Option<usize>, Vec<Sel>);
+
+/// One extra cursor and its selection (multiple cursors, Sublime style).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sel {
+    pub anchor: Option<usize>,
+    pub cursor: usize,
+    goal: Option<usize>,
+}
+
+impl Sel {
+    pub fn start(&self) -> usize {
+        self.anchor.map_or(self.cursor, |a| a.min(self.cursor))
+    }
+    pub fn end(&self) -> usize {
+        self.anchor.map_or(self.cursor, |a| a.max(self.cursor))
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -76,6 +97,13 @@ pub struct Editor {
     last_edit: Option<(EditKind, Instant)>,
     /// Smallest line touched since the last call to `take_changed_from`.
     changed_from: Option<usize>,
+    /// Cursors besides the main one (`cursor` / `anchor`), in no order.
+    pub others: Vec<Sel>,
+    /// The word ⌘D picked from an empty cursor: later ⌘D only match whole words.
+    word_pick: Option<(usize, usize)>,
+    /// While one key is applied to every cursor: the state before it, for undo
+    /// (Some(None) once the undo step was taken).
+    batch: Option<Option<Cursors>>,
 }
 
 pub fn is_ident(c: char) -> bool {
@@ -168,6 +196,9 @@ impl Editor {
             redo: Vec::new(),
             last_edit: None,
             changed_from: None,
+            others: Vec::new(),
+            word_pick: None,
+            batch: None,
         })
     }
 
@@ -195,6 +226,9 @@ impl Editor {
             redo: Vec::new(),
             last_edit: None,
             changed_from: None,
+            others: Vec::new(),
+            word_pick: None,
+            batch: None,
         }
     }
 
@@ -334,9 +368,16 @@ impl Editor {
 
     fn snapshot(&mut self, kind: EditKind) {
         // Consecutive typing (or deleting) within a second is one undo step.
+        // Applying one key to several cursors: a single undo step, taken with
+        // the cursors as they were before the key.
+        let (cursor, anchor, others) = match &mut self.batch {
+            Some(None) => return,
+            Some(pre) => pre.take().unwrap(),
+            None => (self.cursor, self.anchor, self.others.clone()),
+        };
         let coalesce = matches!(self.last_edit, Some((k, t)) if k == kind && kind != EditKind::Other && t.elapsed().as_millis() < 1000);
         if !coalesce {
-            self.undo.push(Snapshot { rope: self.rope.clone(), cursor: self.cursor, anchor: self.anchor });
+            self.undo.push(Snapshot { rope: self.rope.clone(), cursor, anchor, others });
             if self.undo.len() > 500 {
                 self.undo.remove(0);
             }
@@ -353,6 +394,10 @@ impl Editor {
         self.changed_from = Some(self.changed_from.map_or(line, |l| l.min(line)));
         // Diagnostics refer to the old text; drop the ones at or after the edit.
         self.diagnostics.retain(|d| d.end_line < line);
+        // An edit made for the main cursor alone would leave the others stale.
+        if self.batch.is_none() {
+            self.single();
+        }
     }
 
     pub fn take_changed(&mut self) -> bool {
@@ -425,14 +470,14 @@ impl Editor {
 
     fn undo(&mut self) -> bool {
         let Some(snap) = self.undo.pop() else { return false };
-        self.redo.push(Snapshot { rope: self.rope.clone(), cursor: self.cursor, anchor: self.anchor });
+        self.redo.push(Snapshot { rope: self.rope.clone(), cursor: self.cursor, anchor: self.anchor, others: self.others.clone() });
         self.restore(snap);
         true
     }
 
     fn redo(&mut self) -> bool {
         let Some(snap) = self.redo.pop() else { return false };
-        self.undo.push(Snapshot { rope: self.rope.clone(), cursor: self.cursor, anchor: self.anchor });
+        self.undo.push(Snapshot { rope: self.rope.clone(), cursor: self.cursor, anchor: self.anchor, others: self.others.clone() });
         self.restore(snap);
         true
     }
@@ -443,6 +488,8 @@ impl Editor {
         self.anchor = s.anchor;
         self.last_edit = None;
         self.mark_changed(0);
+        let len = self.rope.len_chars();
+        self.others = s.others.into_iter().filter(|o| o.end() <= len).collect();
         self.dirty = self.rope != self.saved;
     }
 
@@ -550,6 +597,224 @@ impl Editor {
         self.anchor = (anc != cur).then_some(anc);
         self.mark_changed(l0);
         true
+    }
+
+    // ------------------------------------------------------ multiple cursors
+
+    fn main_sel(&self) -> Sel {
+        Sel { anchor: self.anchor, cursor: self.cursor, goal: self.goal_col }
+    }
+
+    fn set_main(&mut self, s: Sel) {
+        self.anchor = s.anchor.filter(|a| *a != s.cursor);
+        self.cursor = s.cursor;
+        self.goal_col = s.goal;
+    }
+
+    /// Every cursor, the main one first.
+    pub fn sels(&self) -> Vec<Sel> {
+        std::iter::once(self.main_sel()).chain(self.others.iter().copied()).collect()
+    }
+
+    /// Selected ranges of every cursor (non-empty ones only).
+    pub fn ranges(&self) -> Vec<(usize, usize)> {
+        self.sels().iter().filter(|s| s.start() < s.end()).map(|s| (s.start(), s.end())).collect()
+    }
+
+    /// Back to the main cursor only.
+    pub fn single(&mut self) {
+        self.others.clear();
+        self.word_pick = None;
+    }
+
+    /// Run `f` once per cursor, last in the text first so an edit never moves
+    /// the cursors still to come; `f` gets the cursor's rank from the top.
+    /// Edits made by `f` form one undo step.
+    fn each(&mut self, mut f: impl FnMut(&mut Self, usize) -> Action) -> Action {
+        let sels = self.sels();
+        let mut order: Vec<usize> = (0..sels.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse((sels[i].start(), sels[i].end())));
+        self.batch = Some(Some((self.cursor, self.anchor, self.others.clone())));
+        let (mut main, mut any) = (Action::Ignored, Action::Ignored);
+        let mut done: Vec<(usize, Sel)> = Vec::new();
+        let n = order.len();
+        for (k, &i) in order.iter().enumerate() {
+            let len0 = self.rope.len_chars() as isize;
+            self.set_main(sels[i]);
+            let a = f(self, n - 1 - k);
+            let delta = self.rope.len_chars() as isize - len0;
+            if delta != 0 {
+                let mv = |c: usize| (c as isize + delta).max(0) as usize;
+                for (_, s) in done.iter_mut() {
+                    s.cursor = mv(s.cursor);
+                    s.anchor = s.anchor.map(mv);
+                }
+            }
+            done.push((i, self.main_sel()));
+            if i == 0 {
+                main = a;
+            }
+            any = match (any, a) {
+                (Action::Changed { .. }, _) => any,
+                (_, Action::Changed { .. }) => Action::Changed { typed: None },
+                (Action::Moved, _) | (_, Action::Moved) => Action::Moved,
+                _ => Action::Ignored,
+            };
+        }
+        self.batch = None;
+        done.sort_by_key(|(i, _)| *i);
+        self.set_main(done[0].1);
+        self.others = done[1..].iter().map(|(_, s)| *s).collect();
+        self.merge_sels();
+        if matches!(any, Action::Changed { .. }) && matches!(main, Action::Changed { .. }) { main } else { any }
+    }
+
+    /// Fold cursors that touch or overlap into one.
+    fn merge_sels(&mut self) {
+        if self.others.is_empty() {
+            return;
+        }
+        let mut all: Vec<(Sel, bool)> = std::iter::once((self.main_sel(), true)).chain(self.others.iter().map(|s| (*s, false))).collect();
+        all.sort_by_key(|(s, _)| (s.start(), s.end()));
+        let mut out: Vec<(Sel, bool)> = Vec::new();
+        for (s, main) in all {
+            if let Some((last, lm)) = out.last_mut() {
+                let touch = s.start() < last.end()
+                    || s.start() == last.start()
+                    || (s.start() == last.end() && (s.start() == s.end() || last.start() == last.end()));
+                if touch {
+                    let (a, e) = (last.start(), s.end().max(last.end()));
+                    *last = Sel { anchor: (a != e).then_some(a), cursor: e, goal: None };
+                    *lm |= main;
+                    continue;
+                }
+            }
+            out.push((s, main));
+        }
+        let m = out.iter().position(|(_, main)| *main).unwrap_or(0);
+        let (main, _) = out.remove(m);
+        self.set_main(main);
+        self.others = out.into_iter().map(|(s, _)| s).collect();
+    }
+
+    /// Type `text` at every cursor.
+    pub fn insert_all(&mut self, text: &str) {
+        self.each(|ed, _| {
+            ed.insert(text);
+            Action::Changed { typed: None }
+        });
+    }
+
+    /// ⌘D: select the word under the cursor, then add the next occurrence of
+    /// the selected text as another cursor (wrapping around the end).
+    pub fn select_next(&mut self) -> bool {
+        let Some((s, e)) = self.selection() else {
+            let (s, e) = self.word_at(self.cursor);
+            if s >= e || !is_word(self.rope.char(s)) {
+                return false;
+            }
+            self.others.clear();
+            self.anchor = Some(s);
+            self.cursor = e;
+            self.word_pick = Some((s, e));
+            return true;
+        };
+        let whole = self.word_pick.is_some() && (!self.others.is_empty() || self.word_pick == Some((s, e)));
+        if !whole {
+            self.word_pick = None;
+        }
+        let needle = self.rope.slice(s..e).to_string();
+        let text = self.rope.to_string();
+        let taken: Vec<(usize, usize)> = self.sels().iter().map(|x| (x.start(), x.end())).collect();
+        let from = self.rope.char_to_byte(e);
+        let hits = text[from..].match_indices(&needle).map(|(b, _)| b + from).chain(text[..from].match_indices(&needle).map(|(b, _)| b));
+        for b in hits {
+            let ms = self.rope.byte_to_char(b);
+            let me = ms + (e - s);
+            if taken.iter().any(|&(ts, te)| ms < te && me > ts || ms == ts) {
+                continue;
+            }
+            if whole && (ms > 0 && is_word(self.rope.char(ms - 1)) || me < self.rope.len_chars() && is_word(self.rope.char(me))) {
+                continue;
+            }
+            let main = self.main_sel();
+            self.others.push(main);
+            self.anchor = Some(ms);
+            self.cursor = me;
+            self.goal_col = None;
+            return true;
+        }
+        false
+    }
+
+    /// Column (box) selection from (line, display column) `from` to `to`:
+    /// one cursor per line; with some width, lines too short are skipped.
+    pub fn block_select(&mut self, from: (usize, usize), to: (usize, usize)) {
+        let last = self.rope.len_lines().saturating_sub(1);
+        let (l0, l1) = (from.0.min(to.0).min(last), from.0.max(to.0).min(last));
+        let lo = from.1.min(to.1);
+        let wide = from.1 != to.1;
+        let mut sels = Vec::new();
+        let mut main = 0;
+        for line in l0..=l1 {
+            let width = self.display_col(line, self.line_len(line));
+            if wide && width < lo && line != to.0.min(last) {
+                continue;
+            }
+            let ls = self.line_start(line);
+            let (a, c) = (ls + self.col_for_display(line, from.1), ls + self.col_for_display(line, to.1));
+            if line == to.0.min(last) {
+                main = sels.len();
+            }
+            sels.push(Sel { anchor: (a != c).then_some(a), cursor: c, goal: Some(to.1) });
+        }
+        let m = sels.remove(main);
+        self.set_main(m);
+        self.others = sels;
+        self.word_pick = None;
+    }
+
+    /// Cut / copy every selection (or, without one, its whole line), joined by
+    /// newlines; with `cut` also delete them.
+    fn clip_all(&mut self, cut: bool) -> Action {
+        let mut sels = self.sels();
+        sels.sort_by_key(|s| s.start());
+        let range = |ed: &Self, s: &Sel| {
+            if s.start() < s.end() {
+                (s.start(), s.end())
+            } else {
+                let line = ed.line_of(s.cursor);
+                (ed.line_start(line), ed.line_start(line + 1).max(ed.line_end(line)))
+            }
+        };
+        let parts: Vec<String> = sels.iter().map(|s| {
+            let (a, b) = range(self, s);
+            self.rope.slice(a..b).to_string()
+        }).collect();
+        let whole_lines = sels.iter().all(|s| s.start() == s.end());
+        let text = if whole_lines { parts.concat() } else { parts.join("\n") };
+        let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text));
+        if !cut {
+            return Action::Moved;
+        }
+        self.each(|ed, _| {
+            let s = ed.main_sel();
+            let (a, b) = range(ed, &s);
+            if ed.delete(a, b) { Action::Changed { typed: None } } else { Action::Moved }
+        })
+    }
+
+    /// Paste: one line per cursor when the clipboard has as many lines as
+    /// there are cursors, else the whole text at each.
+    fn paste_all(&mut self) -> Action {
+        let text = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()).unwrap_or_default().replace("\r\n", "\n");
+        let n = self.others.len() + 1;
+        let lines: Vec<&str> = text.strip_suffix('\n').unwrap_or(&text).split('\n').collect();
+        let split = n > 1 && lines.len() == n;
+        self.each(|ed, k| {
+            ed.insert(if split { lines[k] } else { &text });
+            Action::Changed { typed: None }
+        })
     }
 
     // ------------------------------------------------------------- movement
@@ -662,6 +927,49 @@ impl Editor {
     // ----------------------------------------------------------------- keys
 
     pub fn key(&mut self, ev: &KeyEvent, mods: ModifiersState) -> Action {
+        let (cmd, ctrl, shift) = (mods.super_key(), mods.control_key(), mods.shift_key());
+        let letter = match ev.key_without_modifiers() {
+            Key::Character(c) if cmd && !ctrl => c.to_lowercase(),
+            _ => String::new(),
+        };
+        if letter == "d" && !shift {
+            // Never falls through to ⌘D "detach" while typing in a file.
+            self.select_next();
+            return Action::Moved;
+        }
+        if self.others.is_empty() {
+            if self.word_pick.is_some() && self.selection() != self.word_pick {
+                self.word_pick = None;
+            }
+            return self.key_one(ev, mods);
+        }
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.single();
+                return Action::Moved;
+            }
+            Key::Named(NamedKey::Tab) if shift => {}
+            Key::Named(NamedKey::Tab) if self.ranges().iter().any(|&(s, e)| self.line_of(s) != self.line_of(e)) => {}
+            Key::Named(_) => return self.each(|ed, _| ed.key_one(ev, mods)),
+            _ => {}
+        }
+        match letter.as_str() {
+            "c" => return self.clip_all(false),
+            "x" => return self.clip_all(true),
+            "v" => return self.paste_all(),
+            "z" => return self.key_one(ev, mods),
+            // Line-wide commands (comment, indent, select all…) act on the main cursor.
+            "a" | "/" | "[" | "]" | "l" => {
+                self.single();
+                return self.key_one(ev, mods);
+            }
+            "" if !cmd => return self.each(|ed, _| ed.key_one(ev, mods)),
+            _ => {}
+        }
+        Action::Ignored
+    }
+
+    fn key_one(&mut self, ev: &KeyEvent, mods: ModifiersState) -> Action {
         let (cmd, alt, shift, ctrl) = (mods.super_key(), mods.alt_key(), mods.shift_key(), mods.control_key());
         let len = self.rope.len_chars();
         let changed = |b: bool| if b { Action::Changed { typed: None } } else { Action::Moved };
@@ -932,6 +1240,71 @@ mod tests {
         assert_eq!(e.text(), "a();\n    b();\n");
         assert!(e.undo());
         assert_eq!(e.text(), "// a();\n//     b();\n");
+    }
+
+    #[test]
+    fn cmd_d_adds_whole_word_occurrences() {
+        let mut e = ed("let foo = foobar;\nfoo(foo);\n");
+        e.cursor = 5; // inside the first "foo"
+        assert!(e.select_next());
+        assert_eq!(e.ranges(), vec![(4, 7)]);
+        // "foobar" is skipped: the pick came from a word, so only whole words.
+        assert!(e.select_next());
+        assert!(e.select_next());
+        let mut r = e.ranges();
+        r.sort();
+        assert_eq!(r, vec![(4, 7), (18, 21), (22, 25)]);
+        // Everything found: another ⌘D adds nothing.
+        assert!(!e.select_next());
+        e.insert_all("bar");
+        assert_eq!(e.text(), "let bar = foobar;\nbar(bar);\n");
+        assert_eq!(e.others.len(), 2);
+        // One undo step brings back the text and the three selections.
+        assert!(e.undo());
+        assert_eq!(e.text(), "let foo = foobar;\nfoo(foo);\n");
+        assert_eq!(e.ranges().len(), 3);
+    }
+
+    #[test]
+    fn cmd_d_on_a_selection_matches_inside_words() {
+        let mut e = ed("ab abc ab\n");
+        e.anchor = Some(0);
+        e.cursor = 2;
+        assert!(e.select_next());
+        assert!(e.select_next());
+        let mut r = e.ranges();
+        r.sort();
+        assert_eq!(r, vec![(0, 2), (3, 5), (7, 9)]);
+    }
+
+    #[test]
+    fn column_selection_one_cursor_per_line() {
+        let mut e = ed("abcdef\nab\nx\nabcdef\n");
+        e.block_select((0, 2), (3, 4));
+        let mut r = e.ranges();
+        r.sort();
+        // "ab" reaches column 2 (an empty piece); "x" does not and is skipped.
+        assert_eq!(r, vec![(2, 4), (14, 16)]);
+        assert_eq!(e.others.len(), 2);
+        assert_eq!(e.cursor, 16); // main cursor on the line the mouse is on
+        e.insert_all("X");
+        assert_eq!(e.text(), "abXef\nabX\nx\nabXef\n");
+        // Zero width: a caret on every line, clamped to short ones.
+        let mut e = ed("abcdef\nab\nabcdef\n");
+        e.block_select((0, 4), (2, 4));
+        e.insert_all("|");
+        assert_eq!(e.text(), "abcd|ef\nab|\nabcd|ef\n");
+    }
+
+    #[test]
+    fn touching_cursors_merge() {
+        let mut e = ed("aaaa\n");
+        e.block_select((0, 2), (0, 2));
+        e.others.push(Sel { anchor: None, cursor: 2, goal: None });
+        e.others.push(Sel { anchor: Some(1), cursor: 3, goal: None });
+        e.merge_sels();
+        assert!(e.others.is_empty());
+        assert_eq!(e.selection(), Some((1, 3)));
     }
 
     #[test]

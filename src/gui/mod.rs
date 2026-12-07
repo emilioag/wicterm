@@ -19,6 +19,10 @@ mod icons;
 mod input;
 mod render;
 mod textfield;
+mod outline;
+mod run;
+mod docker;
+mod rundialog;
 
 use crate::Target;
 use crate::client;
@@ -132,6 +136,8 @@ enum Hit {
     Block(BlockId),
     HistItem(usize),
     Panel(SidebarPanel),
+    /// A symbol in the outline panel (index into its list).
+    Symbol(usize),
     Settings,
     /// Fold/unfold a session group in the tab list.
     SessionToggle(proto::SessionId),
@@ -161,6 +167,8 @@ enum Hit {
     Action(&'static str),
     /// Something in the PR review panel or view.
     Pr(prreview::PrHit),
+    /// Something in the run configurations dialog.
+    RunDlg(rundialog::DlgHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,13 +181,18 @@ enum MenuAction {
     Git(u8),
     /// PR review commit menu: 0 compare, 1 use as base, 2 copy hash.
     Pr(u8),
+    /// A section title (not clickable).
+    Header,
+    /// Run menu: a configuration, an environment, or edit.
+    Run(run::Pick),
 }
 
 /// Right-click menu in the sidebar.
 struct ContextMenu {
     x: f32,
     y: f32,
-    items: Vec<(&'static str, MenuAction)>,
+    /// Label; text after a tab is a dimmed detail on the right.
+    items: Vec<(String, MenuAction)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -207,6 +220,8 @@ struct Layout {
     /// Editor pane (tabs + text) and the divider below it, when files are open.
     editor: Option<Rect>,
     divider: Option<Rect>,
+    /// The terminal is hidden behind the editor (the divider is a bar to bring it back).
+    term_hidden: bool,
     grid_x: f32,
     grid_y: f32,
     cols: u16,
@@ -368,8 +383,14 @@ struct App {
     active_file: usize,
     focus_editor: bool,
     split: f32,
+    /// Hide the terminal while files are open (the editor takes the height).
+    terminal_hidden: bool,
+    /// Last press on the divider (a double press hides the terminal).
+    divider_press: Option<Instant>,
     split_drag: bool,
     editor_selecting: bool,
+    /// ⌥-drag in the editor: where the column selection started (line, display column).
+    editor_block: Option<(usize, usize)>,
     editor_click: Option<(Instant, usize, u8)>,
     editor_geom: Option<workspace::EditorGeom>,
     completion: Option<workspace::Completion>,
@@ -398,6 +419,9 @@ struct App {
     cursor_icon: winit::window::CursorIcon,
     git: git::Git,
     pr: prreview::PrReview,
+    outline: outline::Outline,
+    run: run::Run,
+    run_dialog: Option<rundialog::Dialog>,
     /// Action chosen in the command palette, run once the loop is idle
     /// (actions need the event loop).
     pending_action: Option<String>,
@@ -467,8 +491,11 @@ impl App {
             active_file: 0,
             focus_editor: false,
             split: cfg.editor.split.clamp(0.15, 0.9),
+            terminal_hidden: false,
+            divider_press: None,
             split_drag: false,
             editor_selecting: false,
+            editor_block: None,
             editor_click: None,
             editor_geom: None,
             completion: None,
@@ -491,6 +518,9 @@ impl App {
             cursor_icon: winit::window::CursorIcon::Default,
             git: git::Git::default(),
             pr: prreview::PrReview::default(),
+            outline: outline::Outline::default(),
+            run: run::Run::default(),
+            run_dialog: None,
             pending_action: None,
             recent_cmds: Vec::new(),
             updates: updates::Updates::default(),
@@ -602,8 +632,18 @@ impl App {
         };
         let cols = (((term.w - 2.0 * pad) / cw).floor() as i32).max(2) as u16;
         // Open files: editor on top, divider, terminal below.
+        let term_hidden = self.terminal_hidden && !self.files.is_empty();
         let (editor, divider, grid_y) = if self.files.is_empty() {
             (None, None, top)
+        } else if term_hidden {
+            // Editor down to a slim "Terminal" bar at the bottom.
+            let bar = (ch * 1.5).round();
+            let eh = (term.h - top - bar).max(ed_ch * 4.0);
+            (
+                Some(Rect { x: term.x, y: top, w: term.w, h: eh }),
+                Some(Rect { x: term.x, y: top + eh, w: term.w, h: bar }),
+                term.h,
+            )
         } else {
             let avail = term.h - top;
             let dh = (ch * 0.6).round();
@@ -622,6 +662,7 @@ impl App {
             term,
             editor,
             divider,
+            term_hidden,
             grid_x: term.x + pad,
             grid_y,
             cols,
@@ -631,7 +672,8 @@ impl App {
 
     fn sync_size(&mut self, force: bool) {
         let Some(l) = self.layout() else { return };
-        if self.session.is_none() {
+        // Hidden terminal: programs in it keep their size (no reflow).
+        if self.session.is_none() || l.term_hidden {
             return;
         }
         if force || self.sent_size != (l.cols, l.rows) {
@@ -746,8 +788,17 @@ impl App {
                     w.set_minimized(true);
                 }
             }
+            "toggle_terminal" => self.toggle_terminal(),
+            "run" => self.run_start(),
+            "run_stop" => self.run_stop(),
+            "run_menu" => self.run_menu(),
+            "run_edit" => self.run_dialog_open(),
             "toggle_editor_focus" => {
-                if !self.files.is_empty() {
+                if self.terminal_hidden && !self.files.is_empty() {
+                    // Focusing the terminal brings it back.
+                    self.toggle_terminal();
+                    self.focus_editor = false;
+                } else if !self.files.is_empty() {
                     self.focus_editor = !self.focus_editor;
                     self.close_completion();
                     self.redraw();
@@ -808,6 +859,7 @@ impl App {
             "toggle_history" => self.toggle_panel(SidebarPanel::History),
             "toggle_git" => self.toggle_panel(SidebarPanel::Git),
             "toggle_review" => self.toggle_panel(SidebarPanel::Review),
+            "toggle_outline" => self.toggle_panel(SidebarPanel::Outline),
             "prev_command" | "next_command" => {
                 if let Some(t) = self.active_tab() {
                     let dir = if name == "prev_command" { -1 } else { 1 };
@@ -885,6 +937,23 @@ impl App {
         true
     }
 
+    /// Hide the terminal under the open files, or bring it back.
+    fn toggle_terminal(&mut self) {
+        if self.files.is_empty() {
+            self.terminal_hidden = false;
+            self.toast("the terminal hides only while files are open");
+            return;
+        }
+        self.terminal_hidden = !self.terminal_hidden;
+        if self.terminal_hidden {
+            self.focus_editor = true;
+            self.selection = None;
+        }
+        self.close_completion();
+        self.sync_size(true);
+        self.redraw();
+    }
+
     /// Show `want` in the sidebar's bottom panel, or collapse it if it is already shown.
     fn toggle_panel(&mut self, want: SidebarPanel) {
         if !self.sidebar_visible {
@@ -958,7 +1027,7 @@ impl App {
     /// The frame, if the shell is reading a command we can edit with the mouse.
     fn prompt_frame(&self) -> Option<&Frame> {
         let f = self.frame.as_ref()?;
-        if f.mode & (mode::ALT_SCREEN | mode::MOUSE_REPORT) != 0 || f.display_offset != 0 {
+        if f.mode & (mode::ALT_SCREEN | mode::MOUSE_ANY) != 0 || f.display_offset != 0 {
             return None;
         }
         if f.edit.is_none() {
@@ -1314,7 +1383,10 @@ impl App {
         let (x, y) = self.mouse;
         let l = self.layout();
         let over_divider = l.as_ref().and_then(|l| l.divider).is_some_and(|d| d.contains(x, y));
-        let icon = if self.split_drag || over_divider {
+        let hidden = l.as_ref().is_some_and(|l| l.term_hidden);
+        let icon = if over_divider && hidden {
+            CursorIcon::Pointer
+        } else if self.split_drag || over_divider {
             CursorIcon::RowResize
         } else if self.editor_selecting || self.selecting {
             CursorIcon::Text
@@ -1335,7 +1407,7 @@ impl App {
             }
         } else if self.cell_at(x, y).is_some() {
             // Programs that take the mouse (vim, htop…) get the arrow.
-            let reporting = self.mouse_mode() & mode::MOUSE_REPORT != 0 && !self.mods.shift_key();
+            let reporting = self.mouse_mode() & mode::MOUSE_ANY != 0 && !self.mods.shift_key();
             if reporting { CursorIcon::Default } else { CursorIcon::Text }
         } else {
             CursorIcon::Default
@@ -1383,6 +1455,7 @@ impl App {
                     }
                 }
             }
+            Hit::Symbol(i) => self.outline_jump(i),
             Hit::Dir(p) => {
                 // First click toggles; a double click undoes that toggle and cds into it.
                 self.tree.toggle(&p);
@@ -1410,6 +1483,7 @@ impl App {
             Hit::Git(h) => self.git_click(h, double),
             Hit::Pr(h) => self.pr_click(h),
             Hit::Update => self.start_update(),
+            Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
             Hit::Divider => {}
             Hit::CompletionItem(i) => self.click_completion(i),
@@ -1453,6 +1527,8 @@ impl App {
                     }
                     MenuAction::CloseTab(t) => self.send(ClientMsg::CloseTab { tab: t }),
                     MenuAction::Pr(op) => self.pr_menu(op),
+                    MenuAction::Header => {}
+                    MenuAction::Run(p) => self.run_pick(p),
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -1525,6 +1601,7 @@ impl App {
                 if self.session.as_ref().is_some_and(|s| s.id == info.id) {
                     self.session = Some(info);
                     self.on_session_changed();
+                    self.run_session_update();
                 }
             }
             ServerMsg::SessionClosed { session } => {
@@ -1749,6 +1826,9 @@ impl App {
         let Some(l) = self.layout() else { return };
         let mut r = self.r.take().unwrap();
         self.hits.clear();
+        // Set again by the sidebar panel if one is drawn: a hidden sidebar
+        // must not keep catching the wheel over the terminal.
+        self.files_rect = Rect::default();
         r.layer = Layer::Base;
 
         self.draw_terminal(&mut r, &l);
@@ -1777,6 +1857,7 @@ impl App {
         self.draw_completion(&mut r, &l);
         self.draw_hover(&mut r, &l);
         self.draw_quick(&mut r, &l);
+        self.draw_run_dialog(&mut r, &l);
         self.draw_status(&mut r, &l);
         self.draw_menu(&mut r, &l);
         if self.bell_until.is_some_and(|t| Instant::now() < t) {
@@ -1795,6 +1876,10 @@ impl App {
 
     fn draw_terminal(&mut self, r: &mut Renderer, l: &Layout) {
         r.font(FontArea::Terminal);
+        if l.term_hidden {
+            self.row_ys.clear();
+            return;
+        }
         let Some(f) = self.frame.take() else { return };
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let sel = self.sel_range();
@@ -2011,9 +2096,22 @@ impl App {
         }
         hits.push((search, Hit::Action("command_palette")));
 
+        // With files open: show / hide the terminal below them (lit while shown).
+        let mut right = search.x;
+        if !self.files.is_empty() {
+            let bx = search.x - gap * 2.0 - pill_h;
+            if !self.terminal_hidden {
+                r.rrect(bx, py, pill_h, pill_h, radius, with_alpha(fg, 0.1));
+            }
+            let b = button(r, bx, ic.terminal(), Hit::Action("toggle_terminal"), &mut hits);
+            right = b.x;
+        }
+        // Run configuration selector, ▶ and ■ (IntelliJ style).
+        right = self.draw_run_bar(r, l, right - gap * 3.0, py, pill_h, &mut hits);
+
         // Open files, as wide as their names within limits, shrinking to fit.
         // With none open, the terminal's title sits in the middle as before.
-        let end = search.x - gap * 3.0 - pill_h - gap;
+        let end = right - gap * 3.0 - pill_h - gap;
         if self.files.is_empty() {
             let title = self
                 .session
@@ -2286,6 +2384,7 @@ impl App {
             SidebarPanel::Files => self.draw_files_panel(r, l, sb, y),
             SidebarPanel::Git => self.draw_git_panel(r, l, sb, y),
             SidebarPanel::Review => self.draw_review_panel(r, l, sb, y),
+            SidebarPanel::Outline => self.draw_outline_panel(r, l, sb, y),
         }
     }
 
@@ -2322,6 +2421,9 @@ impl App {
     /// The text field that has keyboard focus, if any.
     fn focused_field(&mut self) -> Option<&mut TextField> {
         let editor_focused = self.editor_focused();
+        if self.run_dialog.is_some() {
+            return self.run_dialog_field();
+        }
         if let Some((_, f)) = &mut self.renaming {
             return Some(f);
         }
@@ -2416,6 +2518,7 @@ impl App {
             ],
             _ => return,
         };
+        let items = items.into_iter().map(|(t, a)| (t.to_string(), a)).collect();
         self.menu = Some(ContextMenu { x, y, items });
         self.redraw();
     }
@@ -2428,11 +2531,22 @@ impl App {
         let (mx, my) = self.mouse;
         let pad = (5.0 * l.scale).round();
         let item_h = (ch * 1.5).round();
-        let cols = menu.items.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(4) + 4;
+        // Label and detail columns (a tab in the label starts the detail).
+        let split = |t: &str| -> (String, String) {
+            match t.split_once('\t') {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (t.to_string(), String::new()),
+            }
+        };
+        let lcols = menu.items.iter().map(|(t, _)| split(t).0.chars().count()).max().unwrap_or(4);
+        let dcols = menu.items.iter().map(|(t, _)| split(t).1.chars().count()).max().unwrap_or(0);
+        let cols = lcols + if dcols > 0 { dcols + 3 } else { 0 } + 4;
         let w = cols as f32 * cw;
-        let h = item_h * menu.items.len() as f32 + 2.0 * pad;
-        let x = menu.x.min(r.width as f32 - w - pad);
-        let y = menu.y.min(r.height as f32 - h - pad);
+        let header_h = (ch * 1.3).round();
+        let row_h = |a: &MenuAction| if *a == MenuAction::Header { header_h } else { item_h };
+        let h = menu.items.iter().map(|(_, a)| row_h(a)).sum::<f32>() + 2.0 * pad;
+        let x = menu.x.min(r.width as f32 - w - pad).max(pad);
+        let y = menu.y.min(r.height as f32 - h - pad).max(pad);
         let radius = (8.0 * l.scale).round();
         // Clicks anywhere else close the menu.
         self.hits.push((Rect { x: 0.0, y: 0.0, w: r.width as f32, h: r.height as f32 }, Hit::MenuDismiss));
@@ -2442,8 +2556,19 @@ impl App {
         r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, bg);
         let red = th.ansi[1];
         let items = menu.items.clone();
-        for (i, (label, action)) in items.into_iter().enumerate() {
-            let iy = y + pad + i as f32 * item_h;
+        let mut iy = y + pad;
+        for (label, action) in items.into_iter() {
+            let (text, detail) = split(&label);
+            if action == MenuAction::Header {
+                if text.is_empty() {
+                    // Separator.
+                    r.rect(x + pad + cw, iy + header_h / 2.0, w - 2.0 * (pad + cw), l.scale.max(1.0), mix(bg, th.sb_fg, 0.12));
+                } else {
+                    r.text(x + pad + cw * 0.5, iy + (header_h - ch).max(0.0), &text, th.sb_muted, false, cols - 2);
+                }
+                iy += header_h;
+                continue;
+            }
             let rect = Rect { x: x + pad, y: iy, w: w - 2.0 * pad, h: item_h };
             let hover = rect.contains(mx, my);
             if hover {
@@ -2451,8 +2576,14 @@ impl App {
             }
             let destructive = matches!(action, MenuAction::CloseSession(_) | MenuAction::CloseTab(_) | MenuAction::Git(2));
             let color = if hover { th.bg } else if destructive { red } else { th.sb_fg };
-            r.text(rect.x + cw, iy + ((item_h - ch) / 2.0).round(), label, color, false, cols - 2);
+            let ty = iy + ((item_h - ch) / 2.0).round();
+            r.text(rect.x + cw, ty, &text, color, false, lcols + 1);
+            if !detail.is_empty() {
+                let dx = rect.x + rect.w - cw * (detail.chars().count() as f32 + 1.0);
+                r.text(dx, ty, &detail, if hover { with_alpha(th.bg, 0.75) } else { th.sb_muted }, false, dcols);
+            }
             self.hits.push((rect, Hit::MenuItem(action)));
+            iy += item_h;
         }
     }
 
@@ -2478,6 +2609,7 @@ impl App {
         let ic = self.icons(r);
         let buttons = [
             (ic.panel_files(), Hit::Panel(SidebarPanel::Files)),
+            (ic.panel_outline(), Hit::Panel(SidebarPanel::Outline)),
             (ic.panel_history(), Hit::Panel(SidebarPanel::History)),
             (ic.panel_git(), Hit::Panel(SidebarPanel::Git)),
             (ic.panel_review(), Hit::Panel(SidebarPanel::Review)),
@@ -3013,6 +3145,12 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = self.hover_tick() {
             next = next.min(t);
         }
+        if let Some(t) = self.outline_tick() {
+            next = next.min(t);
+        }
+        if let Some(t) = self.run_tick() {
+            next = next.min(t);
+        }
         if let Some(t) = self.watch_tick() {
             next = next.min(t);
         }
@@ -3063,6 +3201,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // A focused text field gets editing keys (and ⌘A/C/X/V) first.
                 if self.field_key(&event) {
+                    return;
+                }
+                if self.run_dialog.is_some() {
+                    self.run_dialog_key(&event);
                     return;
                 }
                 if self.renaming.is_some() && self.rename_key(&event) {
@@ -3163,6 +3305,15 @@ impl ApplicationHandler<UserEvent> for App {
                             self.report_mouse(32, b, true);
                         }
                     }
+                } else if self.mouse_buttons == 0
+                    && self.mouse_mode() & mode::MOUSE_MOTION != 0
+                    && !self.mods.shift_key()
+                {
+                    // Any-motion tracking (1003): moves with no button held.
+                    let (a, b) = (self.cell_at(old.0, old.1), self.cell_at(self.mouse.0, self.mouse.1));
+                    if let Some(b) = b.filter(|b| Some(*b) != a) {
+                        self.report_mouse(35, b, true);
+                    }
                 }
                 if self.split_drag {
                     if let Some(l) = self.layout() {
@@ -3223,6 +3374,14 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if pressed && bcode == 2 {
                         self.menu = None;
                         self.redraw();
+                    }
+                    return;
+                }
+                if self.run_dialog.is_some() {
+                    if pressed && bcode == 0 {
+                        if let Some(h @ Hit::RunDlg(_)) = self.sidebar_hit(x, y) {
+                            self.click_hit(h);
+                        }
                     }
                     return;
                 }
@@ -3291,6 +3450,17 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(l) = self.layout() {
                     if let (Some(ed_rect), Some(div)) = (l.editor, l.divider) {
                         if pressed && bcode == 0 && div.contains(x, y) {
+                            if l.term_hidden {
+                                self.toggle_terminal();
+                                return;
+                            }
+                            let double = self.divider_press.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                            self.divider_press = Some(Instant::now());
+                            if double {
+                                self.divider_press = None;
+                                self.toggle_terminal();
+                                return;
+                            }
                             self.split_drag = true;
                             return;
                         }
@@ -3365,7 +3535,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let Some(cell) = self.cell_at(x, y) else { return };
-                let reporting = self.mouse_mode() & mode::MOUSE_REPORT != 0 && !self.mods.shift_key();
+                let reporting = self.mouse_mode() & mode::MOUSE_ANY != 0 && !self.mods.shift_key();
                 if reporting {
                     self.report_mouse(bcode, cell, pressed);
                     return;
@@ -3390,6 +3560,9 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y * self.cfg.terminal.scroll_multiplier,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / ch,
                 };
+                if self.run_dialog.is_some() {
+                    return;
+                }
                 self.scroll_accum += lines;
                 let n = self.scroll_accum.trunc() as i32;
                 if n == 0 {
@@ -3420,6 +3593,9 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.panel == SidebarPanel::History {
                         let s = self.hist_scroll as i32 - n;
                         self.hist_scroll = s.max(0) as usize;
+                    } else if self.panel == SidebarPanel::Outline {
+                        let s = self.outline.scroll as i32 - n;
+                        self.outline.scroll = s.max(0) as usize;
                     } else if self.panel == SidebarPanel::Review {
                         let s = self.pr.list_scroll as i32 - n;
                         self.pr.list_scroll = s.max(0) as usize;
@@ -3439,7 +3615,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 let Some(tab) = self.active_tab() else { return };
                 let m = self.mouse_mode();
-                if m & mode::MOUSE_REPORT != 0 && !self.mods.shift_key() {
+                if m & mode::MOUSE_ANY != 0 && !self.mods.shift_key() {
                     if let Some(cell) = self.cell_at(x, y) {
                         let b = if n > 0 { 64 } else { 65 };
                         for _ in 0..n.unsigned_abs().min(10) {

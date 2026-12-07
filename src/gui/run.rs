@@ -1,0 +1,1152 @@
+//! Run configurations, IntelliJ style: a selector in the title bar with the
+//! project's run configurations and its Python environment, a ▶ button that
+//! runs the chosen one in a terminal tab of its own (rerun = stop + run), and
+//! a ■ button that stops it.
+//!
+//! Configurations are found in the project (FastAPI / Flask apps, Django's
+//! manage.py, Python scripts with a `__main__` guard, package.json scripts,
+//! Cargo, Go) plus "Current File", and can be written by hand in
+//! `.wicterm/run.toml` at the project root:
+//!
+//! ```toml
+//! environment = ".venv"        # default environment
+//! [[run]]
+//! name = "API"
+//! command = "uvicorn app.main:app --reload --port 8000"
+//! cwd = "backend"
+//! env = { DEBUG = "1" }
+//! ```
+
+use super::*;
+use std::path::{Path, PathBuf};
+
+/// Wait this long after Ctrl-C before typing the command again (rerun).
+const RERUN_DELAY: Duration = Duration::from_millis(450);
+/// A new tab's shell gets this long to start before we type into it.
+const NEW_TAB_DELAY: Duration = Duration::from_millis(300);
+/// Python files looked at when searching for apps and scripts.
+const MAX_SCAN: usize = 3000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Python,
+    Node,
+    Rust,
+    Go,
+    Shell,
+    Docker,
+}
+
+impl Kind {
+    /// A file name whose icon stands for the kind.
+    fn icon_name(self) -> &'static str {
+        match self {
+            Kind::Python => "x.py",
+            Kind::Node => "package.json",
+            Kind::Rust => "x.rs",
+            Kind::Go => "x.go",
+            Kind::Shell => "x.sh",
+            Kind::Docker => "Dockerfile",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    /// Stable key for the selection ("current" for Current File).
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub kind: Kind,
+    /// Runs inside the selected Python environment.
+    pub python: bool,
+    /// Shown dimmed next to the name in the menu ("FastAPI · app.main:app").
+    pub detail: String,
+    /// Python environment of this configuration (None = the project's).
+    pub environment: Option<String>,
+}
+
+/// How an environment is entered before the command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setup {
+    None,
+    /// Shell code run first (`source .venv/bin/activate`).
+    Before(String),
+    /// Put in front of the command (`uv run`).
+    Prefix(String),
+    /// Inside a container (compose service or Dockerfile).
+    Docker(super::docker::Target),
+}
+
+#[derive(Clone, Debug)]
+pub struct PyEnv {
+    pub name: String,
+    pub detail: String,
+    pub setup: Setup,
+    /// Interpreter the language server should use (None: its own choice).
+    pub python: Option<PathBuf>,
+}
+
+/// A choice in the run menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Config(u16),
+    Env(u16),
+    Edit,
+    /// Dialog "+": 0 empty, n = copy of detected configuration n-1.
+    DlgAdd(u16),
+    /// Dialog environment: 0 project default, n = environment n-1, MAX none.
+    DlgEnv(u16),
+    /// Copy the Docker environment's libraries again (for the editor).
+    DockerSync,
+}
+
+/// Command waiting to be typed into the run tab.
+struct Pending {
+    line: String,
+    /// None: a new tab was asked for; it is the one not in `known`.
+    tab: Option<TabId>,
+    known: Vec<TabId>,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub struct Run {
+    pub root: Option<PathBuf>,
+    pub configs: Vec<RunConfig>,
+    pub envs: Vec<PyEnv>,
+    /// Selected configuration and environment, by id / name.
+    pub config: Option<String>,
+    pub env: Option<String>,
+    /// The tab runs go to.
+    pub tab: Option<TabId>,
+    pending: Option<Pending>,
+    /// Environment named in run.toml.
+    toml_env: Option<String>,
+    /// Where the selector was drawn (the menu opens under it).
+    pub button: Option<Rect>,
+    /// Docker libraries being copied for the editor: (environment, result slot).
+    sync: Option<(String, super::docker::SyncResult)>,
+    /// Docker environments whose copy failed (not retried on their own).
+    sync_failed: std::collections::HashSet<String>,
+    /// (project, environment) last told to the language server.
+    applied: Option<(Option<PathBuf>, Option<String>)>,
+    scanned: Option<Instant>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RunToml {
+    environment: Option<String>,
+    #[serde(default)]
+    run: Vec<TomlConfig>,
+}
+
+#[derive(serde::Deserialize)]
+struct TomlConfig {
+    name: String,
+    command: String,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    python: Option<bool>,
+    environment: Option<String>,
+}
+
+/// Selections per project, remembered between runs (runtime dir / run.json).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Saved {
+    #[serde(default)]
+    projects: std::collections::BTreeMap<String, (Option<String>, Option<String>)>,
+}
+
+fn saved_path() -> PathBuf {
+    crate::proto::runtime_dir().join("run.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The git repository around `dir`, else `dir` itself.
+fn project_root(dir: &Path) -> PathBuf {
+    let mut d = Some(dir);
+    while let Some(p) = d {
+        if p.join(".git").exists() {
+            return p.to_path_buf();
+        }
+        d = p.parent();
+    }
+    dir.to_path_buf()
+}
+
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "__pycache__" | "site-packages" | "target" | "dist" | "build" | "venv" | "env"
+                | "Library" | "Pictures" | "Music" | "Movies"
+        )
+}
+
+fn is_venv(p: &Path) -> bool {
+    p.join("pyvenv.cfg").is_file() && p.join("bin/activate").is_file()
+}
+
+/// Python version written in a venv's pyvenv.cfg.
+fn venv_version(p: &Path) -> String {
+    let cfg = std::fs::read_to_string(p.join("pyvenv.cfg")).unwrap_or_default();
+    cfg.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| matches!(k.trim(), "version" | "version_info"))
+        .map(|(_, v)| format!("Python {}", v.trim()))
+        .unwrap_or_else(|| "virtualenv".into())
+}
+
+fn rel(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).display().to_string()
+}
+
+/// Python files under `root` (depth-limited, skipping venvs and the like).
+fn python_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < max_depth && !skip_dir(&name) && !is_venv(&p) {
+                    stack.push((p, depth + 1));
+                }
+            } else if name.ends_with(".py") {
+                out.push(p);
+                if out.len() >= MAX_SCAN {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Where Python must run from to import `file` as a module, and that module:
+/// up through the folders that are packages (have __init__.py).
+fn module_of(root: &Path, file: &Path) -> (PathBuf, String) {
+    let mut base = file.parent().unwrap_or(root).to_path_buf();
+    while base.join("__init__.py").is_file() && base != root {
+        match base.parent() {
+            Some(p) => base = p.to_path_buf(),
+            None => break,
+        }
+    }
+    let rel = file.strip_prefix(&base).unwrap_or(file).with_extension("");
+    let module = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join(".");
+    (base, module)
+}
+
+/// `app = FastAPI(` / `app: FastAPI = FastAPI(` → "app".
+fn assigned_var(line: &str, ctor: &str) -> Option<String> {
+    if line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (lhs, rhs) = line.split_once('=')?;
+    if !rhs.trim_start().starts_with(ctor) {
+        return None;
+    }
+    let var = lhs.split(':').next()?.trim();
+    (!var.is_empty() && var.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| var.to_string())
+}
+
+/// Web apps in a Python module: (attribute, "FastAPI" | "Flask", is a factory).
+/// `app = FastAPI()` at the top level is an app; a top-level function that
+/// builds one (`def create_app() -> FastAPI:` or `app = FastAPI()` inside it)
+/// is a factory, unless the module also calls it at the top level
+/// (`app = create_app()`), which is then the app.
+fn web_apps(text: &str) -> Vec<(String, &'static str, bool)> {
+    let mut apps = Vec::new();
+    let mut factories: Vec<(String, &'static str)> = Vec::new();
+    let mut current_def: Option<String> = None;
+    for line in text.lines() {
+        let top = !line.starts_with(char::is_whitespace);
+        if top && !line.trim().is_empty() {
+            current_def = None;
+        }
+        let t = line.trim();
+        if top {
+            if let Some(rest) = t.strip_prefix("def ").or_else(|| t.strip_prefix("async def ")) {
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                current_def = Some(name.clone());
+                for (ty, label) in [("FastAPI", "FastAPI"), ("Flask", "Flask")] {
+                    if t.contains(&format!("-> {ty}")) && !factories.iter().any(|f| f.0 == name) {
+                        factories.push((name.clone(), label));
+                    }
+                }
+                continue;
+            }
+        }
+        for (ctor, label) in [("FastAPI(", "FastAPI"), ("Flask(", "Flask")] {
+            if top {
+                if let Some(var) = assigned_var(line, ctor) {
+                    apps.push((var, label));
+                }
+            } else if let Some(def) = &current_def {
+                let builds = t.starts_with(&format!("return {ctor}"))
+                    || t.split_once('=').is_some_and(|(_, r)| r.trim_start().starts_with(ctor));
+                if builds && !factories.iter().any(|f| &f.0 == def) {
+                    factories.push((def.clone(), label));
+                }
+            }
+        }
+        // `app = create_app()` at the top level: the factory's result is the app.
+        if top {
+            for (name, label) in factories.clone() {
+                if let Some(var) = assigned_var(line, &format!("{name}(")) {
+                    apps.push((var, label));
+                }
+            }
+        }
+    }
+    if !apps.is_empty() {
+        return apps.into_iter().map(|(v, l)| (v, l, false)).collect();
+    }
+    factories.into_iter().map(|(n, l)| (n, l, true)).collect()
+}
+
+/// IntelliJ-like short name for an app module: its file name, or its folder's
+/// for the usual entry-point names (apps/api/main.py → "api").
+fn short_name(root: &Path, file: &Path) -> String {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let generic = matches!(stem.as_str(), "main" | "app" | "server" | "asgi" | "wsgi" | "application" | "__init__" | "api");
+    if generic && file.parent().is_some_and(|p| p != root) {
+        if let Some(d) = file.parent().and_then(|p| p.file_name()) {
+            return d.to_string_lossy().into_owned();
+        }
+    }
+    stem
+}
+
+fn node_runner(dir: &Path) -> &'static str {
+    if dir.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if dir.join("yarn.lock").exists() {
+        "yarn"
+    } else if dir.join("bun.lockb").exists() || dir.join("bun.lock").exists() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+fn package_scripts(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
+    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Some(scripts) = v.get("scripts").and_then(|s| s.as_object()) else { return };
+    let runner = node_runner(dir);
+    let sub = rel(root, dir);
+    for name in scripts.keys() {
+        let label = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
+        out.push(RunConfig {
+            id: format!("npm:{sub}:{name}"),
+            name: label,
+            command: format!("{runner} run {name}"),
+            cwd: dir.to_path_buf(),
+            env: Vec::new(),
+            kind: Kind::Node,
+            python: false,
+            detail: format!("{runner} script"),
+            environment: None,
+        });
+    }
+}
+
+/// The project's own configurations (.wicterm/run.toml) and its default environment.
+pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
+    let Ok(text) = std::fs::read_to_string(root.join(".wicterm/run.toml")) else { return (None, Vec::new()) };
+    let t = match toml::from_str::<RunToml>(&text) {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("run.toml: {e}");
+            return (None, Vec::new());
+        }
+    };
+    let configs = t
+        .run
+        .into_iter()
+        .map(|c| RunConfig {
+            id: format!("user:{}", c.name),
+            cwd: c.cwd.filter(|d| !d.is_empty()).map(|d| root.join(d)).unwrap_or_else(|| root.to_path_buf()),
+            env: c.env.into_iter().collect(),
+            kind: Kind::Shell,
+            python: c.python.unwrap_or(true),
+            detail: "custom".into(),
+            environment: c.environment.filter(|e| !e.is_empty()),
+            name: c.name,
+            command: c.command,
+        })
+        .collect();
+    (t.environment, configs)
+}
+
+/// Everything runnable found in the project (without Current File).
+fn detect(root: &Path, shallow: bool) -> (Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
+    let mut configs = Vec::new();
+
+    // Hand-written configurations come first.
+    let (env, user) = load_user(root);
+    let toml_env = env;
+    configs.extend(user);
+
+    // Python: web apps, Django, scripts.
+    let py = python_files(root, if shallow { 1 } else { 4 });
+    let mut scripts = Vec::new();
+    for f in &py {
+        let Ok(meta) = f.metadata() else { continue };
+        if meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name == "manage.py" && text.contains("DJANGO_SETTINGS_MODULE") {
+            let dir = f.parent().unwrap_or(root).to_path_buf();
+            configs.push(RunConfig {
+                id: format!("django:{}", rel(root, f)),
+                name: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "django".into()),
+                command: "python manage.py runserver".into(),
+                cwd: dir.clone(),
+                env: Vec::new(),
+                kind: Kind::Python,
+                python: true,
+                detail: "Django".into(),
+                environment: None,
+            });
+            continue;
+        }
+        let mut found_app = false;
+        for (target, label, factory) in web_apps(&text) {
+            let (cwd, module) = module_of(root, f);
+            let target = format!("{module}:{target}");
+            let command = match (label, factory) {
+                ("FastAPI", false) => format!("python -m uvicorn {target} --reload"),
+                ("FastAPI", true) => format!("python -m uvicorn {target} --factory --reload"),
+                _ => format!("python -m flask --app {target} run --debug"),
+            };
+            configs.push(RunConfig {
+                id: format!("{label}:{}:{target}", rel(root, f)),
+                name: short_name(root, f),
+                command,
+                cwd,
+                env: Vec::new(),
+                kind: Kind::Python,
+                python: true,
+                detail: format!("{label} · {target}"),
+                environment: None,
+            });
+            found_app = true;
+        }
+        if !found_app && (text.contains("if __name__ == \"__main__\"") || text.contains("if __name__ == '__main__'")) {
+            scripts.push(f.clone());
+        }
+    }
+    for f in scripts.into_iter().take(12) {
+        let dir = f.parent().unwrap_or(root).to_path_buf();
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        configs.push(RunConfig {
+            id: format!("script:{}", rel(root, &f)),
+            name: name.clone(),
+            command: format!("python {}", shell_quote(Path::new(&name))),
+            detail: format!("script · {}", rel(root, &f)),
+            cwd: dir,
+            env: Vec::new(),
+            kind: Kind::Python,
+            python: true,
+            environment: None,
+        });
+    }
+
+    // Node scripts, at the root and one level down (frontend/, web/…).
+    package_scripts(root, root, &mut configs);
+    if !shallow {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut dirs: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect();
+            dirs.sort();
+            for d in dirs {
+                let n = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if !skip_dir(&n) {
+                    package_scripts(root, &d, &mut configs);
+                }
+            }
+        }
+    }
+
+    // Rust, Go.
+    if root.join("Cargo.toml").is_file() {
+        for (id, cmd) in [("cargo:run", "cargo run"), ("cargo:test", "cargo test")] {
+            configs.push(RunConfig {
+                id: id.into(),
+                name: cmd.into(),
+                command: cmd.into(),
+                cwd: root.to_path_buf(),
+                env: Vec::new(),
+                kind: Kind::Rust,
+                python: false,
+                detail: String::new(),
+                environment: None,
+            });
+        }
+    }
+    if super::docker::compose_file(root).is_some() {
+        for (id, name, cmd) in [("compose:up", "compose up", "docker compose up --build"), ("compose:down", "compose down", "docker compose down")] {
+            configs.push(RunConfig {
+                id: id.into(),
+                name: name.into(),
+                command: cmd.into(),
+                cwd: root.to_path_buf(),
+                env: Vec::new(),
+                kind: Kind::Docker,
+                python: false,
+                detail: "Docker Compose".into(),
+                environment: None,
+            });
+        }
+    }
+    if root.join("go.mod").is_file() {
+        configs.push(RunConfig {
+            id: "go:run".into(),
+            name: "go run .".into(),
+            command: "go run .".into(),
+            cwd: root.to_path_buf(),
+            env: Vec::new(),
+            kind: Kind::Go,
+            python: false,
+            detail: String::new(),
+            environment: None,
+        });
+    }
+
+    (configs, python_envs(root), toml_env)
+}
+
+/// Python environments: venvs in the project, uv / poetry / pipenv, conda envs.
+fn python_envs(root: &Path) -> Vec<PyEnv> {
+    let mut envs = vec![PyEnv { name: "System".into(), detail: "PATH as is".into(), setup: Setup::None, python: None }];
+    let mut venvs = Vec::new();
+    let look = |dir: &Path, depth: usize, venvs: &mut Vec<PathBuf>| {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && is_venv(&p) {
+                venvs.push(p);
+            } else if depth == 0 && p.is_dir() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.starts_with('.') && !matches!(n.as_str(), "node_modules" | "target") {
+                    // backend/.venv and the like
+                    if let Ok(rd2) = std::fs::read_dir(&p) {
+                        for e2 in rd2.flatten() {
+                            if e2.path().is_dir() && is_venv(&e2.path()) {
+                                venvs.push(e2.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    look(root, 0, &mut venvs);
+    venvs.sort();
+    for v in venvs {
+        envs.push(PyEnv {
+            name: rel(root, &v),
+            detail: venv_version(&v),
+            setup: Setup::Before(format!("source {}", shell_quote(&v.join("bin/activate")))),
+            python: Some(v.join("bin/python")),
+        });
+    }
+    for (lock, name, prefix) in [
+        ("uv.lock", "uv", "uv run"),
+        ("poetry.lock", "Poetry", "poetry run"),
+        ("Pipfile", "Pipenv", "pipenv run"),
+    ] {
+        if root.join(lock).is_file() {
+            let venv = root.join(".venv/bin/python");
+            envs.push(PyEnv {
+                name: name.into(),
+                detail: prefix.into(),
+                setup: Setup::Prefix(prefix.into()),
+                python: venv.is_file().then_some(venv),
+            });
+        }
+    }
+    // Docker: compose services built with Python, or a lone Dockerfile.
+    for t in super::docker::detect(root) {
+        envs.push(PyEnv {
+            name: if t.compose { format!("Docker: {}", t.service) } else { "Docker: Dockerfile".into() },
+            detail: if t.compose { format!("compose · {}", t.workdir) } else { format!("image · {}", t.workdir) },
+            setup: Setup::Docker(t),
+            python: None,
+        });
+    }
+    // Conda: `source <base>/bin/activate <env>` works without `conda init`.
+    let home = dirs::home_dir().unwrap_or_default();
+    let bases = [
+        home.join("miniconda3"),
+        home.join("anaconda3"),
+        home.join("miniforge3"),
+        home.join("mambaforge"),
+        PathBuf::from("/opt/homebrew/Caskroom/miniconda/base"),
+        PathBuf::from("/opt/miniconda3"),
+        PathBuf::from("/opt/anaconda3"),
+    ];
+    for base in bases.iter().filter(|b| b.join("bin/activate").is_file()) {
+        let act = shell_quote(&base.join("bin/activate"));
+        envs.push(PyEnv {
+            name: "conda: base".into(),
+            detail: tilde(base),
+            setup: Setup::Before(format!("source {act}")),
+            python: Some(base.join("bin/python")),
+        });
+        if let Ok(rd) = std::fs::read_dir(base.join("envs")) {
+            let mut names: Vec<String> =
+                rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            for n in names {
+                envs.push(PyEnv {
+                    name: format!("conda: {n}"),
+                    detail: tilde(base),
+                    setup: Setup::Before(format!("source {act} {}", shell_quote(Path::new(&n)))),
+                    python: Some(base.join("envs").join(&n).join("bin/python")),
+                });
+            }
+        }
+    }
+    envs
+}
+
+fn quote_value(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@,=".contains(c)) {
+        v.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', "'\\''"))
+    }
+}
+
+/// The line typed into the terminal for a configuration.
+pub(super) fn command_line(c: &RunConfig, env: Option<&PyEnv>) -> String {
+    if let (true, Some(Setup::Docker(t))) = (c.python, env.map(|e| &e.setup)) {
+        return super::docker::command(t, &c.cwd, &c.env, &c.command);
+    }
+    let mut parts = vec![format!("cd {}", shell_quote(&c.cwd))];
+    let mut cmd = String::new();
+    if c.python {
+        match env.map(|e| &e.setup) {
+            Some(Setup::Before(s)) => parts.push(s.clone()),
+            Some(Setup::Prefix(p)) => {
+                cmd.push_str(p);
+                cmd.push(' ');
+            }
+            _ => {}
+        }
+    }
+    let vars: String = c.env.iter().map(|(k, v)| format!("{k}={} ", quote_value(v))).collect();
+    parts.push(format!("{vars}{cmd}{}", c.command));
+    parts.join(" && ")
+}
+
+/// Current File: how to run the file open in the editor.
+fn current_file_config(path: &Path) -> Option<RunConfig> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let q = shell_quote(Path::new(&name));
+    let (kind, command, python) = match ext.as_str() {
+        "py" => (Kind::Python, format!("python {q}"), true),
+        "js" | "mjs" | "cjs" => (Kind::Node, format!("node {q}"), false),
+        "ts" | "mts" => (Kind::Node, format!("npx tsx {q}"), false),
+        "go" => (Kind::Go, format!("go run {q}"), false),
+        "rs" => (Kind::Rust, "cargo run".into(), false),
+        "sh" | "bash" => (Kind::Shell, format!("bash {q}"), false),
+        "zsh" => (Kind::Shell, format!("zsh {q}"), false),
+        "rb" => (Kind::Shell, format!("ruby {q}"), false),
+        "lua" => (Kind::Shell, format!("lua {q}"), false),
+        _ => return None,
+    };
+    Some(RunConfig {
+        id: "current".into(),
+        name: name.clone(),
+        command,
+        cwd: path.parent()?.to_path_buf(),
+        env: Vec::new(),
+        kind,
+        python,
+        detail: "Current File".into(),
+        environment: None,
+    })
+}
+
+impl App {
+    /// The project the run menu works on.
+    fn run_root(&self) -> Option<PathBuf> {
+        self.tree.root.as_deref().map(project_root)
+    }
+
+    /// Look at the project again if it changed or `force`; keep Current File current.
+    pub(super) fn run_refresh(&mut self, force: bool) {
+        let root = self.run_root();
+        let changed = root != self.run.root;
+        if changed || force || self.run.scanned.is_none() {
+            if let Some(root) = &root {
+                let shallow = Some(root.as_path()) == dirs::home_dir().as_deref() || root == Path::new("/");
+                let (configs, envs, toml_env) = detect(root, shallow);
+                self.run.configs = configs;
+                self.run.envs = envs;
+                self.run.toml_env = toml_env;
+            } else {
+                self.run.configs.clear();
+                self.run.envs.clear();
+            }
+            if changed {
+                let saved = root.as_ref().and_then(|r| load_saved().projects.get(&r.display().to_string()).cloned());
+                let (c, e) = saved.unwrap_or_default();
+                self.run.config = c;
+                self.run.env = e;
+            }
+            self.run.root = root;
+            self.run.scanned = Some(Instant::now());
+        }
+        // Current File goes first among the detected ones.
+        self.run.configs.retain(|c| c.id != "current");
+        if let Some(c) = self.files.get(self.active_file).filter(|f| f.untitled == 0).and_then(|f| current_file_config(&f.path)) {
+            let at = self.run.configs.iter().position(|c| !c.id.starts_with("user:")).unwrap_or(self.run.configs.len());
+            self.run.configs.insert(at, c);
+        }
+        // Default selections.
+        if self.run.config.as_ref().is_none_or(|id| !self.run.configs.iter().any(|c| &c.id == id)) {
+            self.run.config = self.run.configs.iter().find(|c| c.id != "current").or(self.run.configs.first()).map(|c| c.id.clone());
+        }
+        if self.run.env.as_ref().is_none_or(|n| !self.run.envs.iter().any(|e| &e.name == n)) {
+            let want = self.run.toml_env.clone();
+            let pick = want
+                .and_then(|w| self.run.envs.iter().find(|e| e.name == w.trim_end_matches('/')))
+                .or_else(|| self.run.envs.iter().find(|e| matches!(e.setup, Setup::Before(_)) && !e.name.starts_with("conda")))
+                .or_else(|| self.run.envs.iter().find(|e| matches!(e.setup, Setup::Prefix(_))))
+                .or(self.run.envs.first());
+            self.run.env = pick.map(|e| e.name.clone());
+        }
+        // Only when the project or its environment changed (this runs on every draw).
+        let now = (self.run.root.clone(), self.run.env.clone());
+        if self.run.applied.as_ref() != Some(&now) {
+            self.run_apply_python();
+        }
+    }
+
+    /// Tell the language server which interpreter / libraries the selected
+    /// environment has (Docker: its copied libraries, copying them if needed).
+    pub(super) fn run_apply_python(&mut self) {
+        self.run.applied = Some((self.run.root.clone(), self.run.env.clone()));
+        let Some(root) = self.run.root.clone() else { return };
+        let env = self.run_env().cloned();
+        let mut v = serde_json::json!({});
+        match env.as_ref().map(|e| (&e.setup, &e.python)) {
+            Some((Setup::Docker(t), _)) => match super::docker::load_synced(t) {
+                Some(s) => {
+                    v = serde_json::json!({
+                        "pythonPath": s.shim,
+                        "analysis": {"extraPaths": s.paths, "autoSearchPaths": true, "useLibraryCodeForTypes": true}
+                    });
+                }
+                None => self.run_docker_sync(false),
+            },
+            Some((_, Some(py))) if py.exists() => v = serde_json::json!({"pythonPath": py}),
+            _ => {}
+        }
+        self.lsp.set_python(&root, v);
+    }
+
+    /// Start copying the selected Docker environment's libraries.
+    fn run_docker_sync(&mut self, force: bool) {
+        let Some(env) = self.run_env().cloned() else { return };
+        let Setup::Docker(t) = &env.setup else { return };
+        if self.run.sync.is_some() || (!force && self.run.sync_failed.contains(&env.name)) {
+            return;
+        }
+        self.toast(format!("{}: copying the container's libraries for the editor…", env.name));
+        self.run.sync = Some((env.name.clone(), super::docker::start_sync(t)));
+    }
+
+    /// A finished copy: report it and hand the libraries to the editor.
+    fn run_sync_tick(&mut self) -> Option<Instant> {
+        let (name, slot) = self.run.sync.as_ref()?;
+        let done = slot.lock().unwrap().take();
+        let Some(r) = done else { return Some(Instant::now() + Duration::from_millis(400)) };
+        let name = name.clone();
+        self.run.sync = None;
+        match r {
+            Ok(s) => {
+                let n: usize = s.paths.iter().filter_map(|p| std::fs::read_dir(p).ok()).map(|d| d.count()).sum();
+                self.toast(format!("{name}: {n} libraries ready for the editor"));
+                self.run_apply_python();
+            }
+            Err(e) => {
+                self.run.sync_failed.insert(name.clone());
+                self.toast(format!("{name}: {e}"));
+            }
+        }
+        None
+    }
+
+    fn run_save_selection(&self) {
+        let Some(root) = &self.run.root else { return };
+        let mut s = load_saved();
+        s.projects.insert(root.display().to_string(), (self.run.config.clone(), self.run.env.clone()));
+        if let Ok(text) = serde_json::to_string_pretty(&s) {
+            let _ = std::fs::create_dir_all(crate::proto::runtime_dir());
+            let _ = std::fs::write(saved_path(), text);
+        }
+    }
+
+    /// Select a configuration by id and remember it.
+    pub(super) fn run_select(&mut self, id: &str) {
+        if self.run.configs.iter().any(|c| c.id == id) {
+            self.run.config = Some(id.to_string());
+            self.run_save_selection();
+        }
+    }
+
+    pub(super) fn run_selected(&self) -> Option<&RunConfig> {
+        let id = self.run.config.as_ref()?;
+        self.run.configs.iter().find(|c| &c.id == id)
+    }
+
+    fn run_env(&self) -> Option<&PyEnv> {
+        let n = self.run.env.as_ref()?;
+        self.run.envs.iter().find(|e| &e.name == n)
+    }
+
+    /// The run tab, if it is still open.
+    fn run_tab_alive(&self) -> Option<TabId> {
+        let t = self.run.tab?;
+        self.session.as_ref()?.tabs.iter().any(|x| x.id == t && !x.exited).then_some(t)
+    }
+
+    /// Something is running in the run tab.
+    pub(super) fn run_running(&self) -> bool {
+        let Some(t) = self.run_tab_alive() else { return false };
+        let block = self.blocks.get(&t).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none());
+        let proc_ = self
+            .session
+            .as_ref()
+            .and_then(|s| s.tabs.iter().find(|x| x.id == t))
+            .and_then(|x| x.process.as_deref())
+            .is_some_and(|p| !icons::is_shell(p.trim_start_matches('-')));
+        block || proc_
+    }
+
+    /// ▶: run the selected configuration (stopping the previous run first).
+    pub(super) fn run_start(&mut self) {
+        // Look again: run.toml may have just been edited.
+        self.run_refresh(true);
+        let Some(c) = self.run_selected().cloned() else {
+            self.toast("nothing to run here: open a file or add a configuration (Run › Edit Configurations…)");
+            return;
+        };
+        let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
+        let line = command_line(&c, env);
+        if self.terminal_hidden && !self.files.is_empty() {
+            self.toggle_terminal();
+        }
+        if let Some(tab) = self.run_tab_alive() {
+            self.send(ClientMsg::SelectTab { tab });
+            self.send(ClientMsg::ScrollToBottom { tab });
+            if self.run_running() {
+                self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
+                self.run.pending = Some(Pending { line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
+            } else {
+                self.send(ClientMsg::Input { tab, data: format!("{line}\r").into_bytes() });
+            }
+        } else {
+            let known = self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
+            self.run.tab = None;
+            self.run.pending = Some(Pending { line, tab: None, known, at: Instant::now() + Duration::from_secs(10) });
+            self.send(ClientMsg::NewTab { cwd: Some(c.cwd.clone()) });
+        }
+        self.toast(format!("▶ {}", c.name));
+    }
+
+    /// ■: interrupt what runs in the run tab.
+    pub(super) fn run_stop(&mut self) {
+        match self.run_tab_alive() {
+            Some(tab) => {
+                self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
+                self.run.pending = None;
+            }
+            None => self.toast("nothing is running"),
+        }
+    }
+
+    /// A new tab showed up: if a run asked for it, it is the run tab.
+    pub(super) fn run_session_update(&mut self) {
+        let Some(p) = &mut self.run.pending else { return };
+        if p.tab.is_some() {
+            return;
+        }
+        let Some(s) = &self.session else { return };
+        if let Some(t) = s.tabs.iter().map(|t| t.id).find(|t| !p.known.contains(t)) {
+            p.tab = Some(t);
+            p.at = Instant::now() + NEW_TAB_DELAY;
+            self.run.tab = Some(t);
+        }
+    }
+
+    /// Type the waiting command when its time comes. Returns when to look again.
+    pub(super) fn run_tick(&mut self) -> Option<Instant> {
+        let sync_next = self.run_sync_tick();
+        let Some(p) = self.run.pending.as_ref() else { return sync_next };
+        if Instant::now() < p.at {
+            return Some(p.at);
+        }
+        let p = self.run.pending.take()?;
+        if let Some(tab) = p.tab {
+            self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
+        }
+        self.redraw();
+        None
+    }
+
+    /// Open the configuration / environment menu under the selector.
+    pub(super) fn run_menu(&mut self) {
+        self.run_refresh(true);
+        // Nothing to choose from: straight to the dialog ("Add Configuration…").
+        if self.run.configs.is_empty() {
+            self.run_dialog_open();
+            return;
+        }
+        let mut items: Vec<(String, MenuAction)> = Vec::new();
+        let check = |on: bool| if on { "✓ " } else { "   " };
+        items.push(("CONFIGURATION".into(), MenuAction::Header));
+        if self.run.configs.is_empty() {
+            items.push(("   (nothing found)".into(), MenuAction::Header));
+        }
+        for (i, c) in self.run.configs.iter().enumerate().take(60) {
+            let on = self.run.config.as_deref() == Some(c.id.as_str());
+            let detail = c.detail.clone();
+            items.push((format!("{}{}\t{detail}", check(on), c.name), MenuAction::Run(Pick::Config(i as u16))));
+        }
+        items.push(("PYTHON ENVIRONMENT".into(), MenuAction::Header));
+        for (i, e) in self.run.envs.iter().enumerate() {
+            let on = self.run.env.as_deref() == Some(e.name.as_str());
+            items.push((format!("{}{}\t{}", check(on), e.name, e.detail), MenuAction::Run(Pick::Env(i as u16))));
+        }
+        if matches!(self.run_env().map(|e| &e.setup), Some(Setup::Docker(_))) {
+            let state = if self.run.sync.is_some() { "copying…" } else { "for the editor" };
+            items.push((format!("   Refresh Docker Libraries\t{state}"), MenuAction::Run(Pick::DockerSync)));
+        }
+        items.push(("".into(), MenuAction::Header));
+        items.push(("   Edit Configurations…".into(), MenuAction::Run(Pick::Edit)));
+        let (x, y) = match self.run.button {
+            Some(b) => (b.x, b.y + b.h + 4.0),
+            None => {
+                let w = self.r.as_ref().map(|r| r.width as f32).unwrap_or(800.0);
+                (w / 3.0, self.titlebar_h * 2.0)
+            }
+        };
+        self.menu = Some(ContextMenu { x, y, items });
+        self.redraw();
+    }
+
+    pub(super) fn run_pick(&mut self, pick: Pick) {
+        match pick {
+            Pick::Config(i) => {
+                if let Some(c) = self.run.configs.get(i as usize) {
+                    self.run.config = Some(c.id.clone());
+                }
+                self.run_save_selection();
+            }
+            Pick::Env(i) => {
+                if let Some(e) = self.run.envs.get(i as usize) {
+                    self.run.env = Some(e.name.clone());
+                }
+                self.run_save_selection();
+            }
+            Pick::Edit => self.run_dialog_open(),
+            Pick::DlgAdd(_) | Pick::DlgEnv(_) => self.run_dialog_pick(pick),
+            Pick::DockerSync => {
+                if let Some(n) = self.run.env.clone() {
+                    self.run.sync_failed.remove(&n);
+                    self.run_docker_sync(true);
+                }
+            }
+        }
+        self.run_apply_python();
+        self.redraw();
+    }
+
+    /// Open .wicterm/run.toml, writing a starting one if there is none.
+    pub(super) fn run_edit(&mut self) {
+        self.run_refresh(false);
+        let Some(root) = self.run.root.clone() else {
+            self.toast("no project folder");
+            return;
+        };
+        let path = root.join(".wicterm/run.toml");
+        if !path.exists() {
+            let mut t = String::from(
+                "# Run configurations for this project (wicterm).\n\
+                 # They show first in the run menu of the title bar; ▶ runs the selected one\n\
+                 # in a terminal tab of its own.\n\
+                 #\n\
+                 # environment = \".venv\"   # default Python environment (name as in the menu)\n\
+                 #\n\
+                 # [[run]]\n\
+                 # name = \"API\"\n\
+                 # command = \"uvicorn app.main:app --reload --port 8000\"\n\
+                 # cwd = \"backend\"          # relative to the project root\n\
+                 # env = { DEBUG = \"1\" }\n\
+                 # python = true            # run inside the selected Python environment\n",
+            );
+            let found: Vec<&RunConfig> = self.run.configs.iter().filter(|c| c.id != "current").take(8).collect();
+            if !found.is_empty() {
+                t.push_str("\n# Found in the project:\n");
+                for c in found {
+                    let cwd = rel(&root, &c.cwd);
+                    t.push_str(&format!("#\n# [[run]]\n# name = {:?}\n# command = {:?}\n", c.name, c.command));
+                    if !cwd.is_empty() {
+                        t.push_str(&format!("# cwd = {cwd:?}\n"));
+                    }
+                }
+            }
+            let _ = std::fs::create_dir_all(root.join(".wicterm"));
+            if let Err(e) = std::fs::write(&path, t) {
+                self.toast(format!("{}: {e}", path.display()));
+                return;
+            }
+        }
+        if self.open_file(&path) {
+            self.focus_editor = true;
+        }
+        self.run.scanned = None;
+    }
+
+    /// Title bar (theme "wicterm"): [config ▾] [▶] [■], right-aligned at `right`.
+    /// Returns the x where they start.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_run_bar(
+        &mut self,
+        r: &mut Renderer,
+        l: &Layout,
+        right: f32,
+        py: f32,
+        pill_h: f32,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) -> f32 {
+        // Cheap unless the project changed: keeps Current File in step.
+        self.run_refresh(false);
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (fg, muted) = (th.sb_fg, th.sb_muted);
+        let (green, red) = (th.ansi[2], th.ansi[1]);
+        let s = l.scale;
+        let (mx, my) = self.mouse;
+        let gap = (4.0 * s).round();
+        let radius = (7.0 * s).round();
+        let ty = py + ((pill_h - ch) / 2.0).round();
+        let hover_bg = with_alpha(fg, 0.07);
+        let ic = self.icons(r);
+        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let running = self.run_running();
+        let has = self.run_selected().is_some();
+
+        // ■ stop (red while something runs).
+        let stop = Rect { x: right - pill_h, y: py, w: pill_h, h: pill_h };
+        let over = stop.contains(mx, my);
+        if over && running {
+            r.rrect(stop.x, stop.y, stop.w, stop.h, radius, hover_bg);
+        }
+        let glyph = if ic.nerd { "\u{f04d}" } else { "■" };
+        let color = if running { red } else { with_alpha(muted, 0.4) };
+        r.text(stop.x + (stop.w - icon_w) / 2.0, ty, glyph, color, false, 1);
+        hits.push((stop, Hit::Action("run_stop")));
+
+        // ▶ run (↻ rerun while running).
+        let run = Rect { x: stop.x - gap - pill_h, ..stop };
+        let over = run.contains(mx, my);
+        if over {
+            r.rrect(run.x, run.y, run.w, run.h, radius, hover_bg);
+        }
+        let glyph = match (ic.nerd, running) {
+            (true, false) => "\u{f04b}",
+            (true, true) => "\u{f01e}",
+            (false, false) => "▶",
+            (false, true) => "↻",
+        };
+        r.text(run.x + (run.w - icon_w) / 2.0, ty, glyph, if has { green } else { with_alpha(muted, 0.5) }, false, 1);
+        hits.push((run, Hit::Action("run")));
+
+        // Configuration selector.
+        let (label, kind) = match self.run_selected() {
+            Some(c) => (c.name.clone(), Some(c.kind)),
+            None => ("Add Configuration…".to_string(), None),
+        };
+        let n = label.chars().map(char_width).sum::<usize>().clamp(4, 20);
+        let w = ((n as f32 + if kind.is_some() { 6.0 } else { 4.0 }) * cw).round();
+        let sel = Rect { x: run.x - gap - w, y: py, w, h: pill_h };
+        let over = sel.contains(mx, my);
+        r.rrect(sel.x, sel.y, sel.w, sel.h, radius, if over { hover_bg } else { with_alpha(fg, 0.045) });
+        let mut tx = sel.x + cw;
+        if let Some(k) = kind {
+            let (g, gc) = ic.file(k.icon_name());
+            r.text(tx, ty, g, gc.map(parse_color).unwrap_or(muted), false, 1);
+            tx += cw * 2.2;
+        }
+        let room = ((sel.x + sel.w - tx) / cw - 2.0).max(1.0) as usize;
+        r.text(tx, ty, &label, if over || kind.is_some() { fg } else { muted }, false, room);
+        r.text(sel.x + sel.w - cw * 1.6, ty, "▾", muted, false, 1);
+        hits.push((sel, Hit::Action("run_menu")));
+        self.run.button = Some(sel);
+        sel.x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_fastapi_and_venv() {
+        let root = std::env::temp_dir().join(format!("wicterm-run-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("backend/app")).unwrap();
+        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        std::fs::write(root.join(".venv/pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.4\n").unwrap();
+        std::fs::write(root.join(".venv/bin/activate"), "").unwrap();
+        std::fs::write(root.join("backend/app/__init__.py"), "").unwrap();
+        std::fs::write(root.join("backend/app/main.py"), "from fastapi import FastAPI\n\napp: FastAPI = FastAPI(title='x')\n").unwrap();
+        std::fs::write(root.join("tool.py"), "def main(): pass\nif __name__ == \"__main__\":\n    main()\n").unwrap();
+        let (configs, envs, _) = detect(&root, false);
+        let api = configs.iter().find(|c| c.detail.starts_with("FastAPI")).expect("fastapi found");
+        assert_eq!(api.name, "app");
+        assert_eq!(api.command, "python -m uvicorn app.main:app --reload");
+        assert_eq!(api.cwd, root.join("backend"));
+        assert!(configs.iter().any(|c| c.name == "tool.py"));
+        let venv = envs.iter().find(|e| e.name == ".venv").expect("venv found");
+        assert_eq!(venv.detail, "Python 3.12.4");
+        let line = command_line(api, Some(venv));
+        assert!(line.contains("&& source ") && line.ends_with("&& python -m uvicorn app.main:app --reload"), "{line}");
+        let uv = PyEnv { name: "uv".into(), detail: String::new(), setup: Setup::Prefix("uv run".into()), python: None };
+        assert!(command_line(api, Some(&uv)).ends_with("&& uv run python -m uvicorn app.main:app --reload"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fastapi_factory() {
+        let f = "from fastapi import FastAPI\n\ndef create_app(settings: S | None = None) -> FastAPI:\n    app = FastAPI(title='x')\n    return app\n";
+        assert_eq!(web_apps(f), vec![("create_app".to_string(), "FastAPI", true)]);
+        let g = format!("{f}\napp = create_app()\n");
+        assert_eq!(web_apps(&g), vec![("app".to_string(), "FastAPI", false)]);
+        assert_eq!(web_apps("app = FastAPI()\n"), vec![("app".to_string(), "FastAPI", false)]);
+    }
+}

@@ -134,6 +134,7 @@ impl App {
         let Some(&(s, e)) = self.find.as_ref().and_then(|f| f.matches.get(i)) else { return };
         let (rows, cols) = self.editor_geom.map(|g| (g.rows, g.cols)).unwrap_or((20, 80));
         let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        ed.single();
         ed.anchor = Some(s);
         ed.cursor = e;
         ed.center_cursor(rows);

@@ -145,6 +145,8 @@ pub enum SidebarPanel {
     Git,
     /// Pull request review: branch / PR diffs with AI explanations.
     Review,
+    /// Functions, types and variables of the open file.
+    Outline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,7 +158,7 @@ pub struct SidebarConfig {
     pub width: u16,
     /// Show the bottom panel (file tree or command history) below the tab list.
     pub show_files: bool,
-    /// Which bottom panel to show: "files" or "history".
+    /// Which bottom panel to show: "files", "outline", "history", "git" or "review".
     pub panel: SidebarPanel,
     /// Show dotfiles in the file tree.
     pub show_hidden: bool,
@@ -491,6 +493,11 @@ impl Config {
             ("cmd+y", "toggle_history"),
             ("cmd+alt+g", "toggle_git"),
             ("cmd+alt+r", "toggle_review"),
+            ("cmd+alt+o", "toggle_outline"),
+            ("cmd+alt+t", "toggle_terminal"),
+            ("cmd+shift+r", "run"),
+            ("cmd+f2", "run_stop"),
+            ("ctrl+alt+r", "run_menu"),
             ("cmd+r", "history"),
             ("cmd+up", "prev_command"),
             ("cmd+down", "next_command"),
@@ -617,7 +624,7 @@ visible = true
 position = "left"      # "left" | "right"
 width = 30             # in cells
 show_files = true      # bottom panel below the tabs
-panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review)
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file)
 show_hidden = false
 tabs_fraction = 0.4
 

@@ -22,6 +22,11 @@ pub struct Piece {
     pub color: bool,
 }
 
+/// Private Use Area: where Nerd Font icons live.
+fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
 pub struct Upload {
     pub x: u32,
     pub y: u32,
@@ -236,8 +241,9 @@ impl Glyphs {
         ids
     }
 
-    /// Shape `text` with `family`; returns glyph keys and whether every glyph came from that family.
-    fn shape(&mut self, family: &str, text: &str, style: u8) -> (Vec<(cosmic_text::CacheKey, i32, i32)>, bool) {
+    /// Shape `text` with `family` at `size` px; returns glyph keys, whether
+    /// every glyph came from that family, and the advance width.
+    fn shape(&mut self, family: &str, text: &str, style: u8, size: f32) -> (Vec<(cosmic_text::CacheKey, i32, i32)>, bool, f32) {
         let mut attrs = Attrs::new().family(Family::Name(family));
         if style & STYLE_BOLD != 0 {
             attrs = attrs.weight(Weight::BOLD);
@@ -246,13 +252,15 @@ impl Glyphs {
             attrs = attrs.style(Style::Italic);
         }
         let face = &self.faces[self.cur];
-        self.buffer.set_metrics(Metrics::new(face.spec.size_px, face.line_px));
+        self.buffer.set_metrics(Metrics::new(size, face.line_px));
         self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.fs, false);
         let mut keys = Vec::new();
         let mut font_ids = Vec::new();
+        let mut advance = 0.0;
         for run in self.buffer.layout_runs() {
             for g in run.glyphs.iter() {
+                advance += g.w;
                 let phys = g.physical((0.0, 0.0), 1.0);
                 keys.push((phys.cache_key, phys.x, phys.y + (run.line_y - self.baseline) as i32));
                 font_ids.push(g.font_id);
@@ -260,23 +268,40 @@ impl Glyphs {
         }
         let ids = self.ids_of(family);
         let native = !keys.is_empty() && font_ids.iter().all(|id| ids.contains(id));
-        (keys, native)
+        (keys, native, advance)
     }
 
     fn rasterize(&mut self, text: &str, style: u8) -> Vec<Piece> {
         let family = self.faces[self.cur].spec.family.clone();
-        let (mut keys, native) = self.shape(&family, text, style);
+        let size = self.faces[self.cur].spec.size_px;
+        let (mut keys, native, mut advance) = self.shape(&family, text, style, size);
+        let mut from = family;
         if !native && !text.trim().is_empty() {
             for fb in self.fallbacks.clone() {
-                let (k, ok) = self.shape(&fb, text, style);
+                let (k, ok, adv) = self.shape(&fb, text, style, size);
                 if ok {
-                    keys = k;
+                    (keys, advance, from) = (k, adv, fb);
                     break;
                 }
             }
         }
+        // A glyph from another font can be wider than this font's cells (⌘,
+        // ●, ✓ in a narrow font like Ubuntu Mono): draw it smaller, centred,
+        // so it does not run into the next character. Nerd Font icons keep
+        // their size (the sidebar leaves room for them).
+        let mut shift = 0;
+        if !native && !text.chars().any(is_private_use) {
+            let cells = text.chars().map(super::render::char_width).sum::<usize>().max(1) as f32;
+            let room = cells * self.cell_w;
+            if advance > room + 0.5 {
+                let (k, _, adv) = self.shape(&from, text, style, size * room / advance);
+                keys = k;
+                shift = ((room - adv) / 2.0).round().max(0.0) as i32;
+            }
+        }
         let mut pieces = Vec::new();
         for (key, gx, gy) in keys {
+            let gx = gx + shift;
             let Some(img) = self.swash.get_image_uncached(&mut self.fs, key) else { continue };
             let (w, h) = (img.placement.width, img.placement.height);
             if w == 0 || h == 0 {
@@ -350,6 +375,24 @@ mod tests {
         assert!(!p.is_empty());
         let e = g.get_char('\u{1f680}', 0);
         eprintln!("emoji={e:?}");
+    }
+
+    #[test]
+    fn fallback_symbols_fit_their_cell() {
+        // Narrow font without ⌘ ● ✓…: their fallback glyphs used to overlap the next cell.
+        let family = ["UbuntuMono Nerd Font Mono", "Menlo"]
+            .into_iter()
+            .find(|f| FontSystem::new().db().faces().any(|x| x.families.iter().any(|(n, _)| n == f)))
+            .unwrap();
+        let spec = FaceSpec { family: family.into(), size_px: 28.0, line_height: 1.25 };
+        let mut g = Glyphs::new(&[spec], &[]);
+        for c in ['⌘', '⏺', '✻', '↑', '●', '⇧', '⌥', '✓', 'M'] {
+            let p = g.get_char(c, 0);
+            assert!(!p.is_empty(), "{c:?} not drawn");
+            let left = p.iter().map(|p| p.dx).fold(f32::MAX, f32::min);
+            let right = p.iter().map(|p| p.dx + p.w).fold(0.0f32, f32::max);
+            assert!(left >= -1.0 && right <= g.cell_w + 1.0, "{c:?} spans {left}..{right}, cell {}", g.cell_w);
+        }
     }
 
     #[test]

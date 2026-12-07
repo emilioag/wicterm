@@ -58,6 +58,8 @@ struct EditorState {
     active: usize,
     split: f32,
     focus_editor: bool,
+    #[serde(default)]
+    terminal_hidden: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -461,7 +463,13 @@ impl App {
             .get(self.active_file)
             .and_then(|a| files.iter().position(|f| f.path == a.path))
             .unwrap_or(0);
-        let st = EditorState { files, active, split: self.split, focus_editor: self.focus_editor };
+        let st = EditorState {
+            files,
+            active,
+            split: self.split,
+            focus_editor: self.focus_editor,
+            terminal_hidden: self.terminal_hidden,
+        };
         serde_json::to_string_pretty(&st).unwrap_or_default()
     }
 
@@ -493,6 +501,7 @@ impl App {
         if st.split > 0.0 {
             self.split = st.split.clamp(0.15, 0.9);
         }
+        self.terminal_hidden = st.terminal_hidden;
         let mut active = None;
         for (k, f) in st.files.iter().enumerate() {
             if !f.path.is_file() || !self.open_file(&f.path) {
@@ -539,6 +548,7 @@ impl App {
         if self.open_file(&path) {
             let rows = self.editor_geom.map(|g| g.rows).unwrap_or(20);
             let ed = &mut self.files[self.active_file];
+            ed.single();
             ed.set_cursor(c, false);
             ed.center_cursor(rows);
         }
@@ -559,6 +569,7 @@ impl App {
         let rows = self.editor_geom.map(|g| g.rows).unwrap_or(20);
         let ed = &mut self.files[self.active_file];
         let c = char_from_lsp(ed, pos, utf8);
+        ed.single();
         ed.set_cursor(c, false);
         ed.center_cursor(rows);
         let cols = self.editor_geom.map(|g| g.cols).unwrap_or(80);
@@ -879,6 +890,7 @@ impl App {
                 }
                 self.redraw();
             }
+            LspEvent::Symbols { id, path, syms, utf8 } => self.on_outline_symbols(id, path, syms, utf8),
             LspEvent::Status(msg) => {
                 let mut msg = msg;
                 if msg.contains("Unknown binary 'rust-analyzer'") {
@@ -953,7 +965,7 @@ impl App {
 
     pub(super) fn editor_insert(&mut self, text: &str) {
         if let Some(ed) = self.active_editor() {
-            ed.insert(text);
+            ed.insert_all(text);
         }
         let typed = if text.chars().count() == 1 { text.chars().next() } else { None };
         self.after_edit(typed);
@@ -961,6 +973,18 @@ impl App {
     }
 
     // -------------------------------------------------------------- mouse
+
+    /// (line, display column) under the mouse; the column may lie past the line's end.
+    pub(super) fn editor_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let g = self.editor_geom?;
+        let r = self.r.as_ref()?;
+        let (cw, ch) = r.cell(crate::config::FontArea::Editor);
+        let ed = self.files.get(self.active_file)?;
+        let last = ed.rope.len_lines().saturating_sub(1);
+        let line = (ed.scroll_y as isize + ((y - g.text.y) / ch).floor() as isize).clamp(0, last as isize) as usize;
+        let dcol = (ed.scroll_x as f32 + ((x - g.x0) / cw).round()).max(0.0) as usize;
+        Some((line, dcol))
+    }
 
     pub(super) fn editor_char_at(&self, x: f32, y: f32) -> Option<usize> {
         let g = self.editor_geom?;
@@ -986,6 +1010,21 @@ impl App {
         };
         self.editor_click = Some((Instant::now(), c, count));
         self.hover = None;
+        self.editor_block = None;
+        // ⌥-click / ⌥-drag: column selection, one cursor per line.
+        if self.mods.alt_key() && !self.mods.super_key() {
+            let cell = self.editor_cell_at(x, y);
+            if let (Some(cell), Some(ed)) = (cell, self.active_editor()) {
+                ed.block_select(cell, cell);
+                self.editor_block = Some(cell);
+                self.editor_selecting = true;
+            }
+            self.redraw();
+            return;
+        }
+        if let Some(ed) = self.active_editor() {
+            ed.single();
+        }
         if self.mods.super_key() {
             if let Some(ed) = self.active_editor() {
                 ed.set_cursor(c, false);
@@ -1016,6 +1055,15 @@ impl App {
     }
 
     pub(super) fn editor_drag(&mut self, x: f32, y: f32) {
+        if let Some(from) = self.editor_block {
+            let to = self.editor_cell_at(x, y);
+            if let (Some(to), Some(ed)) = (to, self.active_editor()) {
+                ed.block_select(from, to);
+            }
+            self.keep_cursor_visible();
+            self.redraw();
+            return;
+        }
         let Some(c) = self.editor_char_at(x, y) else { return };
         if let Some(ed) = self.active_editor() {
             ed.set_cursor(c, true);
@@ -1129,6 +1177,8 @@ impl App {
         let ed = self.files.get_mut(self.active_file).unwrap();
         let (cur_line, cur_col) = ed.line_col(ed.cursor);
         let sel = ed.selection();
+        let ranges = ed.ranges();
+        let carets: Vec<usize> = ed.sels().iter().map(|s| s.cursor).collect();
         let default_fg = ed.hl.foreground().unwrap_or(fg);
         let sel_color = th.selection;
         let line_hl = mix(bg, fg, 0.045);
@@ -1160,8 +1210,8 @@ impl App {
             }
             let ls = ed.line_start(line);
             let len = ed.line_len(line);
-            // Selection.
-            if let Some((s, e)) = sel {
+            // Selections (one per cursor).
+            for &(s, e) in &ranges {
                 let le = ls + len;
                 if s <= le && e > ls || (s <= ls && e > ls) {
                     let a = s.max(ls) - ls;
@@ -1248,11 +1298,15 @@ impl App {
                 r.rect_top(x0 + da * cw, y + ch - (2.0 * l.scale).round(), (db - da).max(1.0) * cw, (1.5 * l.scale).round().max(1.0), c);
             }
         }
-        // Cursor.
-        if !reviewing && cur_line >= ed.scroll_y && cur_line < ed.scroll_y + rows {
-            let dc = ed.display_col(cur_line, cur_col) as f32 - ed.scroll_x as f32;
+        // Cursors.
+        for &caret in carets.iter().filter(|_| !reviewing) {
+            let (line, col) = ed.line_col(caret);
+            if line < ed.scroll_y || line >= ed.scroll_y + rows {
+                continue;
+            }
+            let dc = ed.display_col(line, col) as f32 - ed.scroll_x as f32;
             if dc >= 0.0 && (dc as usize) <= cols {
-                let y = text.y + (cur_line - ed.scroll_y) as f32 * ch;
+                let y = text.y + (line - ed.scroll_y) as f32 * ch;
                 let c = if focused { th.cursor } else { with_alpha(muted, 0.6) };
                 r.rect_top(x0 + dc * cw, y, (2.0 * l.scale).round(), ch, c);
             }
@@ -1268,12 +1322,15 @@ impl App {
             .filter(|d| d.line <= cur_line && d.end_line >= cur_line)
             .min_by_key(|d| d.severity)
             .map(|d| (d.severity, d.message.lines().next().unwrap_or("").to_string()));
-        let pos = format!("Ln {}, Col {}", cur_line + 1, ed.display_col(cur_line, cur_col) + 1);
+        let mut pos = format!("Ln {}, Col {}", cur_line + 1, ed.display_col(cur_line, cur_col) + 1);
+        if carets.len() > 1 {
+            pos = format!("{} cursors · {pos}", carets.len());
+        }
         let server = self.lsp.server_name(&path);
         let alive = server.is_some();
         let mut fx = footer.x + cw;
         let total = (footer.w / cw) as usize;
-        let used = r.text(fx, fy, &pos, muted, false, 20);
+        let used = r.text(fx, fy, &pos, muted, false, 36);
         fx += (used + 3) as f32 * cw;
         let used = r.text(fx, fy, &lang, muted, false, 20);
         fx += (used + 3) as f32 * cw;
@@ -1288,7 +1345,23 @@ impl App {
             let room = total.saturating_sub(((fx - footer.x) / cw) as usize + 1);
             r.text(fx, fy, &m, c, false, room);
         }
-        // Divider to the terminal (drag to resize).
+        if l.term_hidden {
+            // Terminal hidden: a bar that brings it back.
+            let hover = div.contains(mx, my);
+            r.rect(div.x, div.y, div.w, div.h, if hover { mix(sb_bg, fg, 0.08) } else { sb_bg });
+            r.rect(div.x, div.y, div.w, l.scale.max(1.0), mix(sb_bg, fg, 0.15));
+            let ty = div.y + ((div.h - ch) / 2.0).round();
+            let label = "▸ Terminal";
+            let c = if hover { fg } else { muted };
+            let used = r.text(div.x + cw, ty, label, c, false, 20);
+            let key = self.shortcut_for("toggle_terminal");
+            if !key.is_empty() {
+                r.text(div.x + (used as f32 + 2.0) * cw, ty, &key, with_alpha(muted, 0.7), false, 16);
+            }
+            self.hits.push((div, Hit::Divider));
+            return;
+        }
+        // Divider to the terminal (drag to resize, double-click to hide it).
         let hover = div.contains(mx, my) || self.split_drag;
         r.rect(div.x, div.y, div.w, div.h, sb_bg);
         let lc = if hover { accent } else { mix(sb_bg, fg, 0.15) };
