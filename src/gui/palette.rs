@@ -24,6 +24,17 @@ pub struct Entry {
     pub cmd: Cmd,
 }
 
+/// Every action a key binding can run (palette commands and default bindings).
+pub fn action_names() -> Vec<String> {
+    let mut v: Vec<String> = COMMANDS.iter().map(|(_, a)| a.to_string()).collect();
+    v.extend(crate::config::Config::default().bindings().into_values());
+    v.extend((1..=9).map(|n| format!("select_tab_{n}")));
+    v.push("none".into());
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// (label, command) for every command in the palette.
 const COMMANDS: &[(&str, &str)] = &[
     ("Preferences: Open Settings (config.toml)", "open_config"),

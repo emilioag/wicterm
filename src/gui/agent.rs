@@ -290,7 +290,7 @@ impl App {
         } else if let Some(i) = self.files.iter().position(|f| f.path == path) {
             self.active_file = i;
         } else {
-            let theme = highlight::theme(&self.cfg.editor.theme);
+            let theme = highlight::theme(&self.cfg.syntax_theme());
             let mut ed = Editor::new_untitled(1, self.cfg.editor.tab_width.clamp(1, 16), theme);
             ed.set_path(&path);
             let was_empty = self.files.is_empty();

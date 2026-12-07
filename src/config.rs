@@ -24,9 +24,36 @@ pub struct Config {
     pub colors: ColorsConfig,
     pub updates: UpdatesConfig,
     pub ai: AiConfig,
+    pub icons: IconsConfig,
     /// Map of key chord ("cmd+t", "cmd+shift+]") to action name.
     /// Entries here are merged over the default bindings; use "none" to unbind.
     pub keybindings: HashMap<String, String>,
+}
+
+/// Which icons to draw (sidebar, file tree, tabs, title bar…).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IconSet {
+    /// Devicons if a Nerd Font is installed, else Unicode.
+    #[default]
+    Auto,
+    /// Nerd Font: devicons and Font Awesome (language logos, filled).
+    Devicons,
+    /// Nerd Font: Material Design icons (as the Material Icon Theme).
+    Material,
+    /// Nerd Font: VS Code's Seti file icons and Codicons (outlined).
+    Vscode,
+    /// Nerd Font: wicterm's own, Material outline (rounded line icons, files
+    /// drawn as a page with a symbol) with Material's language logos.
+    Wicterm,
+    /// Plain Unicode symbols, no Nerd Font needed.
+    Unicode,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconsConfig {
+    pub set: IconSet,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +205,10 @@ pub struct SidebarConfig {
     pub panels: Vec<SidebarPanel>,
     /// Show dotfiles in the file tree.
     pub show_hidden: bool,
+    /// Size of the file and folder icons in the file tree, relative to its font.
+    pub file_icon_scale: f32,
+    /// Size of the panel buttons' icons (files, outline, git…), relative to the sidebar font.
+    pub panel_icon_scale: f32,
     /// Fraction of the sidebar height given to the tab list when the file tree is shown.
     pub tabs_fraction: f32,
 }
@@ -210,8 +241,8 @@ pub struct EditorConfig {
     pub tab_width: usize,
     /// Fraction of the height the editor takes when files are open (rest: terminal).
     pub split: f32,
-    /// Syntax theme (syntect built-ins: base16-ocean.dark, base16-eighties.dark,
-    /// base16-mocha.dark, Solarized (dark), InspiredGitHub, …).
+    /// Syntax theme: "auto" (the colour scheme's) or a theme by name
+    /// (base16-ocean.dark, Monokai Extended, Dracula, Nord, Solarized (dark)…).
     pub theme: String,
     /// Use language servers (LSP) for completion and diagnostics.
     pub lsp: bool,
@@ -228,7 +259,7 @@ impl Default for EditorConfig {
         Self {
             tab_width: 4,
             split: 0.6,
-            theme: "base16-ocean.dark".into(),
+            theme: "auto".into(),
             lsp: true,
             servers: HashMap::new(),
             word_completion: true,
@@ -240,6 +271,8 @@ impl Default for EditorConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColorsConfig {
+    /// Colour scheme the colours start from ("auto": the window theme's).
+    pub scheme: String,
     pub foreground: String,
     pub background: String,
     pub cursor: String,
@@ -304,6 +337,7 @@ impl Default for Config {
             colors: ColorsConfig::default(),
             updates: UpdatesConfig::default(),
             ai: AiConfig::default(),
+            icons: IconsConfig::default(),
             keybindings: HashMap::new(),
         }
     }
@@ -348,6 +382,8 @@ impl Default for SidebarConfig {
             panel: SidebarPanel::Files,
             panels: SidebarPanel::DEFAULT_ORDER.to_vec(),
             show_hidden: false,
+            file_icon_scale: 1.6,
+            panel_icon_scale: 1.6,
             tabs_fraction: 0.4,
         }
     }
@@ -384,6 +420,7 @@ impl ColorsConfig {
     fn graphite() -> Self {
         let s = |v: &[&str; 8]| v.map(String::from);
         Self {
+            scheme: "auto".into(),
             foreground: "#e4e4e7".into(),
             background: "#111112".into(),
             cursor: "#e4e4e7".into(),
@@ -402,6 +439,7 @@ impl ColorsConfig {
     fn classic() -> Self {
         let s = |v: &[&str; 8]| v.map(String::from);
         Self {
+            scheme: "auto".into(),
             foreground: "#d4d7e0".into(),
             background: "#16181d".into(),
             cursor: "#f2c66d".into(),
@@ -418,6 +456,17 @@ impl ColorsConfig {
 }
 
 impl Config {
+    /// The editor's syntax theme: [editor] theme, or the colour scheme's when
+    /// it is "auto" (or still the old default while a scheme is chosen).
+    pub fn syntax_theme(&self) -> String {
+        let scheme = self.colors.scheme.as_str();
+        match self.editor.theme.as_str() {
+            "auto" => crate::schemes::syntax_theme(scheme).to_string(),
+            "base16-ocean.dark" if scheme != "auto" => crate::schemes::syntax_theme(scheme).to_string(),
+            t => t.to_string(),
+        }
+    }
+
     pub fn path() -> PathBuf {
         if let Ok(p) = std::env::var("WICTERM_CONFIG") {
             return PathBuf::from(p);
@@ -466,11 +515,21 @@ impl Config {
         let mut cfg: Config = toml::from_str(text)?;
         let doc: toml::Table = toml::from_str(text)?;
         let theme = cfg.window.theme;
-        let mut colors = toml::Table::try_from(ColorsConfig::for_theme(theme))?;
+        let user = doc.get("colors").and_then(|v| v.as_table());
+        let scheme = user.and_then(|u| u.get("scheme")).and_then(|v| v.as_str()).unwrap_or("auto");
+        let base = match scheme {
+            "auto" => ColorsConfig::for_theme(theme),
+            s => crate::schemes::colors(s).ok_or_else(|| {
+                anyhow::anyhow!("unknown colour scheme \"{s}\" (auto, {})", crate::schemes::names().join(", "))
+            })?,
+        };
+        let mut colors = toml::Table::try_from(base)?;
         let classic = toml::Table::try_from(ColorsConfig::classic())?;
-        if let Some(user) = doc.get("colors").and_then(|v| v.as_table()) {
+        if let Some(user) = user {
             for (k, v) in user {
-                if theme != ThemeName::Classic && classic.get(k) == Some(v) {
+                // Classic values copied from an old example do not pin the old
+                // look (nor hide a scheme chosen later).
+                if classic.get(k) == Some(v) && (scheme != "auto" || theme != ThemeName::Classic) {
                     continue;
                 }
                 colors.insert(k.clone(), v.clone());
@@ -606,6 +665,164 @@ pub fn parse_color(s: &str) -> [f32; 4] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }
 
+/// A setting the config file accepts, for completion in the editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownKey {
+    /// "sidebar", "font.terminal"…
+    pub section: String,
+    pub key: String,
+    /// Default value as written in TOML.
+    pub value: String,
+    /// What it does (the example's comment), may be empty.
+    pub doc: String,
+    /// Values it takes, as written in TOML (`"auto"`, `true`…), if known.
+    pub values: Vec<String>,
+}
+
+/// A config section and what it is for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownSection {
+    pub name: String,
+    pub doc: String,
+}
+
+fn is_key(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// "[a.b]  # doc" → ("a.b", "doc").
+fn section_header(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix('[')?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let (name, after) = rest.split_once(']')?;
+    let name = name.trim();
+    if !name.split('.').all(is_key) {
+        return None;
+    }
+    let doc = after.trim().strip_prefix('#').map(|d| d.trim().to_string()).unwrap_or_default();
+    Some((name.to_string(), doc))
+}
+
+/// Split `value  # comment` at the first `#` outside quotes.
+fn split_comment(s: &str) -> (&str, &str) {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '#') => return (s[..i].trim(), s[i + 1..].trim()),
+            _ => {}
+        }
+    }
+    (s.trim(), "")
+}
+
+/// Values a setting takes: true/false for a boolean; for a string, the
+/// default and the quoted words of its comment (`"left" | "right"`).
+fn values_of(value: &str, doc: &str) -> Vec<String> {
+    if value == "true" || value == "false" {
+        return vec!["true".into(), "false".into()];
+    }
+    // A number, an array…: its default.
+    if !value.starts_with('"') {
+        return if value.is_empty() { Vec::new() } else { vec![value.to_string()] };
+    }
+    let mut out = vec![value.to_string()];
+    // Odd pieces of a split at quotes are the quoted words.
+    for q in doc.split('"').skip(1).step_by(2).filter(|q| !q.is_empty()) {
+        let v = format!("\"{q}\"");
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn toml_value(v: &toml::Value) -> String {
+    match v {
+        // Defaults are f32: print them as such (1.6, not 1.600000023841858).
+        toml::Value::Float(f) => {
+            let s = format!("{}", *f as f32);
+            if s.contains('.') || s.contains('e') { s } else { format!("{s}.0") }
+        }
+        toml::Value::Array(a) => format!("[{}]", a.iter().map(toml_value).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+/// Every section and setting of the config file: those of the commented
+/// example (with its comments as docs, commented-out ones included), then
+/// any other field the defaults have. Key bindings are free-form: not listed.
+pub fn known_settings() -> (Vec<KnownSection>, Vec<KnownKey>) {
+    let mut sections: Vec<KnownSection> = Vec::new();
+    let mut keys: Vec<KnownKey> = Vec::new();
+    let mut section = String::new();
+    let mut doc_above: Vec<String> = Vec::new();
+    for raw in EXAMPLE.lines() {
+        let line = raw.trim();
+        let commented = line.strip_prefix('#').map(str::trim);
+        let body = commented.unwrap_or(line);
+        if let Some((name, doc)) = section_header(body) {
+            section = name.clone();
+            if !sections.iter().any(|s| s.name == name) {
+                sections.push(KnownSection { name, doc });
+            }
+            doc_above.clear();
+            continue;
+        }
+        if let Some((k, v)) = body.split_once('=')
+            && is_key(k.trim())
+            && !section.is_empty()
+            && section != "keybindings"
+        {
+            let (value, comment) = split_comment(v);
+            let doc = if comment.is_empty() { doc_above.join(" ") } else { comment.to_string() };
+            let key = k.trim().to_string();
+            if !keys.iter().any(|x| x.section == section && x.key == key) {
+                let values = values_of(value, &doc);
+                keys.push(KnownKey { section: section.clone(), key, value: value.to_string(), doc, values });
+            }
+            doc_above.clear();
+            continue;
+        }
+        match commented {
+            Some(c) if !c.is_empty() => doc_above.push(c.to_string()),
+            _ => doc_above.clear(),
+        }
+    }
+    // Fields the example does not mention.
+    fn walk(t: &toml::Table, path: &str, sections: &mut Vec<KnownSection>, keys: &mut Vec<KnownKey>) {
+        for (k, v) in t {
+            if path.is_empty() && k == "keybindings" {
+                continue;
+            }
+            let full = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+            match v {
+                toml::Value::Table(sub) => {
+                    if !sections.iter().any(|s| s.name == full) {
+                        sections.push(KnownSection { name: full.clone(), doc: String::new() });
+                    }
+                    walk(sub, &full, sections, keys);
+                }
+                _ if path.is_empty() => {}
+                _ => {
+                    if !keys.iter().any(|x| x.section == path && &x.key == k) {
+                        let value = toml_value(v);
+                        let values = values_of(&value, "");
+                        keys.push(KnownKey { section: path.to_string(), key: k.clone(), value, doc: String::new(), values });
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(t) = toml::Table::try_from(Config::default()) {
+        walk(&t, "", &mut sections, &mut keys);
+    }
+    (sections, keys)
+}
+
 /// The commented example written by `wicterm config --init`.
 pub const EXAMPLE: &str = r##"# wicterm configuration
 # Location: ~/.config/wicterm/config.toml (or $WICTERM_CONFIG)
@@ -652,6 +869,8 @@ panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its
 # Panel buttons and their order; leave one out to hide its button.
 panels = ["files", "outline", "usages", "history", "git", "review"]
 show_hidden = false
+file_icon_scale = 1.6  # size of the file tree icons, relative to its font
+panel_icon_scale = 1.6 # size of the panel buttons' icons, relative to the sidebar font
 tabs_fraction = 0.4
 
 [shell]
@@ -669,7 +888,7 @@ block_spacing = 0.8    # space around the line between commands, in lines (0 = n
 [editor]               # files opened from the sidebar, in tabs above the terminal
 tab_width = 4
 split = 0.6            # editor height fraction (drag the divider to change it)
-theme = "base16-ocean.dark"   # also: base16-eighties.dark, base16-mocha.dark, "Solarized (dark)"
+theme = "auto"         # "auto" (follows [colors] scheme) or a syntax theme: "base16-ocean.dark", "Monokai Extended", "Dracula", "Nord", "gruvbox-dark", "TwoDark", "Solarized (dark)"…
 lsp = true             # completion + diagnostics from language servers on your PATH
 word_completion = true # fall back to words from open files
 files_per_session = true # each session has its own open files (false: shared by all)
@@ -687,7 +906,11 @@ agent = "auto"         # "auto" (first found: claude, codex, gemini, opencode), 
 command = ""           # or your own command: prompt on stdin, answer on stdout ("ollama run llama3.2")
 language = "auto"      # language of the explanations ("auto" = the system's)
 
+[icons]                # one set everywhere: file tree, tabs, panels, title bar
+set = "auto"           # "auto" (devicons with a Nerd Font, else unicode) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
+
 [colors]               # overrides the theme's colours; uncomment what you want to change
+scheme = "auto"        # "auto" (the window theme's) | "catppuccin-mocha" | "catppuccin-macchiato" | "catppuccin-frappe" | "catppuccin-latte" | "monokai" | "dracula" | "nord" | "gruvbox-dark" | "tokyo-night" | "one-dark" | "solarized-dark" | "rose-pine"
 # foreground = "#e4e4e7"
 # background = "#111112"
 # cursor = "#e4e4e7"
@@ -732,6 +955,50 @@ mod tests {
         // ...and the example itself parses to the default look.
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.colors.background, "#111112");
+    }
+
+    #[test]
+    fn known_settings_by_section() {
+        let (sections, keys) = known_settings();
+        let get = |sec: &str, k: &str| keys.iter().find(|x| x.section == sec && x.key == k).cloned();
+        let f = get("sidebar", "file_icon_scale").unwrap();
+        assert_eq!(f.value, "1.6");
+        assert!(f.doc.contains("file tree icons"), "{f:?}");
+        assert!(get("editor", "file_icon_scale").is_none());
+        // Commented-out ones in the example, and fields it does not mention.
+        assert!(get("font.terminal", "family").is_some());
+        assert!(get("shell", "program").is_some());
+        assert!(get("sidebar", "panels").is_some());
+        assert!(keys.iter().all(|k| k.section != "keybindings" && !k.value.contains("00000")));
+        assert!(sections.iter().any(|s| s.name == "font.files"));
+        let set = get("icons", "set").unwrap();
+        assert_eq!(set.values, ["\"auto\"", "\"wicterm\"", "\"devicons\"", "\"material\"", "\"vscode\"", "\"unicode\""]);
+        assert_eq!(get("sidebar", "visible").unwrap().values, ["true", "false"]);
+        assert_eq!(get("sidebar", "position").unwrap().values, ["\"left\"", "\"right\""]);
+        assert!(get("sidebar", "panel").unwrap().values.contains(&"\"usages\"".to_string()));
+        assert_eq!(get("sidebar", "width").unwrap().values, ["30"]);
+        assert!(sections.iter().any(|s| s.name == "editor" && s.doc.contains("files opened")));
+    }
+
+    #[test]
+    fn colour_schemes() {
+        let c = Config::parse("[colors]\nscheme = \"catppuccin-mocha\"\n").unwrap();
+        assert_eq!((c.colors.background.as_str(), c.colors.accent.as_str()), ("#1e1e2e", "#cba6f7"));
+        assert_eq!(c.syntax_theme(), "catppuccin-mocha");
+        // A colour set by hand still wins over the scheme.
+        let c = Config::parse("[colors]\nscheme = \"dracula\"\naccent = \"#ff0000\"\n").unwrap();
+        assert_eq!((c.colors.background.as_str(), c.colors.accent.as_str()), ("#282a36", "#ff0000"));
+        assert_eq!(c.syntax_theme(), "Dracula");
+        // The old default editor theme follows the scheme; another one is kept.
+        let c = Config::parse("[editor]\ntheme = \"base16-ocean.dark\"\n[colors]\nscheme = \"nord\"\n").unwrap();
+        assert_eq!(c.syntax_theme(), "Nord");
+        let c = Config::parse("[editor]\ntheme = \"zenburn\"\n[colors]\nscheme = \"nord\"\n").unwrap();
+        assert_eq!(c.syntax_theme(), "zenburn");
+        assert_eq!(Config::parse("").unwrap().syntax_theme(), "base16-ocean.dark");
+        assert!(Config::parse("[colors]\nscheme = \"nope\"\n").is_err());
+        // An old config with the classic colours written out still gets the scheme.
+        let c = Config::parse("[window]\ntheme = \"classic\"\n[colors]\nscheme = \"monokai\"\nbackground = \"#16181d\"\n").unwrap();
+        assert_eq!(c.colors.background, "#272822");
     }
 
     #[test]

@@ -19,6 +19,11 @@ enum Agent {
 
 const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Opencode];
 
+/// Names `[ai] agent` accepts for a specific agent.
+pub fn names() -> Vec<&'static str> {
+    ALL.iter().map(|a| a.binary()).collect()
+}
+
 impl Agent {
     fn parse(s: &str) -> Option<Agent> {
         Some(match s.to_lowercase().as_str() {

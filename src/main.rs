@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod schemes;
 mod daemon;
 mod gui;
 mod mcp;

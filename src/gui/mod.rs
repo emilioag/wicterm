@@ -22,6 +22,7 @@ mod textfield;
 mod outline;
 mod gotodef;
 mod usages;
+mod configcomplete;
 mod run;
 mod docker;
 mod rundialog;
@@ -762,7 +763,7 @@ impl App {
                 if icon_changed {
                     self.apply_icon();
                 }
-                let syn_theme = highlight::theme(&self.cfg.editor.theme);
+                let syn_theme = highlight::theme(&self.cfg.syntax_theme());
                 for f in self.files.iter_mut().chain(self.editor_stash.values_mut().flat_map(|s| s.files.iter_mut())) {
                     f.hl.set_theme(syn_theme);
                 }
@@ -2098,8 +2099,8 @@ impl App {
         let ty = py + ((pill_h - ch) / 2.0).round();
         let gap = (4.0 * s).round();
         let hover_bg = with_alpha(fg, 0.07);
-        let active_bg = mix(bar_bg, [1.0, 1.0, 1.0, 1.0], 0.11);
-        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let active_bg = mix(bar_bg, fg, 0.11);
+        let icon_w = if ic.nerd() { cw * 1.5 } else { cw };
         let mut hits = Vec::new();
         // A square icon button; returns its rect.
         let button = |r: &mut Renderer, x: f32, glyph: &str, hit: Hit, hits: &mut Vec<(Rect, Hit)>| {
@@ -2249,7 +2250,7 @@ impl App {
         let tw = sb.w - 2.0 * inset;
         let text_y = |ry: f32| ry + ((row_h - ch) / 2.0).round();
         let hover_bg = with_alpha(mix(sb_bg, sb_fg, 0.5), 0.10);
-        let active_bg = mix(sb_bg, [1.0, 1.0, 1.0, 1.0], 0.13);
+        let active_bg = mix(sb_bg, sb_fg, 0.13);
 
         // Sessions in creation order; the attached one uses its live state.
         let mut groups = self.sessions_cache.clone();
@@ -2593,7 +2594,7 @@ impl App {
         // Clicks anywhere else close the menu.
         self.hits.push((Rect { x: 0.0, y: 0.0, w: r.width as f32, h: r.height as f32 }, Hit::MenuDismiss));
         r.shadow(x, y + 2.0 * l.scale, w, h, radius, 8.0 * l.scale, [0.0, 0.0, 0.0, 0.45]);
-        let bg = mix(th.sb_bg, [1.0, 1.0, 1.0, 1.0], 0.07);
+        let bg = mix(th.sb_bg, th.sb_fg, 0.07);
         r.rrect(x, y, w, h, radius, mix(th.sb_bg, th.sb_fg, 0.18));
         r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, bg);
         let red = th.ansi[1];
@@ -2635,7 +2636,7 @@ impl App {
     }
 
     fn icons(&self, r: &Renderer) -> icons::Icons {
-        icons::Icons { nerd: r.glyphs.has_nerd_font() }
+        icons::Icons::new(self.cfg.icons.set, r.glyphs.has_nerd_font())
     }
 
     fn draw_panel_bar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32, h: f32) {
@@ -2677,7 +2678,7 @@ impl App {
         let n = buttons.len() as f32 + 1.0;
         let bw = ((sb.w - 2.0 * cw - (n - 1.0) * cw * 0.5) / n).min(cw * 4.0).max(cw * 2.0).floor();
         // Nerd Font icons are ~1.5 cells wide.
-        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let scale = self.cfg.sidebar.panel_icon_scale.clamp(0.5, 2.5);
         let ty = y + ((h - ch) / 2.0).round();
         let mut x = sb.x + cw;
         for (icon, hit) in buttons {
@@ -2690,7 +2691,7 @@ impl App {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, sb_active, 0.6));
             }
             let color = if active { accent } else if rect.contains(mx, my) { sb_fg } else { muted };
-            r.text(x + (bw - icon_w) / 2.0, ty, icon, color, false, 1);
+            r.icon(x, ty, bw, icon, color, scale);
             self.hits.push((rect, hit));
             x += bw + cw * 0.5;
         }
@@ -2713,7 +2714,7 @@ impl App {
         if hover {
             r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, sb_active, 0.6));
         }
-        r.text(rect.x + (bw - icon_w) / 2.0, ty, ic.settings(), if hover { sb_fg } else { muted }, false, 1);
+        r.icon(rect.x, ty, bw, ic.settings(), if hover { sb_fg } else { muted }, scale);
         self.hits.push((rect, Hit::Settings));
     }
 
@@ -2768,6 +2769,10 @@ impl App {
             if rect.contains(mx, my) {
                 r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, ch, mix(sb_bg, sb_active, 0.6));
             }
+            // Icons sit between the chevron and the name, bigger than the text.
+            let icon_scale = self.cfg.sidebar.file_icon_scale.clamp(0.5, 2.5);
+            let icon_w = 2.25 * cw;
+            let icon_x = |x: f32| x + 1.5 * cw;
             // Children are tabbed one level in per depth, with a guide line per ancestor.
             let depth = row.depth.min(inner.saturating_sub(6) / INDENT);
             for d in 0..depth {
@@ -2779,13 +2784,13 @@ impl App {
             let e = &row.entry;
             if e.is_dir {
                 r.text(x, ry, ic.chevron(row.expanded), muted, false, 1);
-                r.text(x + 2.0 * cw, ry, ic.folder(row.expanded), accent, false, 1);
+                r.icon(icon_x(x), ry, icon_w, ic.folder(row.expanded), accent, icon_scale);
                 r.text(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
                 self.hits.push((rect, Hit::Dir(e.path.clone())));
             } else {
                 let (glyph, color) = ic.file(&e.name);
                 let icon_color = color.map(parse_color).unwrap_or(muted);
-                r.text(x + 2.0 * cw, ry, glyph, icon_color, false, 1);
+                r.icon(icon_x(x), ry, icon_w, glyph, icon_color, icon_scale);
                 let name_color = mix(sb_fg, muted, 0.25);
                 r.text(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(4));
                 self.hits.push((rect, Hit::File(e.path.clone())));

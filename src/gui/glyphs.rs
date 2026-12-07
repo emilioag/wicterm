@@ -75,6 +75,8 @@ pub struct Glyphs {
     buffer: Buffer,
     chars: HashMap<(u8, char, u8), Vec<Piece>>,
     clusters: HashMap<(u8, String, u8), Vec<Piece>>,
+    /// Characters drawn bigger or smaller than the font (icons): key has the scale in ‰.
+    scaled: HashMap<(u8, char, u32), Vec<Piece>>,
     shelf: Shelf,
     pub uploads: Vec<Upload>,
     /// Set when the atlas overflowed and was cleared; caller should redraw.
@@ -115,6 +117,7 @@ impl Glyphs {
             buffer,
             chars: HashMap::new(),
             clusters: HashMap::new(),
+            scaled: HashMap::new(),
             shelf: Shelf { x: 1, y: 1, row_h: 0 },
             uploads: Vec::new(),
             reset: false,
@@ -196,8 +199,24 @@ impl Glyphs {
     fn clear(&mut self) {
         self.chars.clear();
         self.clusters.clear();
+        self.scaled.clear();
         self.shelf = Shelf { x: 1, y: 1, row_h: 0 };
         self.uploads.clear();
+    }
+
+    /// Installed monospaced font families, sorted.
+    pub fn mono_families(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .fs
+            .db()
+            .faces()
+            .filter(|f| f.monospaced)
+            .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Whether Nerd Font icons can be drawn (primary font or a fallback is a Nerd Font).
@@ -211,8 +230,22 @@ impl Glyphs {
             return p.clone();
         }
         let mut tmp = [0u8; 4];
-        let pieces = self.rasterize(c.encode_utf8(&mut tmp), style);
+        let pieces = self.rasterize(c.encode_utf8(&mut tmp), style, 1.0);
         self.chars.insert((slot, c, style), pieces.clone());
+        pieces
+    }
+
+    /// `c` at `scale` times the font's size (offsets as for that size: the
+    /// caller places the pieces by their bounding box).
+    pub fn get_scaled(&mut self, c: char, scale: f32) -> Vec<Piece> {
+        let slot = self.faces[self.cur].slot;
+        let key = (slot, c, (scale * 1000.0).round() as u32);
+        if let Some(p) = self.scaled.get(&key) {
+            return p.clone();
+        }
+        let mut tmp = [0u8; 4];
+        let pieces = self.rasterize(c.encode_utf8(&mut tmp), 0, scale);
+        self.scaled.insert(key, pieces.clone());
         pieces
     }
 
@@ -221,7 +254,7 @@ impl Glyphs {
         if let Some(p) = self.clusters.get(&(slot, s.to_string(), style)) {
             return p.clone();
         }
-        let pieces = self.rasterize(s, style);
+        let pieces = self.rasterize(s, style, 1.0);
         self.clusters.insert((slot, s.to_string(), style), pieces.clone());
         pieces
     }
@@ -271,9 +304,9 @@ impl Glyphs {
         (keys, native, advance)
     }
 
-    fn rasterize(&mut self, text: &str, style: u8) -> Vec<Piece> {
+    fn rasterize(&mut self, text: &str, style: u8, scale: f32) -> Vec<Piece> {
         let family = self.faces[self.cur].spec.family.clone();
-        let size = self.faces[self.cur].spec.size_px;
+        let size = self.faces[self.cur].spec.size_px * scale;
         let (mut keys, native, mut advance) = self.shape(&family, text, style, size);
         let mut from = family;
         if !native && !text.trim().is_empty() {
@@ -292,7 +325,7 @@ impl Glyphs {
         let mut shift = 0;
         if !native && !text.chars().any(is_private_use) {
             let cells = text.chars().map(super::render::char_width).sum::<usize>().max(1) as f32;
-            let room = cells * self.cell_w;
+            let room = cells * self.cell_w * scale;
             if advance > room + 0.5 {
                 let (k, _, adv) = self.shape(&from, text, style, size * room / advance);
                 keys = k;
@@ -392,6 +425,23 @@ mod tests {
             let left = p.iter().map(|p| p.dx).fold(f32::MAX, f32::min);
             let right = p.iter().map(|p| p.dx + p.w).fold(0.0f32, f32::max);
             assert!(left >= -1.0 && right <= g.cell_w + 1.0, "{c:?} spans {left}..{right}, cell {}", g.cell_w);
+        }
+    }
+
+    #[test]
+    fn scaled_icons_are_bigger() {
+        let spec = FaceSpec { family: "UbuntuMono Nerd Font Mono".into(), size_px: 28.0, line_height: 1.25 };
+        let mut g = Glyphs::new(&[spec], &[]);
+        for c in ['\u{e606}', '\u{f07b}', 'M'] {
+            let size = |p: &[Piece]| {
+                let w = p.iter().map(|p| p.dx + p.w).fold(f32::MIN, f32::max) - p.iter().map(|p| p.dx).fold(f32::MAX, f32::min);
+                let h = p.iter().map(|p| p.dy + p.h).fold(f32::MIN, f32::max) - p.iter().map(|p| p.dy).fold(f32::MAX, f32::min);
+                (w, h)
+            };
+            let a = size(&g.get_char(c, 0));
+            let b = size(&g.get_scaled(c, 1.5));
+            eprintln!("{c:?}: {a:?} -> {b:?}");
+            assert!(b.0 > a.0 * 1.3 && b.1 > a.1 * 1.3, "{c:?}: {a:?} -> {b:?}");
         }
     }
 

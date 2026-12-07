@@ -328,6 +328,38 @@ impl Renderer {
         }
     }
 
+    /// Draw `icon` at `scale` times the font size, centred in the box of
+    /// width `w` at (x, y) that is one cell high.
+    pub fn icon(&mut self, x: f32, y: f32, w: f32, icon: &str, color: Rgba, scale: f32) {
+        let Some(c) = icon.chars().next() else { return };
+        if c == ' ' {
+            return;
+        }
+        let pieces = self.glyphs.get_scaled(c, scale);
+        if pieces.is_empty() {
+            return;
+        }
+        let x0 = pieces.iter().map(|p| p.dx).fold(f32::MAX, f32::min);
+        let x1 = pieces.iter().map(|p| p.dx + p.w).fold(f32::MIN, f32::max);
+        let y0 = pieces.iter().map(|p| p.dy).fold(f32::MAX, f32::min);
+        let y1 = pieces.iter().map(|p| p.dy + p.h).fold(f32::MIN, f32::max);
+        let ox = (x + (w - (x1 - x0)) / 2.0 - x0).round();
+        let oy = (y + (self.glyphs.cell_h - (y1 - y0)) / 2.0 - y0).round();
+        for p in pieces {
+            self.push(
+                false,
+                Inst {
+                    pos: [ox + p.dx, oy + p.dy],
+                    size: [p.w, p.h],
+                    uv: [p.uv[0], p.uv[1], p.w, p.h],
+                    color,
+                    kind: if p.color { 2 } else { 1 },
+                    shape: [0.0; 2], _pad: 0,
+                },
+            );
+        }
+    }
+
     /// Draw a string on the cell grid starting at (x, y); stops after `max_cells`.
     /// Returns the number of cells used.
     pub fn text(&mut self, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_cells: usize) -> usize {

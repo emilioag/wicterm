@@ -245,7 +245,7 @@ impl App {
             self.redraw();
             return true;
         }
-        let theme = highlight::theme(&self.cfg.editor.theme);
+        let theme = highlight::theme(&self.cfg.syntax_theme());
         match Editor::open(path, self.cfg.editor.tab_width.clamp(1, 16), theme) {
             Ok(ed) => {
                 let text = ed.text();
@@ -276,7 +276,7 @@ impl App {
     /// ⌘N: a new empty file; it gets a name and folder when first saved.
     pub(super) fn new_file(&mut self) {
         let n = self.files.iter().map(|f| f.untitled).max().unwrap_or(0) + 1;
-        let theme = highlight::theme(&self.cfg.editor.theme);
+        let theme = highlight::theme(&self.cfg.syntax_theme());
         self.push_editor(Editor::new_untitled(n, self.cfg.editor.tab_width.clamp(1, 16), theme));
     }
 
@@ -914,17 +914,34 @@ impl App {
         let Some(ed) = self.files.get(self.active_file) else { return };
         let path = ed.path.clone();
         let (_, prefix) = ed.prefix();
-        let trigger = typed.filter(|c| !is_ident(*c) && self.lsp.is_trigger(&path, *c));
+        // wicterm's own config: its settings, per section, instead of words or a server.
+        let settings = self.config_items();
+        let in_config = settings.is_some();
+        // In the config, `= `, an opening quote or `[` list the setting's values.
+        let after_eq = ed.cursor >= 2 && ed.rope.char(ed.cursor - 2) == '=';
+        let trigger = typed.filter(|c| match &settings {
+            Some(items) => !items.is_empty() && (matches!(c, '"' | '[') || (*c == ' ' && after_eq)),
+            None => !is_ident(*c) && self.lsp.is_trigger(&path, *c),
+        });
         if typed.is_some_and(is_ident) || trigger.is_some() {
             self.want_completion = true;
             if self.completion.is_none() || trigger.is_some() {
-                let all = self.word_items(&prefix);
+                let all = match settings {
+                    Some(items) => items,
+                    None => self.word_items(&prefix),
+                };
                 self.completion = Some(Completion { all, shown: Vec::new(), sel: 0, trigger: trigger.is_some() });
+                if in_config && self.completion.as_ref().is_some_and(|c| c.all.is_empty()) {
+                    self.completion = None;
+                    self.want_completion = false;
+                    return;
+                }
             }
             let ed = &self.files[self.active_file];
             let utf8 = self.lsp.utf8(&path);
             let pos = lsp_pos(ed, ed.cursor, utf8);
-            self.completion_req = self.lsp.completion(&path, pos, trigger);
+            self.completion_req =
+                if in_config { None } else { self.lsp.completion(&path, pos, trigger) };
             self.refilter();
         } else if typed.is_none() && self.completion.is_some() {
             // Backspace: narrow/widen the list with the new prefix.

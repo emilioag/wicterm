@@ -1065,7 +1065,7 @@ impl App {
         let ty = py + ((pill_h - ch) / 2.0).round();
         let hover_bg = with_alpha(fg, 0.07);
         let ic = self.icons(r);
-        let icon_w = if ic.nerd { cw * 1.5 } else { cw };
+        let icon_w = if ic.nerd() { cw * 1.5 } else { cw };
         let running = self.run_running();
         let has = self.run_selected().is_some();
 
@@ -1075,7 +1075,7 @@ impl App {
         if over && running {
             r.rrect(stop.x, stop.y, stop.w, stop.h, radius, hover_bg);
         }
-        let glyph = if ic.nerd { "\u{f04d}" } else { "■" };
+        let glyph = ic.stop();
         let color = if running { red } else { with_alpha(muted, 0.4) };
         r.text(stop.x + (stop.w - icon_w) / 2.0, ty, glyph, color, false, 1);
         hits.push((stop, Hit::Action("run_stop")));
@@ -1086,12 +1086,7 @@ impl App {
         if over {
             r.rrect(run.x, run.y, run.w, run.h, radius, hover_bg);
         }
-        let glyph = match (ic.nerd, running) {
-            (true, false) => "\u{f04b}",
-            (true, true) => "\u{f01e}",
-            (false, false) => "▶",
-            (false, true) => "↻",
-        };
+        let glyph = if running { ic.rerun() } else { ic.play() };
         r.text(run.x + (run.w - icon_w) / 2.0, ty, glyph, if has { green } else { with_alpha(muted, 0.5) }, false, 1);
         hits.push((run, Hit::Action("run")));
 

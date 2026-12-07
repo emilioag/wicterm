@@ -14,9 +14,77 @@ pub fn syntaxes() -> &'static SyntaxSet {
     S.get_or_init(two_face::syntax::extra_newlines)
 }
 
+/// bat's themes (syntect's own included) and one built from the palette of
+/// each colour scheme that has no bundled theme (Catppuccin, Tokyo Night…).
 fn themes() -> &'static ThemeSet {
     static T: OnceLock<ThemeSet> = OnceLock::new();
-    T.get_or_init(ThemeSet::load_defaults)
+    T.get_or_init(|| {
+        let mut set = ThemeSet::from(&two_face::theme::extra());
+        for (name, p) in crate::schemes::built() {
+            set.themes.insert(name.to_string(), palette_theme(name, &p));
+        }
+        set
+    })
+}
+
+fn color(hex: &str) -> syntect::highlighting::Color {
+    let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xff00ff);
+    syntect::highlighting::Color { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8, a: 0xff }
+}
+
+/// A syntax theme from a scheme's palette, with the usual scope colours.
+fn palette_theme(name: &str, p: &crate::schemes::SyntaxPalette) -> Theme {
+    use std::str::FromStr;
+    use syntect::highlighting::{ScopeSelectors, StyleModifier, ThemeItem, ThemeSettings};
+    let rules: &[(&str, &str, FontStyle)] = &[
+        ("comment, punctuation.definition.comment", p.comment, FontStyle::ITALIC),
+        ("string, punctuation.definition.string, markup.inline.raw, markup.raw", p.string, FontStyle::empty()),
+        ("constant.numeric, constant.character, constant.character.escape, string.regexp", p.number, FontStyle::empty()),
+        ("constant.language, constant.other, support.constant, variable.other.constant", p.number, FontStyle::empty()),
+        ("keyword, storage, storage.type, storage.modifier, keyword.control", p.keyword, FontStyle::empty()),
+        ("keyword.operator, punctuation.separator.key-value, punctuation.accessor", p.operator, FontStyle::empty()),
+        ("entity.name.function, support.function, variable.function, meta.function-call.generic", p.function, FontStyle::empty()),
+        (
+            "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, \
+             entity.name.interface, support.type, support.class, entity.other.inherited-class, storage.type.primitive",
+            p.ty,
+            FontStyle::empty(),
+        ),
+        ("variable.parameter, meta.function.parameters variable", p.parameter, FontStyle::empty()),
+        ("entity.name.tag, markup.heading punctuation.definition.heading", p.tag, FontStyle::empty()),
+        ("entity.other.attribute-name, meta.decorator, meta.annotation, punctuation.definition.decorator, entity.name.function.decorator", p.attribute, FontStyle::empty()),
+        ("variable.language, support.function.builtin, support.type.builtin, invalid", p.special, FontStyle::empty()),
+        ("markup.heading, entity.name.section", p.function, FontStyle::BOLD),
+        ("markup.bold", p.fg, FontStyle::BOLD),
+        ("markup.italic", p.fg, FontStyle::ITALIC),
+        ("markup.underline.link, string.other.link", p.function, FontStyle::UNDERLINE),
+    ];
+    Theme {
+        name: Some(name.to_string()),
+        settings: ThemeSettings {
+            foreground: Some(color(p.fg)),
+            background: Some(color(p.bg)),
+            caret: Some(color(p.fg)),
+            ..ThemeSettings::default()
+        },
+        scopes: rules
+            .iter()
+            .filter_map(|(sel, c, style)| {
+                Some(ThemeItem {
+                    scope: ScopeSelectors::from_str(sel).ok()?,
+                    style: StyleModifier { foreground: Some(color(c)), background: None, font_style: Some(*style) },
+                })
+            })
+            .collect(),
+        ..Theme::default()
+    }
+}
+
+/// Names `[editor] theme` accepts.
+pub fn theme_names() -> Vec<String> {
+    let mut v: Vec<String> = themes().themes.keys().cloned().collect();
+    v.sort_by_key(|n| n.to_lowercase());
+    v
 }
 
 pub fn theme(name: &str) -> &'static Theme {
@@ -145,6 +213,15 @@ impl Highlight {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_scheme_has_its_syntax_theme() {
+        for n in crate::schemes::names() {
+            let t = crate::schemes::syntax_theme(n);
+            assert!(themes().themes.contains_key(t), "{n}: {t}");
+        }
+        assert!(theme("catppuccin-mocha").scopes.len() >= 14);
+    }
+
     use super::*;
 
     #[test]

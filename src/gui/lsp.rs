@@ -213,6 +213,12 @@ fn which(cmd: &str) -> Option<PathBuf> {
     login_path().split(':').map(|d| Path::new(d).join(cmd)).find(|p| p.is_file())
 }
 
+/// Languages with a default server (keys of `[editor.servers]`).
+pub const LANGUAGES: [&str; 17] = [
+    "rust", "python", "javascript", "javascriptreact", "typescript", "typescriptreact", "go", "c", "cpp",
+    "objective-c", "swift", "lua", "zig", "shellscript", "json", "yaml", "toml",
+];
+
 pub fn default_command(lang: &str) -> Option<Vec<&'static str>> {
     Some(match lang {
         "rust" => vec!["rust-analyzer"],
