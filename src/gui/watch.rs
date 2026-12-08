@@ -33,6 +33,8 @@ pub fn agent_of(process: Option<&str>, title: &str) -> Option<&'static str> {
     let t = title.to_lowercase();
     match p.as_str() {
         "claude" => Some("Claude Code"),
+        // The native Claude Code is installed as ~/.local/share/claude/versions/2.1.339.
+        s if is_version_name(s) => Some("Claude Code"),
         "codex" => Some("Codex"),
         "gemini" => Some("Gemini CLI"),
         "opencode" => Some("opencode"),
@@ -41,6 +43,12 @@ pub fn agent_of(process: Option<&str>, title: &str) -> Option<&'static str> {
         "node" | "bun" if t.contains("codex") => Some("Codex"),
         _ => None,
     }
+}
+
+/// A program named like a version ("2.1.339"): how the native Claude Code shows.
+pub fn is_version_name(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn skipped(root: &Path, p: &Path) -> bool {
@@ -242,5 +250,19 @@ impl App {
             source: super::agent::Source::Agent,
             reply: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_claude_code_is_an_agent() {
+        assert_eq!(agent_of(Some("2.1.339"), "◐ Debugger estilo PyCharm"), Some("Claude Code"));
+        assert_eq!(agent_of(Some("claude"), ""), Some("Claude Code"));
+        assert_eq!(agent_of(Some("zsh"), "claude"), None);
+        assert!(!is_version_name("python3.12"));
+        assert!(!is_version_name("1"));
     }
 }

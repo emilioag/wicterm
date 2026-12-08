@@ -237,6 +237,7 @@ impl Icons {
             "make" | "just" | "cmake" | "ninja" => ("proc_build", None),
             "psql" | "mysql" | "sqlite3" | "redis-cli" => ("proc_database", Some("#dad8d8")),
             "claude" => ("proc_claude", Some("#d97757")),
+            s if super::watch::is_version_name(s) => ("proc_claude", Some("#d97757")),
             _ => ("proc_other", None),
         };
         (self.g(key, "◆"), color)

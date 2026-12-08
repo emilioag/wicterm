@@ -126,6 +126,15 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 
 - Selección con ratón y copiar/pegar (con bracketed paste), reporte de ratón SGR para vim/htop/etc., IME (acentos y teclas muertas), Option como Alt, scrollback, campana visual, foco.
 
+## Documentación
+
+La documentación completa (guías del editor, proyectos, ejecutar, depurador, Git, agentes y la referencia de configuración y atajos) está en [`docs/`](docs/) y se publica con MkDocs en **https://emilioag.github.io/wicterm/**. Para verla en local:
+
+```sh
+pip install -r docs/requirements.txt
+mkdocs serve        # http://127.0.0.1:8000
+```
+
 ## Instalación
 
 Necesitas macOS 12 o posterior y Rust estable (edición 2024). Para el autocompletado del editor, el servidor de lenguaje de cada lenguaje en el `PATH` (rust-analyzer, clangd, pyright…).

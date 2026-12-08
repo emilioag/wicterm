@@ -1,0 +1,95 @@
+site_name: wicterm
+site_description: Terminal GPU para macOS con sesiones persistentes, editor, depurador y agentes de código
+site_url: https://emilioag.github.io/wicterm/
+repo_url: https://github.com/emilioag/wicterm
+repo_name: emilioag/wicterm
+edit_uri: edit/main/docs/
+copyright: MIT
+
+exclude_docs: |
+  requirements.txt
+
+theme:
+  name: material
+  language: es
+  logo: icons/mulhacen-noche.png
+  favicon: icons/mulhacen-minimo.png
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Modo claro
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Modo oscuro
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+plugins:
+  - search:
+      lang: es
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - def_list
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.keys
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+
+nav:
+  - Inicio:
+      - index.md
+      - Instalación: instalacion.md
+      - Primeros pasos: primeros-pasos.md
+  - Guía:
+      - Terminal y sesiones: guia/terminal.md
+      - Barra lateral: guia/barra-lateral.md
+      - Editor: guia/editor.md
+      - Proyectos: guia/proyectos.md
+      - Ejecutar: guia/ejecutar.md
+      - Depurador de Python: guia/depurador.md
+      - Git y revisión de PR: guia/git.md
+      - Agentes de código: guia/agentes.md
+      - Personalización: guia/personalizacion.md
+  - Referencia:
+      - Configuración: referencia/configuracion.md
+      - Atajos de teclado: referencia/atajos.md
+      - Línea de comandos: referencia/cli.md
+      - Arquitectura: referencia/arquitectura.md
+      - Pendiente: referencia/pendiente.md
+
+validation:
+  links:
+    anchors: warn
