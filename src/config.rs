@@ -622,6 +622,7 @@ impl Config {
             ("cmd+alt+r", "toggle_review"),
             ("cmd+alt+o", "toggle_outline"),
             ("cmd+alt+t", "toggle_terminal"),
+            ("cmd+shift+v", "toggle_markdown_preview"),
             ("cmd+shift+r", "run"),
             ("cmd+f2", "run_stop"),
             ("shift+f9", "debug"),

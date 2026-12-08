@@ -34,6 +34,28 @@ sesión con cursor, scroll y tamaño del editor.
     - ++esc++ vuelve a un cursor.
     - ++cmd+c++ / ++cmd+v++ copian y pegan una línea por cursor.
 
+## Vista previa de Markdown
+
+Los archivos `.md` se pueden ver renderizados **como en GitHub**: ++cmd+shift+v++,
+el botón *Preview* a la derecha de la barra inferior del editor o ⇧⌘P ›
+*Markdown: Toggle Preview*. Lo mismo vuelve al texto (*Source*).
+
+- Colores de GitHub (Primer): claros si el tema de wicterm es claro, oscuros si
+  es oscuro. Misma tipografía (SF Pro), tamaños, márgenes y ancho máximo.
+- GFM: tablas con alineación, listas de tareas, tachado, notas al pie, bloques
+  de código con el resaltado de GitHub y las alertas `> [!NOTE]`, `[!TIP]`,
+  `[!IMPORTANT]`, `[!WARNING]` y `[!CAUTION]`.
+- El HTML que usan los README: `<p align="center">`, `<h1 align>`, `<img
+  width>`, `<table>`, `<a>`, `<br>`, `<b>`, `<sub>`, `<sup>`, `<kbd>` y
+  `<details>` (un clic en el resumen lo abre).
+- Imágenes PNG locales (relativas al archivo, o a la raíz del repositorio si
+  empiezan por `/`). Las remotas (badges…) se muestran como una etiqueta con su
+  texto alternativo.
+- Enlaces: `#ancla` salta al título, las URL se abren en el navegador y las
+  rutas relativas se abren en el editor (los `.md`, ya renderizados).
+- Se desplaza con la rueda, ↑ ↓, espacio, RePág / AvPág, Inicio y Fin. Los
+  cambios en el texto (o en disco) se ven al volver a la vista previa.
+
 ## Buscar y reemplazar
 
 ++cmd+f++ busca, con las coincidencias resaltadas y «2 of 5»; Enter / ++shift+enter++

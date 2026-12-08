@@ -80,6 +80,58 @@ fn palette_theme(name: &str, p: &crate::schemes::SyntaxPalette) -> Theme {
     }
 }
 
+/// GitHub's code colours (Primer "prettylights"), light or dark.
+pub fn github_theme(dark: bool) -> &'static Theme {
+    static L: OnceLock<Theme> = OnceLock::new();
+    static D: OnceLock<Theme> = OnceLock::new();
+    use crate::schemes::SyntaxPalette;
+    if dark {
+        D.get_or_init(|| {
+            palette_theme("github-dark", &SyntaxPalette {
+                fg: "#f0f6fc", bg: "#151b23", comment: "#9198a1", keyword: "#ff7b72", string: "#a5d6ff",
+                number: "#79c0ff", function: "#d2a8ff", ty: "#ffa657", operator: "#ff7b72", parameter: "#ffa657",
+                tag: "#7ee787", attribute: "#79c0ff", special: "#ffa657",
+            })
+        })
+    } else {
+        L.get_or_init(|| {
+            palette_theme("github-light", &SyntaxPalette {
+                fg: "#1f2328", bg: "#f6f8fa", comment: "#59636e", keyword: "#cf222e", string: "#0a3069",
+                number: "#0550ae", function: "#6639ba", ty: "#953800", operator: "#cf222e", parameter: "#953800",
+                tag: "#116329", attribute: "#0550ae", special: "#953800",
+            })
+        })
+    }
+}
+
+/// `code` highlighted as `lang` (a fence's info string: "rust", "py", "sh"…):
+/// per line, runs of (text, colour, bold).
+pub fn highlight_code(code: &str, lang: &str, theme: &'static Theme) -> Vec<Vec<(String, Rgba, bool)>> {
+    let ss = syntaxes();
+    let token = lang.split([' ', ',', '{']).next().unwrap_or("").trim().to_lowercase();
+    let syn = (!token.is_empty())
+        .then(|| ss.find_syntax_by_token(&token).or_else(|| Some(syntax_for(&format!("x.{token}"), ""))))
+        .flatten()
+        .unwrap_or_else(|| ss.find_syntax_plain_text());
+    let fg = theme.settings.foreground.map(to_rgba).unwrap_or([0.5, 0.5, 0.5, 1.0]);
+    let mut h = syntect::easy::HighlightLines::new(syn, theme);
+    let mut out = Vec::new();
+    for line in code.split('\n') {
+        let text = format!("{line}\n");
+        let plain = syn.name == "Plain Text" || text.len() > 5000;
+        let runs = if plain { Err(()) } else { h.highlight_line(&text, ss).map_err(|_| ()) };
+        out.push(match runs {
+            Ok(v) => v
+                .into_iter()
+                .map(|(st, t)| (t.trim_end_matches('\n').to_string(), to_rgba(st.foreground), st.font_style.contains(FontStyle::BOLD)))
+                .filter(|(t, _, _)| !t.is_empty())
+                .collect(),
+            Err(()) => vec![(line.to_string(), fg, false)],
+        });
+    }
+    out
+}
+
 /// Names `[editor] theme` accepts.
 pub fn theme_names() -> Vec<String> {
     let mut v: Vec<String> = themes().themes.keys().cloned().collect();

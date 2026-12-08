@@ -1095,7 +1095,17 @@ impl App {
 
     /// Keys while the editor has focus. Returns true if used.
     pub(super) fn editor_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        if self.md_previewing() {
+            return self.md_preview_key(ev);
+        }
         let mods = self.mods;
+        // ⇧⌘V on a markdown file before the editor reads it as a paste.
+        if self.files.get(self.active_file).is_some_and(|e| super::markdown::is_markdown(&e.path))
+            && super::input::chord(ev, mods).and_then(|c| self.bindings.get(&c)).is_some_and(|a| a == "toggle_markdown_preview")
+        {
+            self.toggle_md_preview();
+            return true;
+        }
         let plain = !mods.super_key() && !mods.control_key() && !mods.alt_key() && !mods.shift_key();
         if let Some(c) = &mut self.completion {
             let n = c.shown.len().max(1);
@@ -1154,6 +1164,9 @@ impl App {
     }
 
     pub(super) fn editor_insert(&mut self, text: &str) {
+        if self.md_previewing() {
+            return;
+        }
         if let Some(ed) = self.active_editor() {
             ed.insert_all(text);
         }
@@ -1284,6 +1297,14 @@ impl App {
     pub(super) fn editor_scroll(&mut self, lines: i32, horizontal: bool) {
         self.hover = None;
         self.hover_at = None;
+        if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) {
+            if !horizontal {
+                let ch = self.r.as_ref().map(|r| r.cell(crate::config::FontArea::Editor).1).unwrap_or(16.0);
+                p.scroll_by(-(lines as f32) * ch);
+                self.redraw();
+            }
+            return;
+        }
         let Some(ed) = self.active_editor() else { return };
         if horizontal {
             ed.scroll_x = (ed.scroll_x as i32 - lines * 4).max(0) as usize;
@@ -1375,6 +1396,13 @@ impl App {
         let top = tb + fb;
         let text = Rect { x: area.x, y: area.y + top + ch * 0.25, w: area.w, h: (footer.y - area.y - top - ch * 0.25).max(ch) };
         let rows = (text.h / ch).floor().max(1.0) as usize;
+        if self.files.get(self.active_file).is_some_and(|e| e.preview.is_some()) {
+            self.editor_geom = None;
+            let view = Rect { x: area.x, y: area.y + top, w: area.w, h: footer.y - area.y - top };
+            self.draw_md_preview(r, l, view, footer);
+            self.draw_editor_divider(r, l, div);
+            return;
+        }
         // Breakpoints follow the lines that edits moved.
         if let Some(ed) = self.files.get_mut(self.active_file).filter(|ed| !ed.line_shifts.is_empty()) {
             let shifts = std::mem::take(&mut ed.line_shifts);
@@ -1594,6 +1622,16 @@ impl App {
             let room = total.saturating_sub(((fx - footer.x) / cw) as usize + 1);
             r.text(fx, fy, &m, c, false, room);
         }
+        self.draw_md_button(r, footer, false);
+        self.draw_editor_divider(r, l, div);
+    }
+
+    /// The bar between editor and terminal (or the one that brings the terminal back).
+    fn draw_editor_divider(&mut self, r: &mut Renderer, l: &Layout, div: Rect) {
+        let th = &self.theme;
+        let (sb_bg, fg, muted, accent) = (th.sb_bg, th.fg, th.sb_muted, th.accent);
+        let (mx, my) = self.mouse;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         if l.term_hidden {
             // Terminal hidden: a bar that brings it back.
             let hover = div.contains(mx, my);
@@ -1616,6 +1654,142 @@ impl App {
         let lc = if hover { accent } else { mix(sb_bg, fg, 0.15) };
         r.rect(div.x, div.y + (div.h / 2.0).floor(), div.w, l.scale.max(1.0), lc);
         self.hits.push((div, Hit::Divider));
+    }
+
+    /// The active markdown file, rendered, with its footer.
+    fn draw_md_preview(&mut self, r: &mut Renderer, l: &Layout, view: Rect, footer: Rect) {
+        let bg = self.theme.bg;
+        let mut hits = Vec::new();
+        if let Some(Editor { preview: Some(p), rope, version, path, .. }) = self.files.get_mut(self.active_file) {
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            p.draw(r, view, l.scale, bg, rope, *version, &dir, &mut hits);
+        }
+        self.hits.extend(hits);
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        r.rect(footer.x, footer.y, footer.w, footer.h, th.sb_bg);
+        let fy = footer.y + ((footer.h - ch) / 2.0).round();
+        let mode = if super::markdown::is_dark(th.bg) { "Markdown preview · GitHub dark" } else { "Markdown preview · GitHub light" };
+        r.text(footer.x + cw, fy, mode, th.sb_muted, false, 40);
+        self.draw_md_button(r, footer, true);
+    }
+
+    /// "Preview" / "Source" switch at the right of a markdown file's footer.
+    fn draw_md_button(&mut self, r: &mut Renderer, footer: Rect, previewing: bool) {
+        let Some(ed) = self.files.get(self.active_file) else { return };
+        if !super::markdown::is_markdown(&ed.path) {
+            return;
+        }
+        let th = &self.theme;
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let key = self.shortcut_for("toggle_markdown_preview");
+        let label = if previewing { "Source" } else { "Preview" };
+        let text = if key.is_empty() { label.to_string() } else { format!("{label}  {key}") };
+        let n = text.chars().count();
+        let w = (n as f32 + 2.0) * cw;
+        let rect = Rect { x: footer.x + footer.w - w - cw, y: footer.y + 2.0, w, h: footer.h - 4.0 };
+        let hover = rect.contains(self.mouse.0, self.mouse.1);
+        let bgc = if hover { mix(th.sb_bg, th.fg, 0.14) } else { mix(th.sb_bg, th.fg, 0.07) };
+        r.rrect(rect.x, rect.y, rect.w, rect.h, (rect.h / 2.0).round(), bgc);
+        let fy = footer.y + ((footer.h - ch) / 2.0).round();
+        let used = r.text(rect.x + cw, fy, label, th.accent, false, n);
+        if !key.is_empty() {
+            r.text(rect.x + (used as f32 + 3.0) * cw, fy, &key, th.sb_muted, false, n);
+        }
+        self.hits.push((rect, Hit::Action("toggle_markdown_preview")));
+    }
+
+    /// ⇧⌘V: show the active markdown file rendered, or as text again.
+    pub(super) fn toggle_md_preview(&mut self) {
+        let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        if !super::markdown::is_markdown(&ed.path) {
+            self.toast("The preview is for markdown files (.md)");
+            return;
+        }
+        if ed.preview.take().is_none() {
+            ed.preview = Some(Box::default());
+        }
+        self.focus_editor = true;
+        self.close_completion();
+        self.redraw();
+    }
+
+    pub(super) fn md_previewing(&self) -> bool {
+        self.files.get(self.active_file).is_some_and(|e| e.preview.is_some())
+    }
+
+    /// A link clicked in the preview: anchors scroll, web links open in the
+    /// browser, relative paths open in the editor (markdown ones rendered).
+    pub(super) fn md_open_link(&mut self, url: &str) {
+        let url = url.trim();
+        if let Some(anchor) = url.strip_prefix('#') {
+            if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) {
+                p.jump(anchor);
+            }
+            self.redraw();
+            return;
+        }
+        if url.contains("://") || url.starts_with("mailto:") {
+            let _ = std::process::Command::new("open").arg(url).spawn();
+            return;
+        }
+        let Some(dir) = self.files.get(self.active_file).and_then(|e| e.path.parent().map(Path::to_path_buf)) else { return };
+        let (file, anchor) = match url.split_once('#') {
+            Some((f, a)) => (f, Some(a)),
+            None => (url, None),
+        };
+        let path = if let Some(abs) = file.strip_prefix('/') {
+            dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&dir).join(abs)
+        } else {
+            dir.join(file)
+        };
+        if path.is_dir() {
+            let _ = std::process::Command::new("open").arg(&path).spawn();
+            return;
+        }
+        if !path.exists() {
+            self.toast(format!("Not found: {}", path.display()));
+            return;
+        }
+        if !super::markdown::is_markdown(&path) && !self.open_file(&path) {
+            let _ = std::process::Command::new("open").arg(&path).spawn();
+            return;
+        }
+        if super::markdown::is_markdown(&path) && self.open_file(&path) {
+            if let Some(ed) = self.files.get_mut(self.active_file) {
+                let p = ed.preview.get_or_insert_with(Default::default);
+                if let Some(a) = anchor {
+                    p.jump(a);
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// Keys while the preview is shown: scrolling; nothing edits the text.
+    fn md_preview_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        let mods = self.mods;
+        if mods.super_key() || mods.control_key() {
+            // Bound chords run (⇧⌘V back to the text…), except editing ones.
+            let bound = super::input::chord(ev, mods).and_then(|c| self.bindings.get(&c).cloned());
+            return !bound.is_some_and(|a| !matches!(a.as_str(), "paste" | "copy"));
+        }
+        let line = self.r.as_ref().map(|r| r.cell(crate::config::FontArea::Editor).1).unwrap_or(16.0) * 2.0;
+        let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) else { return false };
+        let page = (p.page - line).max(line);
+        match &ev.logical_key {
+            Key::Named(NamedKey::ArrowDown) => p.scroll_by(line),
+            Key::Named(NamedKey::ArrowUp) => p.scroll_by(-line),
+            Key::Named(NamedKey::PageDown) => p.scroll_by(page),
+            Key::Named(NamedKey::PageUp) => p.scroll_by(-page),
+            Key::Named(NamedKey::Space) => p.scroll_by(if mods.shift_key() { -page } else { page }),
+            Key::Named(NamedKey::Home) => p.scroll = 0.0,
+            Key::Named(NamedKey::End) => p.scroll = f32::MAX,
+            Key::Named(NamedKey::Escape) => return false,
+            _ => return true,
+        }
+        self.redraw();
+        true
     }
 
     pub(super) fn draw_completion(&mut self, r: &mut Renderer, l: &Layout) {

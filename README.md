@@ -88,6 +88,7 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
   - **Archivos nuevos y guardar**: ⌘N crea un archivo sin título; ⌘S en un archivo que nunca se ha guardado abre el panel de macOS para elegir carpeta y nombre (⇧⌘S = Guardar como). Al cerrar un archivo o salir con cambios sin guardar aparece el aviso nativo «Save / Don't Save / Cancel».
   - **Archivos por sesión**: cada sesión tiene sus propias pestañas del editor; al cambiar de sesión se ven solo los archivos abiertos en ella (los de las demás siguen abiertos, con sus cambios sin guardar, y vuelven al regresar). Con `files_per_session = false` en `[editor]` todas las sesiones comparten los mismos archivos.
   - **Sesión recordada**: al volver a abrir wicterm se reabren los mismos archivos de cada sesión, con el cursor, el scroll y el tamaño del editor.
+  - **Vista previa de Markdown, como en GitHub**: ⇧⌘V (o el botón *Preview* de la barra inferior) muestra un `.md` renderizado con los colores de GitHub, claros u oscuros según el tema: tablas, listas de tareas, alertas `> [!NOTE]`, código resaltado, imágenes locales y el HTML típico de los README (`<p align="center">`, `<img width>`, `<table>`, `<details>`…). Los enlaces `#ancla` saltan al título y los relativos abren el archivo.
   - **Buscar y reemplazar**: ⌘F busca (coincidencias resaltadas, «2 of 5», Enter / ⇧Enter o ⌘G / ⇧⌘G para moverse); ⌥⌘F añade reemplazar (Enter reemplaza una, ⌘Enter todas, en un solo paso de deshacer). Mayúsculas inteligentes: distingue mayúsculas en cuanto la búsqueda lleva alguna.
   - **Ir a la definición e información al pasar el ratón**: ⌘-clic o F12 salta a la definición (Ctrl+- vuelve atrás); al dejar el ratón quieto sobre un símbolo se muestra su firma y documentación, y los errores que haya en ese punto.
   - **Autocompletado con LSP**: usa el servidor de lenguaje que tengas en el PATH (rust-analyzer, clangd, pyright, typescript-language-server, gopls, sourcekit-lsp…), con diagnósticos subrayados en el código y el mensaje en la barra de estado del editor. Si no hay servidor, sugiere palabras de los archivos abiertos. Configurable en `[editor]` / `[editor.servers]`.
@@ -187,6 +188,7 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 | ⌘P | abrir archivo por nombre |
 | ⇧⌘P | paleta de comandos |
 | ⌘J | alternar foco editor / terminal |
+| ⇧⌘V | vista previa de Markdown (como en GitHub) |
 | ⌘N | archivo nuevo |
 | ⌘S / ⇧⌘S | guardar / guardar como |
 | ⌘W | cerrar archivo (con el editor enfocado) |

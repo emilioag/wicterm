@@ -27,6 +27,17 @@ fn is_private_use(c: char) -> bool {
     matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
+/// Text shaped in any font at any size, laid out on one line.
+pub struct Run {
+    /// Glyph, x offset from the run's start, y offset from the baseline (px).
+    pub glyphs: Vec<(cosmic_text::CacheKey, i32, i32)>,
+    pub width: f32,
+}
+
+/// Font of a proportional run: family, size in 1/64 px, weight, italic.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunKey(String, u32, u16, bool, String);
+
 pub struct Upload {
     pub x: u32,
     pub y: u32,
@@ -78,6 +89,12 @@ pub struct Glyphs {
     /// Characters drawn bigger or smaller than the font (icons): key has the scale in ‰.
     scaled: HashMap<(u8, char, u32), Vec<Piece>>,
     shelf: Shelf,
+    /// Proportional text (markdown preview): shaped runs and their glyphs.
+    prop_buffer: Buffer,
+    runs: HashMap<RunKey, std::rc::Rc<Run>>,
+    prop: HashMap<cosmic_text::CacheKey, Option<Piece>>,
+    /// Pictures copied into the atlas, by caller-chosen key.
+    images: HashMap<(u64, u32, u32), Option<Piece>>,
     pub uploads: Vec<Upload>,
     /// Set when the atlas overflowed and was cleared; caller should redraw.
     pub reset: bool,
@@ -119,6 +136,10 @@ impl Glyphs {
             clusters: HashMap::new(),
             scaled: HashMap::new(),
             shelf: Shelf { x: 1, y: 1, row_h: 0 },
+            prop_buffer: Buffer::new_empty(Metrics::new(size, size * 1.25)),
+            runs: HashMap::new(),
+            prop: HashMap::new(),
+            images: HashMap::new(),
             uploads: Vec::new(),
             reset: false,
         };
@@ -200,6 +221,8 @@ impl Glyphs {
         self.chars.clear();
         self.clusters.clear();
         self.scaled.clear();
+        self.prop.clear();
+        self.images.clear();
         self.shelf = Shelf { x: 1, y: 1, row_h: 0 };
         self.uploads.clear();
     }
@@ -375,6 +398,114 @@ impl Glyphs {
             });
         }
         pieces
+    }
+
+    /// The first of `families` that is installed (else the last one).
+    pub fn pick_family(&self, families: &[&str]) -> String {
+        families
+            .iter()
+            .find(|f| self.has_family(f))
+            .or(families.last())
+            .map(|f| f.to_string())
+            .unwrap_or_default()
+    }
+
+    /// `text` shaped on one line in `family` at `size` px (cached). Characters
+    /// the family lacks come from the system's fallback fonts.
+    pub fn shape_run(&mut self, family: &str, size: f32, weight: u16, italic: bool, text: &str) -> std::rc::Rc<Run> {
+        let key = RunKey(family.to_string(), (size * 64.0).round() as u32, weight, italic, text.to_string());
+        if let Some(r) = self.runs.get(&key) {
+            return r.clone();
+        }
+        if self.runs.len() > 50_000 {
+            self.runs.clear();
+        }
+        let mut attrs = Attrs::new().family(Family::Name(family)).weight(Weight(weight));
+        if italic {
+            attrs = attrs.style(Style::Italic);
+        }
+        let b = &mut self.prop_buffer;
+        b.set_metrics(Metrics::new(size, (size * 1.5).ceil()));
+        b.set_size(None, None);
+        b.set_text(text, &attrs, Shaping::Advanced, None);
+        b.shape_until_scroll(&mut self.fs, false);
+        let mut glyphs = Vec::new();
+        let mut width = 0.0f32;
+        for run in b.layout_runs() {
+            for g in run.glyphs.iter() {
+                let phys = g.physical((0.0, 0.0), 1.0);
+                glyphs.push((phys.cache_key, phys.x, phys.y));
+                width = width.max(g.x + g.w);
+            }
+        }
+        let r = std::rc::Rc::new(Run { glyphs, width });
+        self.runs.insert(key, r.clone());
+        r
+    }
+
+    /// Atlas image of one glyph of a `Run` (None: nothing to draw, or the
+    /// atlas overflowed and was cleared: `reset` is set).
+    pub fn run_glyph(&mut self, key: cosmic_text::CacheKey) -> Option<Piece> {
+        if let Some(p) = self.prop.get(&key) {
+            return *p;
+        }
+        // Err: the atlas was just cleared; nothing is cached this time.
+        let piece = self.raster_key(key, 0, 0).ok()?;
+        self.prop.insert(key, piece);
+        piece
+    }
+
+    /// Put an RGBA picture (straight alpha, `w`×`h`) in the atlas under `id`.
+    pub fn image(&mut self, id: u64, w: u32, h: u32, rgba: impl FnOnce() -> Vec<u8>) -> Option<Piece> {
+        if let Some(p) = self.images.get(&(id, w, h)) {
+            return *p;
+        }
+        if w == 0 || h == 0 || w > ATLAS_SIZE / 2 || h > ATLAS_SIZE / 2 {
+            return None;
+        }
+        let Some((ax, ay)) = self.alloc(w, h) else {
+            self.clear();
+            self.reset = true;
+            return None;
+        };
+        self.uploads.push(Upload { x: ax, y: ay, w, h, rgba: rgba() });
+        let p = Piece { dx: 0.0, dy: 0.0, w: w as f32, h: h as f32, uv: [ax as f32, ay as f32], color: true };
+        self.images.insert((id, w, h), Some(p));
+        Some(p)
+    }
+
+    /// Rasterise one glyph into the atlas; offsets relative to (gx, gy).
+    fn raster_key(&mut self, key: cosmic_text::CacheKey, gx: i32, gy: i32) -> Result<Option<Piece>, ()> {
+        let Some(img) = self.swash.get_image_uncached(&mut self.fs, key) else { return Ok(None) };
+        let (w, h) = (img.placement.width, img.placement.height);
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let (rgba, color) = match img.content {
+            SwashContent::Mask => (img.data.iter().flat_map(|a| [255, 255, 255, *a]).collect(), false),
+            SwashContent::SubpixelMask => (
+                img.data
+                    .chunks(4)
+                    .flat_map(|px| [255, 255, 255, ((px[0] as u32 + px[1] as u32 + px[2] as u32) / 3) as u8])
+                    .collect(),
+                false,
+            ),
+            SwashContent::Color => (img.data.clone(), true),
+        };
+        let Some((ax, ay)) = self.alloc(w, h) else {
+            self.clear();
+            self.reset = true;
+            return Err(());
+        };
+        self.uploads.push(Upload { x: ax, y: ay, w, h, rgba });
+        Ok(Some(Piece {
+            dx: (gx + img.placement.left) as f32,
+            dy: (gy - img.placement.top) as f32,
+            w: w as f32,
+            h: h as f32,
+            uv: [ax as f32, ay as f32],
+            color,
+        }))
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {

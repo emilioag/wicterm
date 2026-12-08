@@ -360,6 +360,20 @@ impl Renderer {
         }
     }
 
+    /// Draw an atlas piece (glyph or picture) with its top-left at (x, y),
+    /// stretched to `w`×`h`, cut to `clip` (x0, y0, x1, y1). Text layer.
+    pub fn piece(&mut self, x: f32, y: f32, w: f32, h: f32, p: &super::glyphs::Piece, color: Rgba, clip: [f32; 4]) {
+        let (x0, y0) = (x.max(clip[0]), y.max(clip[1]));
+        let (x1, y1) = ((x + w).min(clip[2]), (y + h).min(clip[3]));
+        if x1 <= x0 || y1 <= y0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (sx, sy) = (p.w / w, p.h / h);
+        let uv = [p.uv[0] + (x0 - x) * sx, p.uv[1] + (y0 - y) * sy, (x1 - x0) * sx, (y1 - y0) * sy];
+        let kind = if p.color { 2 } else { 1 };
+        self.push(false, Inst { pos: [x0, y0], size: [x1 - x0, y1 - y0], uv, color, kind, shape: [0.0; 2], _pad: 0 });
+    }
+
     /// Draw a string on the cell grid starting at (x, y); stops after `max_cells`.
     /// Returns the number of cells used.
     pub fn text(&mut self, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_cells: usize) -> usize {

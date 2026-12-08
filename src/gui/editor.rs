@@ -106,6 +106,8 @@ pub struct Editor {
     batch: Option<Option<Cursors>>,
     /// How lines moved in edits since last taken (breakpoints follow them).
     pub line_shifts: Vec<super::debug::LineShift>,
+    /// Markdown files: shown rendered (GitHub style) instead of as text.
+    pub preview: Option<Box<super::markdown::Preview>>,
 }
 
 pub fn is_ident(c: char) -> bool {
@@ -202,6 +204,7 @@ impl Editor {
             word_pick: None,
             batch: None,
             line_shifts: Vec::new(),
+            preview: None,
         })
     }
 
@@ -233,6 +236,7 @@ impl Editor {
             word_pick: None,
             batch: None,
             line_shifts: Vec::new(),
+            preview: None,
         }
     }
 

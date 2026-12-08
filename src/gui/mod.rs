@@ -12,6 +12,7 @@ mod watch;
 mod editor;
 mod find;
 mod highlight;
+mod markdown;
 mod lsp;
 mod workspace;
 mod glyphs;
@@ -190,6 +191,10 @@ enum Hit {
     RunDlg(rundialog::DlgHit),
     /// Something in the Debug panel.
     Debug(debug::DebugHit),
+    /// A link in the markdown preview.
+    MdLink(String),
+    /// The summary of a `<details>` in the markdown preview: open / close it.
+    MdDetails(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -933,6 +938,7 @@ impl App {
                 }
             }
             "toggle_terminal" => self.toggle_terminal(),
+            "toggle_markdown_preview" => self.toggle_md_preview(),
             "run" => self.run_start(),
             "run_stop" => self.run_stop(),
             "run_menu" => self.run_menu(),
@@ -1652,6 +1658,13 @@ impl App {
             Hit::Update => self.start_update(),
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
+            Hit::MdLink(url) => self.md_open_link(&url),
+            Hit::MdDetails(id) => {
+                if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) {
+                    p.toggle_details(id);
+                }
+                self.redraw();
+            }
             Hit::Divider => {}
             Hit::CompletionItem(i) => self.click_completion(i),
             Hit::Quick(i) => self.quick_open_selected(Some(i)),
@@ -3827,7 +3840,18 @@ impl ApplicationHandler<UserEvent> for App {
                         if ed_rect.contains(x, y) {
                             if pressed && bcode == 0 {
                                 match self.sidebar_hit(x, y) {
-                                    Some(h @ (Hit::FileTab(_) | Hit::FileTabClose(_) | Hit::Find(_) | Hit::Review(_))) => self.click_hit(h),
+                                    Some(
+                                        h @ (Hit::FileTab(_)
+                                        | Hit::FileTabClose(_)
+                                        | Hit::Find(_)
+                                        | Hit::Review(_)
+                                        | Hit::MdLink(_)
+                                        | Hit::MdDetails(_)
+                                        | Hit::Action(_)),
+                                    ) => {
+                                        self.focus_editor = true;
+                                        self.click_hit(h)
+                                    }
                                     _ => {
                                         if self.editor_geom.is_some_and(|g| y >= g.text.y && y < g.text.y + g.text.h) {
                                             self.editor_press(x, y);

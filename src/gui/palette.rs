@@ -75,6 +75,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("View: Show Usages", "toggle_usages"),
     ("View: Toggle Focus Between Editor and Terminal", "toggle_editor_focus"),
     ("View: Show / Hide Terminal", "toggle_terminal"),
+    ("Markdown: Toggle Preview", "toggle_markdown_preview"),
     ("Run: Run Selected Configuration", "run"),
     ("Run: Stop", "run_stop"),
     ("Run: Select Configuration / Environment…", "run_menu"),

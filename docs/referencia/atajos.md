@@ -58,6 +58,7 @@ cada comando.
 | ++cmd+w++ (con el editor enfocado) | cerrar archivo | `close_file` |
 | ++cmd+f++ / ++cmd+alt+f++ | buscar / buscar y reemplazar | `find` / `replace` |
 | ++cmd+g++ / ++cmd+shift+g++ | coincidencia siguiente / anterior | `find_next` / `find_prev` |
+| ++cmd+shift+v++ | vista previa de Markdown (como en GitHub) | `toggle_markdown_preview` |
 | ++f12++ o ++cmd++ + clic | ir a la definición | `goto_definition` |
 | ++ctrl+minus++ | volver | `go_back` |
 | ++shift+f12++, ++alt+f7++ o ++cmd+shift++ + clic | buscar usos | `find_usages` |
