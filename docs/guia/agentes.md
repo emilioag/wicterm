@@ -38,6 +38,32 @@ Desde cualquier agente que corra en wicterm:
 | `terminal_run` | ejecutar en una pestaña aparte que puedes ver, esperando el resultado |
 | `terminal_send` | enviar teclas (p. ej. Ctrl-C) |
 
+## Subagentes en el sidebar
+
+Cuando un agente lanza subagentes, aparecen en el sidebar **debajo de la
+pestaña del agente**, como un árbol, con el icono del agente, su tipo y lo que
+hacen:
+
+```
+ ✳ claude
+ ├ ✳ Explore · Find auth handlers        ●
+ └ ✳ web-fetch · Read the API docs       ✓
+```
+
+● está trabajando; ✓ ha terminado. **Un clic abre lo que ha hecho** en el
+editor: el encargo que recibió, cada paso (las herramientas que usó, con su
+argumento principal, y lo que fue diciendo) y el resultado final. La vista se
+actualiza sola mientras trabaja.
+
+Los subagentes **no desaparecen solos**: cuando uno termina, pasa el ratón por
+encima y pulsa **×** para quitarlo. Se ven los que ha lanzado el agente desde
+que arrancó, mientras siga abierto.
+
+- **Claude Code**: los subagentes de la herramienta *Agent* (`~/.claude/projects/…/subagents`).
+- **opencode**: las sesiones hijas que crean sus subagentes.
+
+Codex y Gemini CLI todavía no.
+
 ## Ver lo que cambia el agente
 
 Mientras un agente corre en una pestaña, wicterm **vigila la carpeta del

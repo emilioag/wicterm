@@ -30,6 +30,7 @@ mod rundialog;
 mod filemenu;
 mod debug;
 mod shellcmd;
+mod subagents;
 mod project;
 
 use crate::Target;
@@ -78,6 +79,8 @@ pub enum UserEvent {
     Debug(debug::DebugEvent),
     /// A message from a background task, shown as a toast.
     Message(String),
+    /// Subagents of the coding agents in the tabs (subagents.rs).
+    Subagents(subagents::Subs),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -141,6 +144,10 @@ fn with_alpha(c: Rgba, a: f32) -> Rgba {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Hit {
+    /// A subagent row in the sidebar: open its view.
+    Subagent(String),
+    /// Its × : stop showing it.
+    SubagentClose(String),
     Tab(TabId),
     CloseTab(TabId),
     Dir(PathBuf),
@@ -363,6 +370,10 @@ enum AfterList {
 struct App {
     target: Option<Target>,
     proxy: EventLoopProxy<UserEvent>,
+    /// Subagents running under each tab's coding agent.
+    subagents: subagents::Subs,
+    /// Subagents closed by hand.
+    subagents_dismissed: std::collections::HashSet<String>,
     window: Option<Arc<Window>>,
     r: Option<Renderer>,
     writer: Option<BufWriter<UnixStream>>,
@@ -517,6 +528,8 @@ impl App {
         Self {
             target: Some(target),
             proxy,
+            subagents: subagents::Subs::new(),
+            subagents_dismissed: subagents::load_dismissed(),
             window: None,
             r: None,
             writer: None,
@@ -1618,6 +1631,12 @@ impl App {
         self.last_click = Some((Instant::now(), hit.clone()));
         match hit {
             Hit::Tab(t) => self.send(ClientMsg::SelectTab { tab: t }),
+            Hit::Subagent(id) => self.open_subagent(&id),
+            Hit::SubagentClose(id) => {
+                self.subagents_dismissed.insert(id);
+                subagents::save_dismissed(&self.subagents_dismissed);
+                self.redraw();
+            }
             Hit::CloseTab(t) => self.send(ClientMsg::CloseTab { tab: t }),
             Hit::FilesHeader => {
                 if let Some(root) = self.tree.root.clone() {
@@ -2540,6 +2559,50 @@ impl App {
                     self.hits.push((close, Hit::CloseTab(tab.id)));
                 }
                 y += row_h + gap;
+                // Subagents of the coding agent in this tab, as a tree under it.
+                let subs: Vec<subagents::Sub> = self
+                    .subagents
+                    .get(&tab.id)
+                    .map(|v| v.iter().filter(|s| !self.subagents_dismissed.contains(&s.id)).cloned().collect())
+                    .unwrap_or_default();
+                let n = subs.len();
+                for (k, sub) in subs.iter().enumerate() {
+                    if y + row_h > tabs_bottom + 0.5 {
+                        clipped = true;
+                        break 'groups;
+                    }
+                    let srect = Rect { x: tx, y, w: tw, h: row_h };
+                    let shover = srect.contains(mx, my) && dragging.is_none();
+                    if shover {
+                        r.rrect(srect.x, srect.y, srect.w, srect.h, radius, hover_bg);
+                    }
+                    let sty = text_y(y);
+                    let fade = if sub.running { 1.0 } else { 0.6 };
+                    r.text(icon_x, sty, if k + 1 == n { "└" } else { "├" }, with_alpha(muted, 0.6), false, 1);
+                    let (sg, sc) = ic.process(Some(sub.agent));
+                    let sc = sc.map(parse_color).unwrap_or(muted);
+                    r.text(label_x, sty, sg, with_alpha(sc, fade), false, 1);
+                    let sx = label_x + cw * 2.2;
+                    let cells = ((tx + tw - sx) / cw).floor().max(1.0) as usize;
+                    let label = if sub.description.is_empty() { sub.kind.clone() } else { format!("{} · {}", sub.kind, sub.description) };
+                    r.text(sx, sty, &label, with_alpha(mix(sb_fg, muted, 0.35), fade), false, cells.saturating_sub(3));
+                    self.hits.push((srect, Hit::Subagent(sub.id.clone())));
+                    if shover && !sub.running {
+                        // Finished: × closes it.
+                        let size = (row_h * 0.72).round();
+                        let close = Rect { x: tx + tw - size - inset * 0.6, y: y + (row_h - size) / 2.0, w: size, h: size };
+                        let over = close.contains(mx, my);
+                        if over {
+                            r.rrect(close.x, close.y, close.w, close.h, (5.0 * l.scale).round(), with_alpha(sb_fg, 0.12));
+                        }
+                        r.text(close.x + (close.w - cw) / 2.0, sty, "×", if over { sb_fg } else { muted }, false, 1);
+                        self.hits.push((close, Hit::SubagentClose(sub.id.clone())));
+                    } else {
+                        let (mark, mc) = if sub.running { ("●", accent) } else { ("✓", muted) };
+                        r.text(tx + tw - cw * 1.6, sty, mark, with_alpha(mc, fade), false, 1);
+                    }
+                    y += row_h + gap;
+                }
             }
             y += gap * 3.0;
         }
@@ -2592,6 +2655,14 @@ impl App {
             SidebarPanel::Outline => self.draw_outline_panel(r, l, sb, y),
             SidebarPanel::Usages => self.draw_usages_panel(r, l, sb, y),
             SidebarPanel::Debug => self.draw_debug_panel(r, l, sb, y),
+        }
+    }
+
+    /// Open a subagent's view (its task, steps and result) as a markdown preview.
+    fn open_subagent(&mut self, id: &str) {
+        let Some(sub) = self.subagents.values().flatten().find(|s| s.id == id).cloned() else { return };
+        if self.open_file(&sub.view) && !self.md_previewing() {
+            self.toggle_md_preview();
         }
     }
 
@@ -3390,6 +3461,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         self.window = Some(window);
+        subagents::spawn(self.proxy.clone());
         // Put the `wicterm` command on the PATH (silently; only when it needs no password).
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -3420,6 +3492,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Usages(done) => self.on_usages_scan(done),
             UserEvent::Debug(ev) => self.on_debug(ev),
             UserEvent::Message(m) => self.toast(m),
+            UserEvent::Subagents(s) => {
+                self.subagents = s;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
