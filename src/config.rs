@@ -863,7 +863,7 @@ theme = "wicterm"      # "wicterm" (graphite, open files as tabs in the title ba
 [sidebar]
 visible = true
 position = "left"      # "left" | "right"
-width = 30             # in cells
+width = 30             # in cells; drag the sidebar edge to resize (double-click it: back to this)
 show_files = true      # bottom panel below the tabs
 panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results)
 # Panel buttons and their order; leave one out to hide its button.

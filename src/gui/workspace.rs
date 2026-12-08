@@ -60,6 +60,9 @@ struct EditorState {
     focus_editor: bool,
     #[serde(default)]
     terminal_hidden: bool,
+    /// Sidebar width in cells, as last dragged (0: [sidebar] width).
+    #[serde(default)]
+    sidebar_width: f32,
     /// Open files of each session, by session name ([editor] files_per_session).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     sessions: std::collections::BTreeMap<String, SessionFiles>,
@@ -526,6 +529,7 @@ impl App {
             split: self.split,
             focus_editor: top.focus_editor,
             terminal_hidden: self.terminal_hidden,
+            sidebar_width: if self.sidebar_width == self.cfg.sidebar.width as f32 { 0.0 } else { self.sidebar_width },
             sessions,
         };
         serde_json::to_string_pretty(&st).unwrap_or_default()
@@ -637,6 +641,9 @@ impl App {
             self.split = st.split.clamp(0.15, 0.9);
         }
         self.terminal_hidden = st.terminal_hidden;
+        if st.sidebar_width > 0.0 {
+            self.sidebar_width = st.sidebar_width.max(12.0);
+        }
         let top = SessionFiles { files: st.files, active: st.active, focus_editor: st.focus_editor };
         self.editor_saved = st.sessions;
         if self.cfg.editor.files_per_session {

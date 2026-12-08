@@ -395,6 +395,11 @@ struct App {
     /// Last press on the divider (a double press hides the terminal).
     divider_press: Option<Instant>,
     split_drag: bool,
+    /// Sidebar width in cells (starts at [sidebar] width; dragging its edge changes it).
+    sidebar_width: f32,
+    /// Dragging the sidebar's inner edge to resize it.
+    sidebar_drag: bool,
+    sidebar_edge_press: Option<Instant>,
     editor_selecting: bool,
     /// ⌥-drag in the editor: where the column selection started (line, display column).
     editor_block: Option<(usize, usize)>,
@@ -513,6 +518,9 @@ impl App {
             terminal_hidden: false,
             divider_press: None,
             split_drag: false,
+            sidebar_width: cfg.sidebar.width as f32,
+            sidebar_drag: false,
+            sidebar_edge_press: None,
             editor_selecting: false,
             editor_block: None,
             editor_click: None,
@@ -638,7 +646,7 @@ impl App {
         let pad = self.cfg.window.padding * scale;
         let top = self.titlebar_h * scale;
         let sb_w = if self.sidebar_visible {
-            (self.cfg.sidebar.width as f32 * sb_cw + 2.0 * sb_cw).min(w * 0.6)
+            ((self.sidebar_width + 2.0) * sb_cw).min(w * 0.6)
         } else {
             0.0
         };
@@ -696,6 +704,30 @@ impl App {
         })
     }
 
+    /// The strip around the sidebar's inner edge that resizes it when dragged.
+    fn sidebar_edge(&self, l: &Layout) -> Option<Rect> {
+        let sb = l.sidebar?;
+        let half = 4.0 * l.scale;
+        let x = match self.sidebar_pos {
+            SidebarPosition::Left => sb.x + sb.w,
+            SidebarPosition::Right => sb.x,
+        };
+        Some(Rect { x: x - half, y: l.top.min(sb.y + sb.h), w: 2.0 * half, h: sb.h - l.top })
+    }
+
+    /// Sidebar width (cells) that puts its inner edge at window x.
+    fn sidebar_width_at(&self, x: f32) -> Option<f32> {
+        let r = self.r.as_ref()?;
+        let (sb_cw, _) = r.cell(FontArea::Sidebar);
+        let w = r.width as f32;
+        let px = match self.sidebar_pos {
+            SidebarPosition::Left => x,
+            SidebarPosition::Right => w - x,
+        };
+        let max = (w * 0.6 / sb_cw - 2.0).max(12.0);
+        Some((px / sb_cw - 2.0).round().clamp(12.0, max))
+    }
+
     fn sync_size(&mut self, force: bool) {
         let Some(l) = self.layout() else { return };
         // Hidden terminal: programs in it keep their size (no reflow).
@@ -748,6 +780,9 @@ impl App {
                 self.bindings = cfg.bindings();
                 self.sidebar_visible = cfg.sidebar.visible;
                 self.sidebar_pos = cfg.sidebar.position;
+                if cfg.sidebar.width != self.cfg.sidebar.width {
+                    self.sidebar_width = cfg.sidebar.width as f32;
+                }
                 self.show_files = cfg.sidebar.show_files;
                 self.panel = cfg.sidebar.panel;
                 let icon_changed = cfg.window.icon != self.cfg.window.icon;
@@ -1425,6 +1460,10 @@ impl App {
             CursorIcon::Pointer
         } else if self.split_drag || over_divider {
             CursorIcon::RowResize
+        } else if self.sidebar_drag
+            || (self.menu.is_none() && l.as_ref().and_then(|l| self.sidebar_edge(l)).is_some_and(|e| e.contains(x, y)))
+        {
+            CursorIcon::ColResize
         } else if self.editor_selecting || self.selecting {
             CursorIcon::Text
         } else if let Some(h) = self.sidebar_hit(x, y) {
@@ -2224,7 +2263,18 @@ impl App {
             SidebarPosition::Left => sb.x + sb.w - l.scale,
             SidebarPosition::Right => sb.x,
         };
-        r.rect(border_x, 0.0, l.scale.max(1.0), sb.h, mix(sb_bg, sb_fg, 0.12));
+        let edge_hot = self.sidebar_drag
+            || (self.menu.is_none() && self.sidebar_edge(l).is_some_and(|e| e.contains(self.mouse.0, self.mouse.1)));
+        if edge_hot {
+            let bw = (2.0 * l.scale).max(2.0);
+            let bx = match self.sidebar_pos {
+                SidebarPosition::Left => sb.x + sb.w - bw,
+                SidebarPosition::Right => sb.x,
+            };
+            r.rect(bx, l.top, bw, sb.h - l.top, accent);
+        } else {
+            r.rect(border_x, 0.0, l.scale.max(1.0), sb.h, mix(sb_bg, sb_fg, 0.12));
+        }
 
         let x0 = sb.x + cw;
         let inner = ((sb.w - 2.0 * cw) / cw).floor().max(4.0) as usize;
@@ -3382,7 +3432,15 @@ impl ApplicationHandler<UserEvent> for App {
                         self.report_mouse(35, b, true);
                     }
                 }
-                if self.split_drag {
+                if self.sidebar_drag {
+                    if let Some(cells) = self.sidebar_width_at(self.mouse.0) {
+                        if cells != self.sidebar_width {
+                            self.sidebar_width = cells;
+                            self.sync_size(false);
+                            self.redraw();
+                        }
+                    }
+                } else if self.split_drag {
                     if let Some(l) = self.layout() {
                         let avail = (l.term.h - l.top).max(1.0);
                         self.split = ((self.mouse.1 - l.top) / avail).clamp(0.15, 0.9);
@@ -3409,6 +3467,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let sb = self.layout().and_then(|l| l.sidebar);
                 let in_sb = sb.is_some_and(|s| s.contains(self.mouse.0, self.mouse.1));
                 let was_sb = sb.is_some_and(|s| s.contains(old.0, old.1));
+                let edge = self.layout().and_then(|l| self.sidebar_edge(&l));
+                let in_sb = in_sb || edge.is_some_and(|e| e.contains(self.mouse.0, self.mouse.1) != e.contains(old.0, old.1));
                 let top = self.layout().map(|l| l.top).unwrap_or(0.0);
                 let in_bar = self.titlebar_h > 28.0 && (self.mouse.1 < top || old.1 < top);
                 if in_sb || was_sb || in_bar || self.overlay.is_some() || self.hist.is_some() {
@@ -3471,6 +3531,27 @@ impl ApplicationHandler<UserEvent> for App {
                                 self.redraw();
                             }
                         }
+                    }
+                    return;
+                }
+                // The sidebar's inner edge: drag to resize, double-click for the configured width.
+                if bcode == 0 && !pressed && self.sidebar_drag {
+                    self.sidebar_drag = false;
+                    self.save_state();
+                    self.update_cursor_icon();
+                    return;
+                }
+                if pressed && bcode == 0 && self.layout().and_then(|l| self.sidebar_edge(&l)).is_some_and(|e| e.contains(x, y)) {
+                    let double = self.sidebar_edge_press.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                    self.sidebar_edge_press = Some(Instant::now());
+                    if double {
+                        self.sidebar_edge_press = None;
+                        self.sidebar_width = self.cfg.sidebar.width as f32;
+                        self.sync_size(false);
+                        self.save_state();
+                        self.redraw();
+                    } else {
+                        self.sidebar_drag = true;
                     }
                     return;
                 }
