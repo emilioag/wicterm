@@ -263,6 +263,8 @@ pub struct TerminalConfig {
     pub scroll_multiplier: f32,
     /// Vertical space around the separator between commands, in lines (0 = none).
     pub block_spacing: f32,
+    /// Draw the app icon's mountain at the top of every new tab.
+    pub banner: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,7 +432,7 @@ impl Default for ShellConfig {
 
 impl Default for TerminalConfig {
     fn default() -> Self {
-        Self { scrollback: 10_000, scroll_multiplier: 3.0, block_spacing: 0.8 }
+        Self { scrollback: 10_000, scroll_multiplier: 3.0, block_spacing: 0.8, banner: true }
     }
 }
 

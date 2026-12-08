@@ -43,6 +43,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Preferences: Change App Icon…", "pick_icon"),
     ("Preferences: Toggle Sidebar Position", "toggle_sidebar_position"),
     ("Wicterm: Check for Updates", "check_updates"),
+    ("Shell Command: Install 'wicterm' Command in PATH", "install_cli"),
     ("Wicterm: Update to Latest Version", "update_app"),
     ("Preferences: Increase Font Size", "font_bigger"),
     ("Preferences: Decrease Font Size", "font_smaller"),

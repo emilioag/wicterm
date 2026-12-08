@@ -90,6 +90,15 @@ El Dock cambia al guardar. También desde la paleta: *Preferences: Change App
 Icon…*, con vista previa. `wicterm icon` los lista y
 `wicterm icon NOMBRE TAMAÑO salida.png` exporta uno.
 
+Cada pestaña nueva del terminal empieza con la montaña del icono dibujada con
+bloques de colores, junto a la versión de wicterm y el nombre y la altura del
+pico. `wicterm icon banner [NOMBRE]` la imprime. Para quitarla:
+
+```toml
+[terminal]
+banner = false
+```
+
 ## Paleta de comandos
 
 ++cmd+shift+p++, como en VS Code: todos los comandos agrupados por categoría

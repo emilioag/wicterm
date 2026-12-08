@@ -859,6 +859,12 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         proxy.clone(),
     );
     let term = Arc::new(FairMutex::new(term));
+    if cfg.terminal.banner {
+        if let Some(b) = crate::icon::banner(&cfg.window.icon, ws.num_cols as usize) {
+            let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+            p.advance(&mut *term.lock(), b.as_bytes());
+        }
+    }
     drop(proxy);
     let tx = st.hub_tx.clone();
     let edit: wpty::EditState = Arc::new(std::sync::atomic::AtomicU64::new(wpty::NO_EDIT));

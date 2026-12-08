@@ -24,6 +24,19 @@ scripts/bundle.sh --install         # crea /Applications/Wicterm.app
 app; `--install` además lo copia a `/Applications`. Para usar otro icono en el
 Finder: `ICON=teide-alba scripts/bundle.sh --install`.
 
+## El comando `wicterm`
+
+Al abrirse, la app enlaza su binario
+(`/Applications/Wicterm.app/Contents/MacOS/wicterm`) en una carpeta del `PATH`
+de tu shell en la que puedas escribir sin contraseña (`/opt/homebrew/bin`,
+`/usr/local/bin`, `~/.local/bin`…), así que `wicterm` funciona en cualquier
+terminal. El enlace se rehace si mueves o actualizas la app. Si ya tienes otro
+`wicterm` en el `PATH` (por ejemplo de `cargo install`), no se toca.
+
+Si ninguna carpeta del `PATH` es escribible, ⇧⌘P › *Shell Command: Install
+'wicterm' Command in PATH* lo instala en `/usr/local/bin` pidiendo la
+contraseña de administrador.
+
 ## Actualizaciones
 
 wicterm busca versiones nuevas en las releases de GitHub al arrancar y cada 6

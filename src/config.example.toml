@@ -58,6 +58,7 @@ integration = true
 scrollback = 10000
 scroll_multiplier = 3.0
 block_spacing = 0.8    # space around the line between commands, in lines (0 = none)
+banner = true          # draw the app icon's mountain ([window] icon) at the top of new tabs
 
 [editor]               # files opened from the sidebar, in tabs above the terminal
 tab_width = 4

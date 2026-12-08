@@ -247,41 +247,124 @@ pub fn render_png(name: &str, size: u32) -> Option<Vec<u8>> {
     let mut mask = Mask::new(size, size)?;
     mask.fill_path(&shape, FillRule::Winding, true, Transform::identity());
     let t = Transform::from_scale(body / 100.0, body / 100.0).post_translate(x0, y0);
+    pm.fill_path(&shape, &paint(color(st.bg, 1.0)?), FillRule::Winding, Transform::identity(), None);
+    scene(&mut pm, &m, &st, t, Some(&mask), true)?;
+    let (r, g, b, a) = st.edge;
+    let edge = Stroke { width: (sz / 512.0).max(0.5), ..Stroke::default() };
+    pm.stroke_path(&shape, &paint(Color::from_rgba8(r, g, b, (a * 255.0) as u8)), &edge, Transform::identity(), None);
+    pm.encode_png().ok()
+}
+
+/// The mountain, sun and snow (everything but the rounded square).
+fn scene(pm: &mut Pixmap, m: &Mountain, st: &Style, t: Transform, mask: Option<&Mask>, stars: bool) -> Option<()> {
     let fill = |pm: &mut Pixmap, d: &str, c: &str| {
         if d.is_empty() || c == "none" {
             return;
         }
         if let (Some(p), Some(col)) = (parse_path(d), color(c, 1.0)) {
-            pm.fill_path(&p, &paint(col), FillRule::Winding, t, Some(&mask));
+            pm.fill_path(&p, &paint(col), FillRule::Winding, t, mask);
         }
     };
-    pm.fill_path(&shape, &paint(color(st.bg, 1.0)?), FillRule::Winding, Transform::identity(), None);
-    if st.star != "none" {
+    if stars && st.star != "none" {
         let sc = color(st.star, 1.0)?;
         for (cx, cy, r) in [(18.0, 16.0, 0.7), (31.0, 9.0, 0.5), (88.0, 12.0, 0.6), (62.0, 8.0, 0.45)] {
             if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-                pm.fill_path(&p, &paint(sc), FillRule::Winding, t, Some(&mask));
+                pm.fill_path(&p, &paint(sc), FillRule::Winding, t, mask);
             }
         }
     }
     if let Some(p) = rounded(m.sun.0, m.sun.1, 7.0, 11.0, 0.8) {
-        pm.fill_path(&p, &paint(color(st.cursor, 1.0)?), FillRule::Winding, t, Some(&mask));
+        pm.fill_path(&p, &paint(color(st.cursor, 1.0)?), FillRule::Winding, t, mask);
     }
-    fill(&mut pm, m.far, st.far);
-    fill(&mut pm, m.body, st.lit);
-    fill(&mut pm, m.shade, st.shade);
-    fill(&mut pm, m.snow, st.snow);
+    fill(pm, m.far, st.far);
+    fill(pm, m.body, st.lit);
+    fill(pm, m.shade, st.shade);
+    fill(pm, m.snow, st.snow);
     if st.ridge != "none" {
         if let (Some(p), Some(c)) = (parse_path(m.ridge), color(st.ridge, 1.0)) {
             let stroke = Stroke { width: 1.6, line_join: tiny_skia::LineJoin::Round, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
-            pm.stroke_path(&p, &paint(c), &stroke, t, Some(&mask));
+            pm.stroke_path(&p, &paint(c), &stroke, t, mask);
         }
     }
-    fill(&mut pm, m.front, st.cloud);
-    let (r, g, b, a) = st.edge;
-    let edge = Stroke { width: (sz / 512.0).max(0.5), ..Stroke::default() };
-    pm.stroke_path(&shape, &paint(Color::from_rgba8(r, g, b, (a * 255.0) as u8)), &edge, Transform::identity(), None);
-    pm.encode_png().ok()
+    fill(pm, m.front, st.cloud);
+    Some(())
+}
+
+/// Name and height shown next to the banner.
+fn caption(m: &str) -> &'static str {
+    match m {
+        "mulhacen" => "Mulhacén · 3479 m · Sierra Nevada",
+        "teide" => "Teide · 3715 m · Tenerife",
+        "aneto" => "Aneto · 3404 m · Pirineos",
+        _ => "Cervino · 4478 m · Alpes",
+    }
+}
+
+/// The icon's mountain drawn with coloured half blocks (two pixels per
+/// cell), for the top of a new terminal tab; None if `cols` is too narrow.
+pub fn banner(name: &str, cols: usize) -> Option<String> {
+    const W: u32 = 34;
+    const Y0: f32 = 14.0;
+    const Y1: f32 = 80.0;
+    if cols < W as usize + 4 {
+        return None;
+    }
+    let name = normalize(name).unwrap_or_else(|| DEFAULT.into());
+    let (mn, sn) = name.split_once('-')?;
+    let (m, st) = (mountain(mn)?, style(sn)?);
+    let k = W as f32 / 100.0;
+    let h = ((Y1 - Y0) * k).ceil() as u32;
+    let h = h + h % 2;
+    let mut pm = Pixmap::new(W, h)?;
+    scene(&mut pm, &m, &st, Transform::from_scale(k, k).post_translate(0.0, -Y0 * k), None, false)?;
+    let px = |x: u32, y: u32| pm.pixel(x, y).map(|p| p.demultiply()).filter(|c| c.alpha() >= 128).map(|c| (c.red(), c.green(), c.blue()));
+    let mut rows: Vec<String> = Vec::new();
+    for r in 0..h / 2 {
+        let mut line = String::from("  ");
+        for x in 0..W {
+            match (px(x, 2 * r), px(x, 2 * r + 1)) {
+                (None, None) => line.push_str("\x1b[0m "),
+                (Some((r, g, b)), None) => line.push_str(&format!("\x1b[0;38;2;{r};{g};{b}m▀")),
+                (None, Some((r, g, b))) => line.push_str(&format!("\x1b[0;38;2;{r};{g};{b}m▄")),
+                (Some((r, g, b)), Some((r2, g2, b2))) => line.push_str(&format!("\x1b[0;38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀")),
+            }
+        }
+        line.push_str("\x1b[0m");
+        rows.push(line);
+    }
+    // Drop empty rows above and below the drawing.
+    let empty = |l: &String| !l.contains('▀') && !l.contains('▄');
+    while rows.first().is_some_and(empty) {
+        rows.remove(0);
+    }
+    while rows.last().is_some_and(empty) {
+        rows.pop();
+    }
+    let text = [
+        format!("\x1b[1;38;2;{}m{}\x1b[0m", rgb(st.cursor), format!("wicterm {}", env!("CARGO_PKG_VERSION"))),
+        format!("\x1b[2m{}\x1b[0m", caption(mn)),
+    ];
+    let cap_len = caption(mn).chars().count().max(16);
+    if cols >= W as usize + 6 + cap_len && rows.len() >= 2 {
+        let at = rows.len().saturating_sub(2) / 2;
+        for (i, t) in text.iter().enumerate() {
+            rows[at + i].push_str("    ");
+            rows[at + i].push_str(t);
+        }
+    }
+    let mut out = String::from("\r\n");
+    for r in rows {
+        out.push_str(&r);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    Some(out)
+}
+
+/// "#RRGGBB" as "r;g;b" for an SGR truecolor sequence.
+fn rgb(hex: &str) -> String {
+    let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xffffff);
+    format!("{};{};{}", v >> 16 & 255, v >> 8 & 255, v & 255)
 }
 
 /// `wicterm icon [list | <name> <size> <out.png>]`
@@ -307,7 +390,16 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             std::fs::write(out, png)?;
             Ok(())
         }
-        _ => anyhow::bail!("usage: wicterm icon [list | <name> <size> <out.png>]"),
+        [a] if a == "banner" => {
+            let name = crate::config::Config::load().window.icon;
+            print!("{}", banner(&name, 80).unwrap_or_default());
+            Ok(())
+        }
+        [a, name] if a == "banner" => {
+            print!("{}", banner(name, 80).ok_or_else(|| anyhow::anyhow!("unknown icon `{name}`"))?);
+            Ok(())
+        }
+        _ => anyhow::bail!("usage: wicterm icon [list | banner [<name>] | <name> <size> <out.png>]"),
     }
 }
 
@@ -346,5 +438,21 @@ mod tests {
             let png = render_png(&n, 64).unwrap();
             assert_eq!(&png[1..4], b"PNG");
         }
+    }
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::*;
+
+    #[test]
+    fn banner_for_every_icon_and_none_when_narrow() {
+        for n in names() {
+            let b = banner(&n, 80).unwrap();
+            assert!(b.contains('▀') && b.contains("wicterm"), "{n}");
+        }
+        assert!(banner("teide-alba", 20).is_none());
+        // Without room for the caption, just the drawing.
+        assert!(!banner("teide-alba", 40).unwrap().contains("Teide"));
     }
 }

@@ -28,6 +28,7 @@ mod docker;
 mod rundialog;
 mod filemenu;
 mod debug;
+mod shellcmd;
 mod project;
 
 use crate::Target;
@@ -74,6 +75,8 @@ pub enum UserEvent {
     Usages(usages::ScanDone),
     /// The debugger's connection to the program (debug.rs).
     Debug(debug::DebugEvent),
+    /// A message from a background task, shown as a toast.
+    Message(String),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -954,6 +957,12 @@ impl App {
                 self.redraw();
             }
             "check_updates" => self.check_updates(true),
+            "install_cli" => {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = proxy.send_event(UserEvent::Message(shellcmd::install()));
+                });
+            }
             "update_app" => self.start_update(),
             "command_palette" => {
                 let open = self.quick.as_ref().is_some_and(|q| q.icons || q.query.text().starts_with('>'));
@@ -3368,6 +3377,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         self.window = Some(window);
+        // Put the `wicterm` command on the PATH (silently; only when it needs no password).
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            if let shellcmd::Outcome::Linked(p) = shellcmd::ensure() {
+                let _ = proxy.send_event(UserEvent::Message(format!("`wicterm` command installed ({})", p.display())));
+            }
+        });
         if let Err(e) = self.connect() {
             self.fatal = Some(format!("{e:#}"));
             el.exit();
@@ -3390,6 +3406,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Pr(ev) => self.on_pr(ev),
             UserEvent::Usages(done) => self.on_usages_scan(done),
             UserEvent::Debug(ev) => self.on_debug(ev),
+            UserEvent::Message(m) => self.toast(m),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
