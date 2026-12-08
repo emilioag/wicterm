@@ -170,18 +170,6 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-/// The git repository around `dir`, else `dir` itself.
-fn project_root(dir: &Path) -> PathBuf {
-    let mut d = Some(dir);
-    while let Some(p) = d {
-        if p.join(".git").exists() {
-            return p.to_path_buf();
-        }
-        d = p.parent();
-    }
-    dir.to_path_buf()
-}
-
 fn skip_dir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
@@ -395,14 +383,18 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
     (t.environment, configs)
 }
 
-/// Everything runnable found in the project (without Current File).
-fn detect(root: &Path, shallow: bool) -> (Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
+/// Everything runnable found in the project (without Current File); with
+/// `auto` false only the hand-written configurations.
+fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
     let mut configs = Vec::new();
 
     // Hand-written configurations come first.
     let (env, user) = load_user(root);
     let toml_env = env;
     configs.extend(user);
+    if !auto {
+        return (configs, python_envs(root), toml_env);
+    }
 
     // Python: web apps, Django, scripts.
     let py = python_files(root, if shallow { 1 } else { 4 });
@@ -691,8 +683,14 @@ fn current_file_config(path: &Path) -> Option<RunConfig> {
 
 impl App {
     /// The project the run menu works on.
+    /// The wicterm project (nothing is detected outside one).
     fn run_root(&self) -> Option<PathBuf> {
-        self.tree.root.as_deref().map(project_root)
+        self.project.clone()
+    }
+
+    /// Look at the project again on the next refresh (its settings changed).
+    pub(super) fn run_rescan(&mut self) {
+        self.run.scanned = None;
     }
 
     /// Look at the project again if it changed or `force`; keep Current File current.
@@ -702,7 +700,7 @@ impl App {
         if changed || force || self.run.scanned.is_none() {
             if let Some(root) = &root {
                 let shallow = Some(root.as_path()) == dirs::home_dir().as_deref() || root == Path::new("/");
-                let (configs, envs, toml_env) = detect(root, shallow);
+                let (configs, envs, toml_env) = detect(root, shallow, self.cfg.run.detect);
                 self.run.configs = configs;
                 self.run.envs = envs;
                 self.run.toml_env = toml_env;
@@ -805,7 +803,7 @@ impl App {
         self.run.configs.iter().find(|c| &c.id == id)
     }
 
-    fn run_env(&self) -> Option<&PyEnv> {
+    pub(super) fn run_env(&self) -> Option<&PyEnv> {
         let n = self.run.env.as_ref()?;
         self.run.envs.iter().find(|e| &e.name == n)
     }
@@ -839,6 +837,16 @@ impl App {
         };
         let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
         let line = command_line(&c, env);
+        // A debug session in the run tab ends with what ran there.
+        if self.debug_active() {
+            self.debug_disconnect(true);
+        }
+        self.run_line(&c, line, "Run");
+    }
+
+    /// Type `line` in the run tab (stopping what runs there first), or in a
+    /// new tab if there is none. `what` names it in the toast ("Run", "Debug").
+    pub(super) fn run_line(&mut self, c: &RunConfig, line: String, what: &str) {
         // ▶ right after ■: keep the tab, it runs again.
         self.run.closing = None;
         if self.terminal_hidden && !self.files.is_empty() {
@@ -859,11 +867,15 @@ impl App {
             self.run.pending = Some(Pending { line, tab: None, known, at: Instant::now() + Duration::from_secs(10) });
             self.send(ClientMsg::NewTab { cwd: Some(c.cwd.clone()) });
         }
-        self.toast(format!("▶ {}", c.name));
+        self.toast(format!("{what}: {}", c.name));
     }
 
     /// ■: interrupt what runs in the run tab.
     pub(super) fn run_stop(&mut self) {
+        let debugging = self.debug_active();
+        if debugging {
+            self.debug_disconnect(true);
+        }
         match self.run_tab_alive() {
             Some(tab) => {
                 // Ctrl-C lets the program shut down cleanly (docker compose
@@ -872,6 +884,7 @@ impl App {
                 self.run.pending = None;
                 self.run.closing = Some((tab, Instant::now() + STOP_GRACE));
             }
+            None if debugging => {}
             None => self.toast("nothing is running"),
         }
     }
@@ -997,10 +1010,14 @@ impl App {
     /// Open .wicterm/run.toml, writing a starting one if there is none.
     pub(super) fn run_edit(&mut self) {
         self.run_refresh(false);
-        let Some(root) = self.run.root.clone() else {
-            self.toast("no project folder");
+        let Some(root) = self.run.root.clone().or_else(|| self.project_candidate()) else {
+            self.toast("cd to the project's folder first: the home folder can't be a project");
             return;
         };
+        // Writing run.toml makes the folder a project.
+        if self.project.is_none() {
+            let _ = super::project::create(&root);
+        }
         let path = root.join(".wicterm/run.toml");
         if !path.exists() {
             let mut t = String::from(
@@ -1033,6 +1050,9 @@ impl App {
                 self.toast(format!("{}: {e}", path.display()));
                 return;
             }
+        }
+        if self.project.is_none() {
+            self.project_update();
         }
         if self.open_file(&path) {
             self.focus_editor = true;
@@ -1080,8 +1100,20 @@ impl App {
         r.text(stop.x + (stop.w - icon_w) / 2.0, ty, glyph, color, false, 1);
         hits.push((stop, Hit::Action("run_stop")));
 
+        // Debug (the bug).
+        let dbg = Rect { x: stop.x - gap - pill_h, ..stop };
+        let over = dbg.contains(mx, my);
+        let debugging = self.debug_active();
+        if over || debugging {
+            r.rrect(dbg.x, dbg.y, dbg.w, dbg.h, radius, if debugging { with_alpha(green, 0.16) } else { hover_bg });
+        }
+        let glyph = ic.panel_debug();
+        let python = self.run_selected().is_some_and(|c| super::debug::debug_command(&c.command, "x:0").is_some());
+        r.text(dbg.x + (dbg.w - icon_w) / 2.0, ty, glyph, if python { green } else { with_alpha(muted, 0.5) }, false, 1);
+        hits.push((dbg, Hit::Action("debug")));
+
         // ▶ run (↻ rerun while running).
-        let run = Rect { x: stop.x - gap - pill_h, ..stop };
+        let run = Rect { x: dbg.x - gap - pill_h, ..stop };
         let over = run.contains(mx, my);
         if over {
             r.rrect(run.x, run.y, run.w, run.h, radius, hover_bg);
@@ -1130,7 +1162,7 @@ mod tests {
         std::fs::write(root.join("backend/app/__init__.py"), "").unwrap();
         std::fs::write(root.join("backend/app/main.py"), "from fastapi import FastAPI\n\napp: FastAPI = FastAPI(title='x')\n").unwrap();
         std::fs::write(root.join("tool.py"), "def main(): pass\nif __name__ == \"__main__\":\n    main()\n").unwrap();
-        let (configs, envs, _) = detect(&root, false);
+        let (configs, envs, _) = detect(&root, false, true);
         let api = configs.iter().find(|c| c.detail.starts_with("FastAPI")).expect("fastapi found");
         assert_eq!(api.name, "app");
         assert_eq!(api.command, "python -m uvicorn app.main:app --reload");

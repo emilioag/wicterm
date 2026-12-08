@@ -37,7 +37,9 @@ pub fn action_names() -> Vec<String> {
 
 /// (label, command) for every command in the palette.
 const COMMANDS: &[(&str, &str)] = &[
-    ("Preferences: Open Settings (config.toml)", "open_config"),
+    ("Preferences: Open User Settings (config.toml)", "open_config"),
+    ("Preferences: Open Project Settings (.wicterm/settings.toml)", "open_project_settings"),
+    ("Project: Make Current Folder a Wicterm Project", "make_project"),
     ("Preferences: Change App Icon…", "pick_icon"),
     ("Preferences: Toggle Sidebar Position", "toggle_sidebar_position"),
     ("Wicterm: Check for Updates", "check_updates"),
@@ -76,6 +78,16 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Run: Stop", "run_stop"),
     ("Run: Select Configuration / Environment…", "run_menu"),
     ("Run: Edit Configurations…", "run_edit"),
+    ("Debug: Debug Selected Configuration", "debug"),
+    ("Debug: Resume", "debug_resume"),
+    ("Debug: Pause", "debug_pause"),
+    ("Debug: Step Over", "debug_step_over"),
+    ("Debug: Step Into", "debug_step_into"),
+    ("Debug: Step Out", "debug_step_out"),
+    ("Debug: Stop", "debug_stop"),
+    ("Debug: Toggle Breakpoint", "toggle_breakpoint"),
+    ("Debug: Remove All Breakpoints", "clear_breakpoints"),
+    ("View: Show Debug", "toggle_debug"),
     ("Terminal: New Tab", "new_tab"),
     ("Terminal: Close Tab", "close_tab"),
     ("Terminal: Next Tab", "next_tab"),

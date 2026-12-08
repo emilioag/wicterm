@@ -27,6 +27,8 @@ mod run;
 mod docker;
 mod rundialog;
 mod filemenu;
+mod debug;
+mod project;
 
 use crate::Target;
 use crate::client;
@@ -70,6 +72,8 @@ pub enum UserEvent {
     Pr(prreview::PrEvent),
     /// Find usages: the text search finished.
     Usages(usages::ScanDone),
+    /// The debugger's connection to the program (debug.rs).
+    Debug(debug::DebugEvent),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -181,6 +185,8 @@ enum Hit {
     Pr(prreview::PrHit),
     /// Something in the run configurations dialog.
     RunDlg(rundialog::DlgHit),
+    /// Something in the Debug panel.
+    Debug(debug::DebugHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -473,6 +479,13 @@ struct App {
     usages_stash: HashMap<proto::SessionId, usages::Usages>,
     run: run::Run,
     run_dialog: Option<rundialog::Dialog>,
+    debug: debug::Debug,
+    /// The wicterm project the terminal is in (a folder with .wicterm/).
+    project: Option<PathBuf>,
+    /// When the project's settings file was last read.
+    project_mtime: Option<SystemTime>,
+    /// The terminal's folder the file tree last followed.
+    tree_cwd: Option<PathBuf>,
     /// Action chosen in the command palette, run once the loop is idle
     /// (actions need the event loop).
     pending_action: Option<String>,
@@ -585,6 +598,10 @@ impl App {
             usages_stash: HashMap::new(),
             run: run::Run::default(),
             run_dialog: None,
+            debug: debug::Debug::default(),
+            project: None,
+            project_mtime: None,
+            tree_cwd: None,
             pending_action: None,
             recent_cmds: Vec::new(),
             updates: updates::Updates::default(),
@@ -797,24 +814,42 @@ impl App {
     // ----------------------------------------------------------------- config
 
     fn check_config(&mut self) {
+        self.reload_config(false);
+    }
+
+    /// Read the config again if it (or the project's settings) changed, or
+    /// `force` (the project changed).
+    fn reload_config(&mut self, force: bool) {
         self.last_cfg_check = Instant::now();
         let m = mtime();
-        if m == self.cfg_mtime {
+        let pm = self.project.as_deref().and_then(|p| std::fs::metadata(config::project_settings(p)).and_then(|m| m.modified()).ok());
+        if !force && m == self.cfg_mtime && pm == self.project_mtime {
             return;
         }
         self.cfg_mtime = m;
-        match Config::try_load() {
+        self.project_mtime = pm;
+        match Config::try_load_for(self.project.as_deref()) {
             Ok(cfg) => {
                 let font_changed = cfg.font != self.cfg.font;
                 self.theme = Theme::from(&cfg.colors);
                 self.bindings = cfg.bindings();
-                self.sidebar_visible = cfg.sidebar.visible;
-                self.sidebar_pos = cfg.sidebar.position;
-                if cfg.sidebar.width != self.cfg.sidebar.width {
-                    self.sidebar_width = cfg.sidebar.width as f32;
+                // Only what changed: moving between projects keeps the panel shown.
+                let (old, new) = (&self.cfg.sidebar, &cfg.sidebar);
+                if new.visible != old.visible {
+                    self.sidebar_visible = new.visible;
                 }
-                self.show_files = cfg.sidebar.show_files;
-                self.panel = cfg.sidebar.panel;
+                if new.position != old.position {
+                    self.sidebar_pos = new.position;
+                }
+                if new.width != old.width {
+                    self.sidebar_width = new.width as f32;
+                }
+                if new.show_files != old.show_files {
+                    self.show_files = new.show_files;
+                }
+                if new.panel != old.panel {
+                    self.panel = new.panel;
+                }
                 let icon_changed = cfg.window.icon != self.cfg.window.icon;
                 if cfg.window.theme.titlebar_tabs() != self.cfg.window.theme.titlebar_tabs() {
                     self.toast("theme changed: reopen wicterm to update the title bar");
@@ -839,8 +874,13 @@ impl App {
                 if font_changed {
                     self.apply_font();
                 }
+                self.apply_exclude();
+                // A run.toml-less project may now detect (or not) its configurations.
+                self.run_rescan();
                 self.sync_size(false);
-                self.toast("config reloaded");
+                if !force {
+                    self.toast("config reloaded");
+                }
             }
             Err(e) => self.toast(format!("config error: {e}")),
         }
@@ -894,6 +934,8 @@ impl App {
             "run_stop" => self.run_stop(),
             "run_menu" => self.run_menu(),
             "run_edit" => self.run_dialog_open(),
+            "debug" | "debug_resume" | "debug_pause" | "debug_step_over" | "debug_step_into" | "debug_step_out"
+            | "debug_stop" | "toggle_breakpoint" | "clear_breakpoints" => self.debug_action(name),
             "toggle_editor_focus" => {
                 if self.terminal_hidden && !self.files.is_empty() {
                     // Focusing the terminal brings it back.
@@ -962,6 +1004,7 @@ impl App {
             "toggle_review" => self.toggle_panel(SidebarPanel::Review),
             "toggle_outline" => self.toggle_panel(SidebarPanel::Outline),
             "toggle_usages" => self.toggle_panel(SidebarPanel::Usages),
+            "toggle_debug" => self.toggle_panel(SidebarPanel::Debug),
             "prev_command" | "next_command" => {
                 if let Some(t) = self.active_tab() {
                     let dir = if name == "prev_command" { -1 } else { 1 };
@@ -1016,6 +1059,8 @@ impl App {
                 self.apply_font();
             }
             "open_config" => self.open_config(),
+            "open_project_settings" => self.open_project_settings(),
+            "make_project" => self.make_current_project(),
             "scroll_page_up" | "scroll_page_down" => {
                 if let Some(t) = self.active_tab() {
                     let rows = self.frame.as_ref().map(|f| f.rows as i32).unwrap_or(24);
@@ -1505,8 +1550,12 @@ impl App {
                 _ => CursorIcon::Pointer,
             }
         } else if self.editor_geom.is_some_and(|g| g.text.contains(x, y)) && !self.files.is_empty() {
+            let ed_cw = self.r.as_ref().map(|r| r.cell(FontArea::Editor).0).unwrap_or(8.0);
+            let in_gutter = self.editor_geom.is_some_and(|g| x < g.x0 - ed_cw * 0.5);
             if self.review_index().is_some() {
                 CursorIcon::Default
+            } else if in_gutter {
+                CursorIcon::Pointer // a click sets / removes a breakpoint
             } else if self.mods.super_key() {
                 CursorIcon::Pointer // ⌘-click: go to definition (⌘⇧: find usages)
             } else {
@@ -1564,6 +1613,7 @@ impl App {
             }
             Hit::Symbol(i) => self.outline_jump(i),
             Hit::Usage(h) => self.usages_click(h),
+            Hit::Debug(h) => self.debug_click(h),
             Hit::Dir(p) => {
                 // First click toggles; a double click undoes that toggle and cds into it.
                 self.tree.toggle(&p);
@@ -1814,8 +1864,7 @@ impl App {
     }
 
     fn on_session_changed(&mut self) {
-        let cwd = self.active_cwd();
-        self.tree.set_root(cwd);
+        self.project_update();
         if let (Some(w), Some(s)) = (&self.window, &self.session) {
             let title = s
                 .tabs
@@ -2520,6 +2569,7 @@ impl App {
             SidebarPanel::Review => self.draw_review_panel(r, l, sb, y),
             SidebarPanel::Outline => self.draw_outline_panel(r, l, sb, y),
             SidebarPanel::Usages => self.draw_usages_panel(r, l, sb, y),
+            SidebarPanel::Debug => self.draw_debug_panel(r, l, sb, y),
         }
     }
 
@@ -2570,6 +2620,9 @@ impl App {
         }
         if self.git.msg_focus {
             return Some(&mut self.git.message);
+        }
+        if self.debug.field_focus {
+            return Some(&mut self.debug.field);
         }
         if let Some(q) = &mut self.quick {
             return Some(&mut q.query);
@@ -2788,6 +2841,7 @@ impl App {
                     SidebarPanel::Files => ic.panel_files(),
                     SidebarPanel::Outline => ic.panel_outline(),
                     SidebarPanel::Usages => ic.panel_usages(),
+                    SidebarPanel::Debug => ic.panel_debug(),
                     SidebarPanel::History => ic.panel_history(),
                     SidebarPanel::Git => ic.panel_git(),
                     SidebarPanel::Review => ic.panel_review(),
@@ -3335,6 +3389,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Update(ev) => self.on_update(ev),
             UserEvent::Pr(ev) => self.on_pr(ev),
             UserEvent::Usages(done) => self.on_usages_scan(done),
+            UserEvent::Debug(ev) => self.on_debug(ev),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
@@ -3447,7 +3502,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.tree_edit.is_some() && self.tree_edit_key(&event) {
                     return;
                 }
-                if self.git_key(&event) {
+                if self.git_key(&event) || self.debug_key(&event) {
                     return;
                 }
                 let modal = self.overlay.is_some() || self.hist.is_some() || self.quick.is_some() || self.menu.is_some();
@@ -3482,7 +3537,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(ch) = input::chord(&event, self.mods) {
                     if let Some(action) = self.bindings.get(&ch).cloned() {
                         let modal = self.overlay.is_some() || self.hist.is_some() || self.quick.is_some();
-                        if !modal || self.mods.super_key() {
+                        // F7/F8/F9 step only while debugging; otherwise they reach the terminal.
+                        let idle_step = action.starts_with("debug_") && !self.debug_active();
+                        if (!modal || self.mods.super_key()) && !idle_step {
                             if action == "sessions" && self.overlay.is_some() {
                                 self.overlay = None;
                                 self.redraw();
@@ -3528,6 +3585,16 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hover_moved(self.mouse.0, self.mouse.1);
                 }
                 self.update_cursor_icon();
+                // The faint breakpoint dot follows the mouse along the gutter.
+                if let (Some(g), Some(r)) = (self.editor_geom, self.r.as_ref()) {
+                    let (cw, ch) = r.cell(FontArea::Editor);
+                    let row = |(x, y): (f32, f32)| {
+                        (g.text.contains(x, y) && x < g.x0 - cw * 0.5).then(|| ((y - g.text.y) / ch).floor() as i32)
+                    };
+                    if row(old) != row(self.mouse) {
+                        self.redraw();
+                    }
+                }
                 if self.selecting {
                     if let (Some(c), Some((a, _))) = (self.cell_at(self.mouse.0, self.mouse.1), self.selection) {
                         self.selection = Some((a, c));
@@ -3606,6 +3673,10 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 if pressed && self.git.msg_focus && !matches!(self.sidebar_hit(x, y), Some(Hit::Git(git::GitHit::Message))) {
                     self.git.msg_focus = false;
+                    self.redraw();
+                }
+                if pressed && self.debug.field_focus && !matches!(self.sidebar_hit(x, y), Some(Hit::Debug(debug::DebugHit::Field))) {
+                    self.debug.field_focus = false;
                     self.redraw();
                 }
                 if pressed {
@@ -3871,6 +3942,8 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if self.panel == SidebarPanel::Usages {
                         let s = self.usages.scroll as i32 - n;
                         self.usages.scroll = s.max(0) as usize;
+                    } else if self.panel == SidebarPanel::Debug {
+                        self.debug_scroll(n);
                     } else if self.panel == SidebarPanel::Review {
                         let s = self.pr.list_scroll as i32 - n;
                         self.pr.list_scroll = s.max(0) as usize;

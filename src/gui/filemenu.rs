@@ -134,6 +134,8 @@ pub const F_NEW_FILE: u8 = 11;
 pub const F_NEW_FOLDER: u8 = 12;
 pub const F_RENAME: u8 = 13;
 pub const F_TRASH: u8 = 14;
+pub const F_PROJECT: u8 = 15;
+pub const F_PROJECT_SETTINGS: u8 = 16;
 
 /// "Choose Application…" in the Open With submenu.
 pub const OPEN_WITH_OTHER: u8 = 255;
@@ -192,6 +194,13 @@ impl App {
         push("Open With\t›", MenuAction::Sub(0));
         push("Reveal in Finder", MenuAction::File(F_REVEAL));
         push("Open in Terminal", MenuAction::File(F_TERMINAL));
+        if is_dir {
+            if path.join(".wicterm").is_dir() {
+                push("Project Settings…", MenuAction::File(F_PROJECT_SETTINGS));
+            } else if Some(path.as_path()) != dirs::home_dir().as_deref() {
+                push("Open as Wicterm Project", MenuAction::File(F_PROJECT));
+            }
+        }
         push("", sep);
         push("New File…", MenuAction::File(F_NEW_FILE));
         push("New Folder…", MenuAction::File(F_NEW_FOLDER));
@@ -275,6 +284,15 @@ impl App {
                 }
             }
             F_REVEAL => reveal(&t.path),
+            F_PROJECT => {
+                self.make_project(&t.path);
+            }
+            F_PROJECT_SETTINGS => {
+                if let Ok(p) = super::project::create(&t.path) {
+                    self.open_file(&p);
+                    self.focus_editor = true;
+                }
+            }
             F_TERMINAL => {
                 self.focus_editor = false;
                 self.type_text(&format!("cd {}\r", shell_quote(&dir)));

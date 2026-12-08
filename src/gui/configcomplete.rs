@@ -149,6 +149,10 @@ impl App {
     /// Whether `path` is the config file wicterm reads.
     fn is_config_file(&self, path: &Path) -> bool {
         let cfg = config::Config::path();
+        // A project's settings take the same keys.
+        if path.ends_with(".wicterm/settings.toml") {
+            return true;
+        }
         path == cfg || matches!((path.canonicalize(), cfg.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
 

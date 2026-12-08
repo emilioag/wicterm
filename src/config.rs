@@ -25,9 +25,36 @@ pub struct Config {
     pub updates: UpdatesConfig,
     pub ai: AiConfig,
     pub icons: IconsConfig,
+    pub files: FilesConfig,
+    pub run: RunSettings,
     /// Map of key chord ("cmd+t", "cmd+shift+]") to action name.
     /// Entries here are merged over the default bindings; use "none" to unbind.
     pub keybindings: HashMap<String, String>,
+}
+
+/// Files hidden from the file tree and ⌘P.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+    /// Glob patterns ("*.pyc", "node_modules", "docs/build"): one without "/"
+    /// matches a name at any depth, one with "/" a path from the project root.
+    pub exclude: Vec<String>,
+}
+
+/// Run / debug configurations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunSettings {
+    /// In a wicterm project, detect what can run (FastAPI, Django, scripts,
+    /// package.json…); false: only `.wicterm/run.toml` and Current File.
+    /// Outside a project nothing is detected.
+    pub detect: bool,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self { detect: true }
+    }
 }
 
 /// Which icons to draw (sidebar, file tree, tabs, title bar…).
@@ -176,13 +203,16 @@ pub enum SidebarPanel {
     Outline,
     /// Where the symbol last searched for is used (find usages).
     Usages,
+    /// The Python debugger: frames, variables and watches.
+    Debug,
 }
 
 impl SidebarPanel {
-    pub const DEFAULT_ORDER: [SidebarPanel; 6] = [
+    pub const DEFAULT_ORDER: [SidebarPanel; 7] = [
         SidebarPanel::Files,
         SidebarPanel::Outline,
         SidebarPanel::Usages,
+        SidebarPanel::Debug,
         SidebarPanel::History,
         SidebarPanel::Git,
         SidebarPanel::Review,
@@ -198,7 +228,7 @@ pub struct SidebarConfig {
     pub width: u16,
     /// Show the bottom panel (file tree or command history) below the tab list.
     pub show_files: bool,
-    /// Which bottom panel to show: "files", "outline", "history", "git", "review" or "usages".
+    /// Which bottom panel to show: "files", "outline", "history", "git", "review", "usages" or "debug".
     pub panel: SidebarPanel,
     /// The panel buttons, in this order (a panel left out has no button; its
     /// shortcut still shows it).
@@ -338,6 +368,8 @@ impl Default for Config {
             updates: UpdatesConfig::default(),
             ai: AiConfig::default(),
             icons: IconsConfig::default(),
+            files: FilesConfig::default(),
+            run: RunSettings::default(),
             keybindings: HashMap::new(),
         }
     }
@@ -499,12 +531,22 @@ impl Config {
     }
 
     pub fn try_load() -> anyhow::Result<Self> {
+        Self::try_load_for(None)
+    }
+
+    /// The global config with the settings of `project` (its
+    /// `.wicterm/settings.toml`) over it, like VS Code's workspace settings.
+    pub fn try_load_for(project: Option<&std::path::Path>) -> anyhow::Result<Self> {
         let path = Self::path();
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let text = std::fs::read_to_string(&path)?;
-        Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+        let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
+        let Some(ppath) = project.map(project_settings).filter(|p| p.exists()) else {
+            return Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+        };
+        let global: toml::Table = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let ptext = std::fs::read_to_string(&ppath)?;
+        let local: toml::Table = toml::from_str(&ptext).map_err(|e| anyhow::anyhow!("{}: {e}", ppath.display()))?;
+        let merged = merge_settings(global, local);
+        Self::parse(&toml::to_string(&merged)?).map_err(|e| anyhow::anyhow!("{}: {e}", ppath.display()))
     }
 
     /// Parse a config file. Colours start from the theme's palette and each
@@ -580,6 +622,13 @@ impl Config {
             ("cmd+alt+t", "toggle_terminal"),
             ("cmd+shift+r", "run"),
             ("cmd+f2", "run_stop"),
+            ("shift+f9", "debug"),
+            ("f9", "debug_resume"),
+            ("f8", "debug_step_over"),
+            ("f7", "debug_step_into"),
+            ("shift+f8", "debug_step_out"),
+            ("cmd+f8", "toggle_breakpoint"),
+            ("cmd+alt+d", "toggle_debug"),
             ("ctrl+alt+r", "run_menu"),
             ("cmd+r", "history"),
             ("cmd+up", "prev_command"),
@@ -648,6 +697,39 @@ pub fn normalize_chord(s: &str) -> String {
     }
     out.push_str(&key);
     out
+}
+
+/// A project's settings file.
+pub fn project_settings(root: &std::path::Path) -> PathBuf {
+    root.join(".wicterm/settings.toml")
+}
+
+/// `local` over `global`, table by table; other values (arrays too) are
+/// replaced, except `files.exclude`, which adds to the global list.
+pub fn merge_settings(mut global: toml::Table, local: toml::Table) -> toml::Table {
+    fn deep(dst: &mut toml::Table, src: toml::Table) {
+        for (k, v) in src {
+            match (dst.get_mut(&k), v) {
+                (Some(toml::Value::Table(d)), toml::Value::Table(s)) => deep(d, s),
+                (_, v) => {
+                    dst.insert(k, v);
+                }
+            }
+        }
+    }
+    let global_exclude = global.get("files").and_then(|f| f.get("exclude")).and_then(|e| e.as_array()).cloned();
+    deep(&mut global, local);
+    if let (Some(mut all), Some(files)) = (global_exclude, global.get_mut("files").and_then(|f| f.as_table_mut())) {
+        if let Some(toml::Value::Array(mine)) = files.get("exclude") {
+            for v in mine {
+                if !all.contains(v) {
+                    all.push(v.clone());
+                }
+            }
+        }
+        files.insert("exclude".into(), toml::Value::Array(all));
+    }
+    global
 }
 
 /// Parse "#rrggbb" (or "rrggbb") to linear-ish float RGBA in sRGB space.
@@ -865,9 +947,9 @@ visible = true
 position = "left"      # "left" | "right"
 width = 30             # in cells; drag the sidebar edge to resize (double-click it: back to this)
 show_files = true      # bottom panel below the tabs
-panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results)
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results) | "debug" (debugger)
 # Panel buttons and their order; leave one out to hide its button.
-panels = ["files", "outline", "usages", "history", "git", "review"]
+panels = ["files", "outline", "usages", "debug", "history", "git", "review"]
 show_hidden = false
 file_icon_scale = 1.6  # size of the file tree icons, relative to its font
 panel_icon_scale = 1.6 # size of the panel buttons' icons, relative to the sidebar font
@@ -908,6 +990,12 @@ language = "auto"      # language of the explanations ("auto" = the system's)
 
 [icons]                # one set everywhere: file tree, tabs, panels, title bar
 set = "auto"           # "auto" (devicons with a Nerd Font, else unicode) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
+
+[files]                # what the file tree and ⌘P leave out (a project's .wicterm/settings.toml adds its own)
+exclude = []           # glob patterns: "*.pyc", "__pycache__", "node_modules", "docs/build" (with "/": from the project root)
+
+[run]                  # run / debug configurations (title bar), in wicterm projects (folders with .wicterm/)
+detect = true          # detect what can run (FastAPI, Flask, Django, scripts, package.json…); false: only .wicterm/run.toml
 
 [colors]               # overrides the theme's colours; uncomment what you want to change
 scheme = "auto"        # "auto" (the window theme's) | "catppuccin-mocha" | "catppuccin-macchiato" | "catppuccin-frappe" | "catppuccin-latte" | "monokai" | "dracula" | "nord" | "gruvbox-dark" | "tokyo-night" | "one-dark" | "solarized-dark" | "rose-pine"
@@ -955,6 +1043,17 @@ mod tests {
         // ...and the example itself parses to the default look.
         let c = Config::parse(EXAMPLE).unwrap();
         assert_eq!(c.colors.background, "#111112");
+    }
+
+    #[test]
+    fn project_settings_over_global() {
+        let g: toml::Table = toml::from_str("[editor]\ntab_width = 4\nlsp = true\n[files]\nexclude = [\"*.pyc\"]\n").unwrap();
+        let l: toml::Table = toml::from_str("[editor]\ntab_width = 2\n[files]\nexclude = [\".wicterm\", \"*.pyc\"]\n[run]\ndetect = false\n").unwrap();
+        let c = Config::parse(&toml::to_string(&merge_settings(g, l)).unwrap()).unwrap();
+        assert_eq!(c.editor.tab_width, 2);
+        assert!(c.editor.lsp);
+        assert_eq!(c.files.exclude, ["*.pyc", ".wicterm"]);
+        assert!(!c.run.detect);
     }
 
     #[test]

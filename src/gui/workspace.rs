@@ -103,7 +103,7 @@ pub struct Hover {
 }
 
 /// Resolved path (the file itself may not exist yet: then its folder is resolved).
-fn canonical(p: &Path) -> PathBuf {
+pub(super) fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
         (Some(d), Some(n)) => std::fs::canonicalize(d).map(|d| d.join(n)).unwrap_or_else(|_| p.to_path_buf()),
         _ => p.to_path_buf(),
@@ -1193,6 +1193,20 @@ impl App {
             f.focus = 2;
         }
         self.close_completion();
+        // The gutter: breakpoint on / off.
+        if let (Some(g), Some(r)) = (self.editor_geom, self.r.as_ref()) {
+            let (cw, ch) = r.cell(crate::config::FontArea::Editor);
+            if x >= g.text.x && x < g.x0 - cw * 0.5 && !self.mods.super_key() {
+                let hit = self.files.get(self.active_file).and_then(|ed| {
+                    let line = ed.scroll_y + ((y - g.text.y) / ch).floor().max(0.0) as usize;
+                    (line < ed.rope.len_lines()).then(|| (ed.path.clone(), line))
+                });
+                if let Some((path, line)) = hit {
+                    self.toggle_breakpoint_at(&path, line);
+                }
+                return;
+            }
+        }
         let Some(c) = self.editor_char_at(x, y) else { return };
         let count = match self.editor_click {
             Some((t, p, n)) if t.elapsed() < Duration::from_millis(400) && p.abs_diff(c) <= 1 => n % 3 + 1,
@@ -1357,11 +1371,23 @@ impl App {
             self.draw_find(r, l, area.x, area.y + tb, area.w);
         }
         let marks: Vec<(usize, usize)> = self.find.as_ref().map(|f| f.matches.clone()).unwrap_or_default();
-        let th = &self.theme;
         // ---- text
         let top = tb + fb;
         let text = Rect { x: area.x, y: area.y + top + ch * 0.25, w: area.w, h: (footer.y - area.y - top - ch * 0.25).max(ch) };
         let rows = (text.h / ch).floor().max(1.0) as usize;
+        // Breakpoints follow the lines that edits moved.
+        if let Some(ed) = self.files.get_mut(self.active_file).filter(|ed| !ed.line_shifts.is_empty()) {
+            let shifts = std::mem::take(&mut ed.line_shifts);
+            let path = ed.path.clone();
+            self.debug_shift_lines(&path, shifts);
+        }
+        let ed_path = match self.files.get(self.active_file) {
+            Some(ed) => ed.path.clone(),
+            None => return,
+        };
+        let bps = self.debug.lines(&ed_path).cloned().unwrap_or_default();
+        let exec = self.debug.exec.as_ref().filter(|(p, _)| *p == ed_path).map(|(_, l)| *l);
+        let th = &self.theme;
         let Some(ed) = self.files.get_mut(self.active_file) else { return };
         let digits = ed.rope.len_lines().to_string().len().max(3);
         let gutter = (digits as f32 + 3.0) * cw;
@@ -1382,6 +1408,9 @@ impl App {
         let blue = th.ansi[4];
         let n_lines = ed.rope.len_lines();
         ed.scroll_y = ed.scroll_y.min(n_lines.saturating_sub(1));
+        let inline = self.debug.inline_values(&ed.path, &ed.rope, ed.scroll_y, ed.scroll_y + rows);
+        let gutter_hover = mx >= text.x && mx < x0 - cw * 0.5 && my >= text.y && my < text.y + text.h;
+        let dot = (ch * 0.62).min(cw * 1.5).round();
         // An agent's proposed change is drawn instead of the text (agent.rs).
         let reviewing = self.reviews.iter().any(|rv| rv.path == ed.path);
         let rows_drawn = if reviewing { 0 } else { rows };
@@ -1393,6 +1422,24 @@ impl App {
             let y = text.y + k as f32 * ch;
             if line == cur_line && sel.is_none() {
                 r.rect(text.x, y, text.w, ch, line_hl);
+            }
+            // Breakpoint line (faint red), line about to run (blue).
+            if Some(line) == exec {
+                r.rect(text.x, y, text.w, ch, with_alpha(blue, 0.24));
+            } else if bps.contains(&line) {
+                r.rect(x0 - cw * 0.5, y, text.w - (x0 - text.x) + cw * 0.5, ch, with_alpha(red, 0.10));
+            }
+            {
+                let (dx, dy) = (x0 - cw * 0.55 - dot, y + ((ch - dot) / 2.0).round());
+                if bps.contains(&line) {
+                    r.rrect(dx, dy, dot, dot, dot / 2.0, red);
+                } else if gutter_hover && my >= y && my < y + ch {
+                    r.rrect(dx, dy, dot, dot, dot / 2.0, with_alpha(red, 0.35));
+                }
+                if Some(line) == exec {
+                    let c = if bps.contains(&line) { fg } else { blue };
+                    r.text(dx + (dot - cw) / 2.0, y, "▶", c, false, 1);
+                }
             }
             // Line number (+ diagnostic marker).
             let num = (line + 1).to_string();
@@ -1480,6 +1527,13 @@ impl App {
                 d += w;
             }
             flush(r, &mut run, run_x, style);
+            // Debugger: values of the variables this line uses.
+            if let Some(vals) = inline.get(&line) {
+                let end = ed.display_col(line, len).saturating_sub(ed.scroll_x) + 3;
+                if end + 4 < cols {
+                    r.text(x0 + end as f32 * cw, y, vals, mix(muted, blue, 0.35), false, cols - end);
+                }
+            }
             // Diagnostic underlines.
             for diag in ed.diagnostics.iter().filter(|dg| dg.line <= line && dg.end_line >= line) {
                 let a = if diag.line == line { diag.col } else { 0 };
@@ -1659,6 +1713,7 @@ impl App {
         }
         q.loaded = true;
         let root = q.root.clone();
+        let exclude = self.tree.exclude().clone();
         let mut files = Vec::new();
         let mut stack = vec![root.clone()];
         const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache", "Library"];
@@ -1667,6 +1722,9 @@ impl App {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Ok(ft) = e.file_type() else { continue };
+                if exclude.hides(&e.path(), &name, ft.is_dir()) {
+                    continue;
+                }
                 if ft.is_dir() {
                     if !SKIP.contains(&name.as_str()) && !(name.starts_with('.') && name != ".github") {
                         stack.push(e.path());

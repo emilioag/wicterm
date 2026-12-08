@@ -95,6 +95,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("panel_git", ["\u{e725}", "\u{f062c}", "\u{ea68}", "\u{f062c}"]), // md-source_branch, cod-source_control, md-source_branch
     ("panel_review", ["\u{f407}", "\u{f04c2}", "\u{ea64}", "\u{f04c2}"]), // md-source_pull, cod-git_pull_request, md-source_pull
     ("panel_usages", ["\u{eb36}", "\u{f01a4}", "\u{eb36}", "\u{f01a3}"]), // md-crosshairs_gps, cod-references, md-crosshairs
+    ("panel_debug", ["\u{f188}", "\u{f00e4}", "\u{ead8}", "\u{f0a2f}"]), // fa-bug, md-bug, cod-debug, md-bug_outline
     ("settings", ["\u{f013}", "\u{f0493}", "\u{eb51}", "\u{f08bb}"]), // md-cog, cod-settings_gear, md-cog_outline
     ("terminal", ["\u{f120}", "\u{f018d}", "\u{ea85}", "\u{f07b7}"]), // md-console, cod-terminal, md-console_line
     ("sidebar", ["\u{f0db}", "\u{f10aa}", "\u{ebf3}", "\u{f10aa}"]), // md-dock_left, cod-layout_sidebar_left, md-dock_left
@@ -170,6 +171,10 @@ impl Icons {
 
     pub fn panel_usages(&self) -> &'static str {
         self.g("panel_usages", "↳")
+    }
+
+    pub fn panel_debug(&self) -> &'static str {
+        self.g("panel_debug", "✱")
     }
 
     pub fn settings(&self) -> &'static str {

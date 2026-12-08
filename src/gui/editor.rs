@@ -104,6 +104,8 @@ pub struct Editor {
     /// While one key is applied to every cursor: the state before it, for undo
     /// (Some(None) once the undo step was taken).
     batch: Option<Option<Cursors>>,
+    /// How lines moved in edits since last taken (breakpoints follow them).
+    pub line_shifts: Vec<super::debug::LineShift>,
 }
 
 pub fn is_ident(c: char) -> bool {
@@ -199,6 +201,7 @@ impl Editor {
             others: Vec::new(),
             word_pick: None,
             batch: None,
+            line_shifts: Vec::new(),
         })
     }
 
@@ -229,6 +232,7 @@ impl Editor {
             others: Vec::new(),
             word_pick: None,
             batch: None,
+            line_shifts: Vec::new(),
         }
     }
 
@@ -407,6 +411,7 @@ impl Editor {
     fn replace(&mut self, s: usize, e: usize, text: &str, kind: EditKind) {
         self.snapshot(kind);
         let line = self.line_of(s);
+        self.note_shift(s, e, text);
         if e > s {
             self.rope.remove(s..e);
         }
@@ -414,6 +419,37 @@ impl Editor {
         self.cursor = s + text.chars().count();
         self.anchor = None;
         self.mark_changed(line);
+    }
+
+    /// Record how replacing chars [s, e) with `text` moves the lines after it.
+    fn note_shift(&mut self, s: usize, e: usize, text: &str) {
+        let removed = if e > s { self.rope.slice(s..e).chars().filter(|c| *c == '\n').count() } else { 0 };
+        let added = text.matches('\n').count();
+        if removed == added {
+            return;
+        }
+        let l0 = self.line_of(s);
+        let at_start = s == self.line_start(l0);
+        let delta = added as isize - removed as isize;
+        let shift = if delta > 0 {
+            // Enter at the start of a line pushes that line down too.
+            let from = if at_start { l0 } else { l0 + 1 };
+            super::debug::LineShift { remove: 0..0, from, delta }
+        } else {
+            let k = removed - added;
+            let whole = at_start && e == self.line_start(self.line_of(e));
+            if whole {
+                super::debug::LineShift { remove: l0..l0 + k, from: l0 + k, delta }
+            } else {
+                super::debug::LineShift { remove: l0 + 1..l0 + 1 + k, from: l0 + 1 + k, delta }
+            }
+        };
+        self.line_shifts.push(shift);
+    }
+
+    /// Width in chars of the blanks that start `line`.
+    pub fn leading_ws_len(&self, line: usize) -> usize {
+        self.rope.line(line).chars().take_while(|c| *c == ' ' || *c == '\t').count()
     }
 
     /// Insert text at the cursor, replacing the selection.

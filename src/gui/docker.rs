@@ -292,6 +292,11 @@ fn port_flag(cmd: &str) -> Option<u16> {
 
 /// The line typed into the terminal to run `cmd` in the container.
 pub fn command(t: &Target, cwd: &Path, env: &[(String, String)], cmd: &str) -> String {
+    command_with(t, cwd, env, cmd, &[])
+}
+
+/// `command` with more `docker run` options (volumes for the debugger…).
+pub fn command_with(t: &Target, cwd: &Path, env: &[(String, String)], cmd: &str, extra: &[String]) -> String {
     let wd = t.workdir.trim_end_matches('/');
     let sub = cwd.strip_prefix(&t.root).ok().map(|p| p.display().to_string()).unwrap_or_default();
     let inner_wd = if sub.is_empty() { wd.to_string() } else { format!("{wd}/{sub}") };
@@ -315,6 +320,7 @@ pub fn command(t: &Target, cwd: &Path, env: &[(String, String)], cmd: &str) -> S
         args.push(format!("-v {wd}/node_modules"));
     }
     args.push(format!("-w {}", q(&inner_wd)));
+    args.extend(extra.iter().cloned());
     for (k, v) in env {
         args.push(format!("-e {}", q(&format!("{k}={v}"))));
     }

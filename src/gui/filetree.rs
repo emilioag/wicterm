@@ -26,11 +26,20 @@ pub struct FileTree {
     cache: HashMap<PathBuf, (Instant, Vec<Entry>)>,
     pub show_hidden: bool,
     pub scroll: usize,
+    /// Files left out ([files] exclude).
+    exclude: super::project::Exclude,
 }
 
 impl FileTree {
     pub fn new(show_hidden: bool) -> Self {
-        Self { root: None, expanded: HashSet::new(), cache: HashMap::new(), show_hidden, scroll: 0 }
+        Self {
+            root: None,
+            expanded: HashSet::new(),
+            cache: HashMap::new(),
+            show_hidden,
+            scroll: 0,
+            exclude: Default::default(),
+        }
     }
 
     pub fn set_root(&mut self, root: Option<PathBuf>) {
@@ -45,6 +54,17 @@ impl FileTree {
             self.show_hidden = v;
             self.cache.clear();
         }
+    }
+
+    pub fn set_exclude(&mut self, ex: super::project::Exclude) {
+        if self.exclude != ex {
+            self.exclude = ex;
+            self.cache.clear();
+        }
+    }
+
+    pub fn exclude(&self) -> &super::project::Exclude {
+        &self.exclude
     }
 
     pub fn toggle(&mut self, path: &Path) {
@@ -77,6 +97,9 @@ impl FileTree {
                     let path = e.path();
                     // Follow symlinks for the dir check.
                     let is_dir = path.is_dir();
+                    if self.exclude.hides(&path, &name, is_dir) {
+                        return None;
+                    }
                     Some(Entry { name, path, is_dir })
                 })
                 .collect(),

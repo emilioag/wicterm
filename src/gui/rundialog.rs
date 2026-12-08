@@ -113,8 +113,9 @@ impl App {
     /// Open the dialog with the project's own configurations.
     pub(super) fn run_dialog_open(&mut self) {
         self.run_refresh(true);
-        let Some(root) = self.run.root.clone() else {
-            self.toast("no project folder: open a terminal tab in the project first");
+        // Outside a project: saving a configuration makes the terminal's folder one.
+        let Some(root) = self.run.root.clone().or_else(|| self.project_candidate()) else {
+            self.toast("cd to the project's folder first: the home folder can't be a project");
             return;
         };
         let (default_env, user) = run::load_user(&root);
@@ -359,10 +360,20 @@ impl App {
             }
         };
         let path = d.root.join(".wicterm/run.toml");
-        let _ = std::fs::create_dir_all(d.root.join(".wicterm"));
+        let new_project = self.project.is_none();
+        let root = d.root.clone();
+        if new_project {
+            let _ = super::project::create(&root);
+        }
+        let _ = std::fs::create_dir_all(root.join(".wicterm"));
         if let Err(e) = std::fs::write(&path, text) {
-            d.error = Some(format!("{}: {e}", path.display()));
+            if let Some(d) = &mut self.run_dialog {
+                d.error = Some(format!("{}: {e}", path.display()));
+            }
             return false;
+        }
+        if new_project {
+            self.project_update();
         }
         self.run_refresh(true);
         if let Some(n) = sel_name {
