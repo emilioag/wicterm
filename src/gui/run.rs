@@ -958,7 +958,7 @@ impl App {
                 (w / 3.0, self.titlebar_h * 2.0)
             }
         };
-        self.menu = Some(ContextMenu { x, y, items });
+        self.menu = Some(ContextMenu::new(x, y, items));
         self.redraw();
     }
 

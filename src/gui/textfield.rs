@@ -41,6 +41,13 @@ impl TextField {
         f
     }
 
+    /// Select chars `from..to` (the cursor at `to`).
+    pub fn select(&mut self, from: usize, to: usize) {
+        let n = self.chars.len();
+        self.anchor = Some(from.min(n));
+        self.cursor = to.min(n);
+    }
+
     pub fn text(&self) -> String {
         self.chars.iter().collect()
     }

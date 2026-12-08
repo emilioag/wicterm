@@ -26,6 +26,7 @@ mod configcomplete;
 mod run;
 mod docker;
 mod rundialog;
+mod filemenu;
 
 use crate::Target;
 use crate::client;
@@ -136,6 +137,10 @@ enum Hit {
     CloseTab(TabId),
     Dir(PathBuf),
     File(PathBuf),
+    /// Empty space of the file tree (right-click: menu for its root).
+    FilesArea,
+    /// The name being typed in the file tree (rename / new file).
+    TreeEditField,
     FilesHeader,
     Overlay(usize),
     Block(BlockId),
@@ -192,6 +197,12 @@ enum MenuAction {
     Header,
     /// Run menu: a configuration, an environment, or edit.
     Run(run::Pick),
+    /// File tree menu (see filemenu::F_*).
+    File(u8),
+    /// "Open With" submenu: an app (index into the menu's apps; 255: choose one).
+    OpenWith(u8),
+    /// Opens submenu `n` (hovering shows it).
+    Sub(u8),
 }
 
 /// Right-click menu in the sidebar.
@@ -200,6 +211,16 @@ struct ContextMenu {
     y: f32,
     /// Label; text after a tab is a dimmed detail on the right.
     items: Vec<(String, MenuAction)>,
+    /// Submenus, opened by `MenuAction::Sub(i)` items.
+    subs: Vec<Vec<(String, MenuAction)>>,
+    /// The submenu shown.
+    open_sub: Option<u8>,
+}
+
+impl ContextMenu {
+    fn new(x: f32, y: f32, items: Vec<(String, MenuAction)>) -> Self {
+        Self { x, y, items, subs: Vec::new(), open_sub: None }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -364,6 +385,12 @@ struct App {
     menu: Option<ContextMenu>,
     /// Session being renamed inline: (id, text being typed).
     renaming: Option<(proto::SessionId, TextField)>,
+    /// Right-clicked file tree entry, for the menu's actions.
+    file_menu: Option<filemenu::FileTarget>,
+    /// Files copied (false) or cut (true) from the file tree.
+    file_clip: Option<(Vec<PathBuf>, bool)>,
+    /// Name being typed in the file tree (rename / new file / new folder).
+    tree_edit: Option<filemenu::TreeEdit>,
     /// Tab rows in the last drawn sidebar, top to bottom.
     tab_rects: Vec<(TabId, Rect)>,
     hits: Vec<(Rect, Hit)>,
@@ -496,6 +523,9 @@ impl App {
             collapsed: Default::default(),
             menu: None,
             renaming: None,
+            file_menu: None,
+            file_clip: None,
+            tree_edit: None,
             tab_rects: Vec::new(),
             hits: Vec::new(),
             files_rect: Rect::default(),
@@ -1470,7 +1500,8 @@ impl App {
             match h {
                 Hit::Find(0 | 1) => CursorIcon::Text,
                 Hit::Divider => CursorIcon::RowResize,
-                Hit::MenuDismiss => CursorIcon::Default,
+                Hit::MenuDismiss | Hit::FilesArea => CursorIcon::Default,
+                Hit::TreeEditField => CursorIcon::Text,
                 _ => CursorIcon::Pointer,
             }
         } else if self.editor_geom.is_some_and(|g| g.text.contains(x, y)) && !self.files.is_empty() {
@@ -1589,9 +1620,20 @@ impl App {
                 self.menu = None;
                 self.redraw();
             }
+            Hit::FilesArea | Hit::TreeEditField => {}
+            Hit::MenuItem(MenuAction::Sub(i)) => {
+                if let Some(m) = &mut self.menu {
+                    m.open_sub = Some(i);
+                }
+                self.redraw();
+            }
+            Hit::MenuItem(MenuAction::Header) => {}
             Hit::MenuItem(a) => {
                 self.menu = None;
                 match a {
+                    MenuAction::File(op) => self.file_action(op),
+                    MenuAction::OpenWith(i) => self.file_open_with(i),
+                    MenuAction::Sub(_) => {}
                     MenuAction::RenameSession(id) => {
                         let name = self.group_name(id).unwrap_or_default();
                         self.collapsed.remove(&id);
@@ -2520,6 +2562,9 @@ impl App {
         if let Some((_, f)) = &mut self.renaming {
             return Some(f);
         }
+        if let Some(t) = &mut self.tree_edit {
+            return Some(&mut t.field);
+        }
         if let Some(h) = &mut self.hist {
             return Some(&mut h.query);
         }
@@ -2609,74 +2654,100 @@ impl App {
                 ("Rename Session", MenuAction::RenameSession(sid)),
                 ("Close Tab", MenuAction::CloseTab(t)),
             ],
+            Hit::File(ref p) => return self.open_file_menu(p.clone(), false, x, y),
+            Hit::Dir(ref p) => return self.open_file_menu(p.clone(), true, x, y),
+            Hit::FilesArea => {
+                let Some(root) = self.tree.root.clone() else { return };
+                return self.open_file_menu(root, true, x, y);
+            }
             _ => return,
         };
         let items = items.into_iter().map(|(t, a)| (t.to_string(), a)).collect();
-        self.menu = Some(ContextMenu { x, y, items });
+        self.menu = Some(ContextMenu::new(x, y, items));
         self.redraw();
     }
 
     fn draw_menu(&mut self, r: &mut Renderer, l: &Layout) {
         r.font(FontArea::Ui);
         let Some(menu) = &self.menu else { return };
+        let (items, subs, (mx, my)) = (menu.items.clone(), menu.subs.clone(), self.mouse);
+        let pad = (5.0 * l.scale).round();
+        let (rw, rh) = (r.width as f32, r.height as f32);
+        let (w, h) = menu_size(r, l, &items);
+        let x = menu.x.min(rw - w - pad).max(pad);
+        let y = menu.y.min(rh - h - pad).max(pad);
+        // Clicks anywhere else close the menu.
+        self.hits.push((Rect { x: 0.0, y: 0.0, w: rw, h: rh }, Hit::MenuDismiss));
+        // Hovering an item with a submenu opens it; hovering another item closes it.
+        let rows = menu_rows(r, l, x, y, w, &items);
+        let mut open = menu.open_sub;
+        if let Some((_, a)) = rows.iter().find(|(rect, _)| rect.contains(mx, my)) {
+            open = match a {
+                MenuAction::Sub(i) => Some(*i),
+                _ => None,
+            };
+        }
+        self.draw_menu_panel(r, l, x, y, w, h, &items, open);
+        if let Some(i) = open {
+            let parent = rows.iter().find(|(_, a)| *a == MenuAction::Sub(i)).map(|(rect, _)| *rect);
+            if let (Some(sub), Some(p)) = (subs.get(i as usize), parent) {
+                let (sw, sh) = menu_size(r, l, sub);
+                let mut sx = x + w - pad * 0.5;
+                if sx + sw > rw - pad {
+                    sx = (x - sw + pad * 0.5).max(pad);
+                }
+                let sy = (p.y - pad).min(rh - sh - pad).max(pad);
+                // The panel itself swallows clicks between its items.
+                self.hits.push((Rect { x: sx, y: sy, w: sw, h: sh }, Hit::MenuItem(MenuAction::Header)));
+                self.draw_menu_panel(r, l, sx, sy, sw, sh, sub, None);
+            }
+        }
+        if let Some(m) = &mut self.menu {
+            m.open_sub = open;
+        }
+    }
+
+    /// One menu panel: background, items and their hit areas.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_menu_panel(&mut self, r: &mut Renderer, l: &Layout, x: f32, y: f32, w: f32, h: f32, items: &[(String, MenuAction)], open: Option<u8>) {
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (mx, my) = self.mouse;
         let pad = (5.0 * l.scale).round();
-        let item_h = (ch * 1.5).round();
-        // Label and detail columns (a tab in the label starts the detail).
-        let split = |t: &str| -> (String, String) {
-            match t.split_once('\t') {
-                Some((a, b)) => (a.to_string(), b.to_string()),
-                None => (t.to_string(), String::new()),
-            }
-        };
-        let lcols = menu.items.iter().map(|(t, _)| split(t).0.chars().count()).max().unwrap_or(4);
-        let dcols = menu.items.iter().map(|(t, _)| split(t).1.chars().count()).max().unwrap_or(0);
-        let cols = lcols + if dcols > 0 { dcols + 3 } else { 0 } + 4;
-        let w = cols as f32 * cw;
+        let (lcols, dcols, cols) = menu_cols(items);
         let header_h = (ch * 1.3).round();
-        let row_h = |a: &MenuAction| if *a == MenuAction::Header { header_h } else { item_h };
-        let h = menu.items.iter().map(|(_, a)| row_h(a)).sum::<f32>() + 2.0 * pad;
-        let x = menu.x.min(r.width as f32 - w - pad).max(pad);
-        let y = menu.y.min(r.height as f32 - h - pad).max(pad);
         let radius = (8.0 * l.scale).round();
-        // Clicks anywhere else close the menu.
-        self.hits.push((Rect { x: 0.0, y: 0.0, w: r.width as f32, h: r.height as f32 }, Hit::MenuDismiss));
         r.shadow(x, y + 2.0 * l.scale, w, h, radius, 8.0 * l.scale, [0.0, 0.0, 0.0, 0.45]);
         let bg = mix(th.sb_bg, th.sb_fg, 0.07);
         r.rrect(x, y, w, h, radius, mix(th.sb_bg, th.sb_fg, 0.18));
         r.rrect(x + l.scale, y + l.scale, w - 2.0 * l.scale, h - 2.0 * l.scale, radius - l.scale, bg);
         let red = th.ansi[1];
-        let items = menu.items.clone();
-        let mut iy = y + pad;
-        for (label, action) in items.into_iter() {
-            let (text, detail) = split(&label);
-            if action == MenuAction::Header {
+        let (accent, fg, muted, page) = (th.accent, th.sb_fg, th.sb_muted, th.bg);
+        for (rect, (label, action)) in menu_rows(r, l, x, y, w, items).into_iter().map(|(rect, _)| rect).zip(items) {
+            let (text, detail) = menu_split(label);
+            if *action == MenuAction::Header {
                 if text.is_empty() {
                     // Separator.
-                    r.rect(x + pad + cw, iy + header_h / 2.0, w - 2.0 * (pad + cw), l.scale.max(1.0), mix(bg, th.sb_fg, 0.12));
+                    r.rect(x + pad + cw, rect.y + header_h / 2.0, w - 2.0 * (pad + cw), l.scale.max(1.0), mix(bg, fg, 0.12));
                 } else {
-                    r.text(x + pad + cw * 0.5, iy + (header_h - ch).max(0.0), &text, th.sb_muted, false, cols - 2);
+                    r.text(x + pad + cw * 0.5, rect.y + (header_h - ch).max(0.0), &text, muted, false, cols - 2);
                 }
-                iy += header_h;
                 continue;
             }
-            let rect = Rect { x: x + pad, y: iy, w: w - 2.0 * pad, h: item_h };
-            let hover = rect.contains(mx, my);
+            let hover = rect.contains(mx, my) || matches!(action, MenuAction::Sub(i) if Some(*i) == open);
             if hover {
-                r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), th.accent);
+                r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), accent);
             }
-            let destructive = matches!(action, MenuAction::CloseSession(_) | MenuAction::CloseTab(_) | MenuAction::Git(2));
-            let color = if hover { th.bg } else if destructive { red } else { th.sb_fg };
-            let ty = iy + ((item_h - ch) / 2.0).round();
+            let destructive =
+                matches!(action, MenuAction::CloseSession(_) | MenuAction::CloseTab(_) | MenuAction::Git(2) | MenuAction::File(filemenu::F_TRASH));
+            let color = if hover { page } else if destructive { red } else { fg };
+            let ty = rect.y + ((rect.h - ch) / 2.0).round();
             r.text(rect.x + cw, ty, &text, color, false, lcols + 1);
             if !detail.is_empty() {
                 let dx = rect.x + rect.w - cw * (detail.chars().count() as f32 + 1.0);
-                r.text(dx, ty, &detail, if hover { with_alpha(th.bg, 0.75) } else { th.sb_muted }, false, dcols);
+                r.text(dx, ty, &detail, if hover { with_alpha(page, 0.75) } else { muted }, false, dcols);
             }
-            self.hits.push((rect, Hit::MenuItem(action)));
-            iy += item_h;
+            self.hits.push((rect, Hit::MenuItem(*action)));
         }
     }
 
@@ -2802,9 +2873,37 @@ impl App {
         let bottom = sb.h - ch * 0.5;
         self.files_rect = Rect { x: sb.x, y: top, w: sb.w, h: (bottom - top).max(0.0) };
         let visible = ((bottom - top) / ch).floor().max(0.0) as usize;
-        let rows = self.tree.rows();
+        self.hits.push((self.files_rect, Hit::FilesArea));
+        let mut rows = self.tree.rows();
+        // The name being typed: in place of a renamed entry, or a new row
+        // at the top of the folder it goes in.
+        let mut edit_row = None;
+        if let Some(edit) = &self.tree_edit {
+            if let Some(p) = edit.renaming() {
+                edit_row = rows.iter().position(|r| r.entry.path == p);
+            } else if let Some((dir, is_dir)) = edit.new_in() {
+                let (at, depth) = if root.as_deref() == Some(dir) {
+                    (0, 0)
+                } else {
+                    match rows.iter().position(|r| r.entry.path == dir) {
+                        Some(i) => (i + 1, rows[i].depth + 1),
+                        None => (0, 0),
+                    }
+                };
+                let entry = filetree::Entry { name: String::new(), path: dir.join("\0"), is_dir };
+                rows.insert(at, filetree::Row { depth, entry, expanded: false });
+                edit_row = Some(at);
+            }
+        }
         let max_scroll = rows.len().saturating_sub(visible);
         self.tree.scroll = self.tree.scroll.min(max_scroll);
+        if let Some(i) = edit_row {
+            if i < self.tree.scroll {
+                self.tree.scroll = i;
+            } else if i >= self.tree.scroll + visible.max(1) {
+                self.tree.scroll = (i + 1).saturating_sub(visible.max(1));
+            }
+        }
         if rows.is_empty() {
             let msg = if root.is_some() { "(empty)" } else { "(waiting for cwd…)" };
             r.text(x0, top, msg, muted, false, inner);
@@ -2832,7 +2931,25 @@ impl App {
             let x = x0 + (depth * INDENT) as f32 * cw;
             let room = inner.saturating_sub(depth * INDENT);
             let e = &row.entry;
-            if e.is_dir {
+            let field = self.tree_edit.as_ref().filter(|_| edit_row == Some(i + self.tree.scroll)).map(|t| t.field.clone());
+            if let Some(field) = field {
+                // Inline text field in place of the name.
+                let typed = field.text();
+                if e.is_dir {
+                    r.icon(icon_x(x), ry, icon_w, ic.folder(false), accent, icon_scale);
+                } else {
+                    let (glyph, color) = ic.file(if typed.is_empty() { &e.name } else { &typed });
+                    r.icon(icon_x(x), ry, icon_w, glyph, color.map(parse_color).unwrap_or(muted), icon_scale);
+                }
+                let fx = x + 4.0 * cw;
+                let fw = (sb.x + sb.w - cw * 0.6 - fx).max(cw * 4.0);
+                let rad = (4.0 * l.scale).round();
+                r.rrect(fx - cw * 0.4, ry, fw + cw * 0.4, ch, rad, accent);
+                r.rrect(fx - cw * 0.4 + l.scale, ry + l.scale, fw + cw * 0.4 - 2.0 * l.scale, ch - 2.0 * l.scale, rad, sb_bg);
+                let cells = ((fw / cw).floor() as usize).saturating_sub(1);
+                field.draw(r, fx, ry, cells, sb_fg, accent, false);
+                self.hits.push((rect, Hit::TreeEditField));
+            } else if e.is_dir {
                 r.text(x, ry, ic.chevron(row.expanded), muted, false, 1);
                 r.icon(icon_x(x), ry, icon_w, ic.folder(row.expanded), accent, icon_scale);
                 r.text(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
@@ -3327,6 +3444,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.renaming.is_some() && self.rename_key(&event) {
                     return;
                 }
+                if self.tree_edit.is_some() && self.tree_edit_key(&event) {
+                    return;
+                }
                 if self.git_key(&event) {
                     return;
                 }
@@ -3471,7 +3591,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let in_sb = in_sb || edge.is_some_and(|e| e.contains(self.mouse.0, self.mouse.1) != e.contains(old.0, old.1));
                 let top = self.layout().map(|l| l.top).unwrap_or(0.0);
                 let in_bar = self.titlebar_h > 28.0 && (self.mouse.1 < top || old.1 < top);
-                if in_sb || was_sb || in_bar || self.overlay.is_some() || self.hist.is_some() {
+                if in_sb || was_sb || in_bar || self.overlay.is_some() || self.hist.is_some() || self.menu.is_some() {
                     self.redraw();
                 }
             }
@@ -3511,6 +3631,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     return;
+                }
+                if pressed && self.tree_edit.is_some() && !matches!(self.sidebar_hit(x, y), Some(Hit::TreeEditField)) {
+                    // Clicking elsewhere commits the name.
+                    self.end_tree_edit(true);
                 }
                 if pressed && self.renaming.is_some() {
                     // Clicking elsewhere commits the new name.
@@ -3791,4 +3915,45 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+/// Label and detail of a menu item (a tab in the label starts the detail).
+fn menu_split(t: &str) -> (String, String) {
+    match t.split_once('\t') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (t.to_string(), String::new()),
+    }
+}
+
+/// Columns of a menu: label, detail, and the whole width.
+fn menu_cols(items: &[(String, MenuAction)]) -> (usize, usize, usize) {
+    let lcols = items.iter().map(|(t, _)| menu_split(t).0.chars().count()).max().unwrap_or(4);
+    let dcols = items.iter().map(|(t, _)| menu_split(t).1.chars().count()).max().unwrap_or(0);
+    (lcols, dcols, lcols + if dcols > 0 { dcols + 3 } else { 0 } + 4)
+}
+
+/// Width and height of a menu panel.
+fn menu_size(r: &Renderer, l: &Layout, items: &[(String, MenuAction)]) -> (f32, f32) {
+    let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+    let pad = (5.0 * l.scale).round();
+    let (item_h, header_h) = ((ch * 1.5).round(), (ch * 1.3).round());
+    let h = items.iter().map(|(_, a)| if *a == MenuAction::Header { header_h } else { item_h }).sum::<f32>() + 2.0 * pad;
+    (menu_cols(items).2 as f32 * cw, h)
+}
+
+/// Where each item of a panel at (x, y) is.
+fn menu_rows(r: &Renderer, l: &Layout, x: f32, y: f32, w: f32, items: &[(String, MenuAction)]) -> Vec<(Rect, MenuAction)> {
+    let ch = r.glyphs.cell_h;
+    let pad = (5.0 * l.scale).round();
+    let (item_h, header_h) = ((ch * 1.5).round(), (ch * 1.3).round());
+    let mut iy = y + pad;
+    items
+        .iter()
+        .map(|(_, a)| {
+            let h = if *a == MenuAction::Header { header_h } else { item_h };
+            let rect = Rect { x: x + pad, y: iy, w: w - 2.0 * pad, h };
+            iy += h;
+            (rect, *a)
+        })
+        .collect()
 }

@@ -218,7 +218,7 @@ impl App {
                         items.push((format!("{}\t{}", t.name, t.detail), MenuAction::Run(Pick::DlgAdd(i as u16 + 1))));
                     }
                 }
-                self.menu = Some(ContextMenu { x: anchor.0, y: anchor.1 + 4.0, items });
+                self.menu = Some(ContextMenu::new(anchor.0, anchor.1 + 4.0, items));
             }
             DlgHit::PyEnv => {
                 let Some(e) = d.sel.and_then(|i| d.entries.get(i)) else { return };
@@ -232,7 +232,7 @@ impl App {
                     items.push((format!("{}{}\t{}", mark(on), env.name, env.detail), MenuAction::Run(Pick::DlgEnv(i as u16 + 1))));
                 }
                 items.push((format!("{}Don't use one\tplain shell", mark(!e.python)), MenuAction::Run(Pick::DlgEnv(u16::MAX))));
-                self.menu = Some(ContextMenu { x: anchor.0, y: anchor.1 + 4.0, items });
+                self.menu = Some(ContextMenu::new(anchor.0, anchor.1 + 4.0, items));
             }
             DlgHit::Cancel => self.run_dialog = None,
             DlgHit::Ok => {
