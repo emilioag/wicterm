@@ -202,6 +202,8 @@ enum Hit {
     MdLink(String),
     /// The summary of a `<details>` in the markdown preview: open / close it.
     MdDetails(u32),
+    /// The markdown preview's scroll bar.
+    MdScrollbar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1678,6 +1680,13 @@ impl App {
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
             Hit::MdLink(url) => self.md_open_link(&url),
+            Hit::MdScrollbar => {
+                let y = self.mouse.1;
+                if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) {
+                    p.bar_press(y);
+                }
+                self.redraw();
+            }
             Hit::MdDetails(id) => {
                 if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()) {
                     p.toggle_details(id);
@@ -3735,6 +3744,11 @@ impl ApplicationHandler<UserEvent> for App {
                             self.redraw();
                         }
                     }
+                } else if let Some(p) =
+                    self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()).filter(|p| p.drag.is_some())
+                {
+                    p.bar_drag(self.mouse.1);
+                    self.redraw();
                 } else if self.split_drag {
                     if let Some(l) = self.layout() {
                         let avail = (l.term.h - l.top).max(1.0);
@@ -3881,6 +3895,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // Editor: completion list, divider drag, tabs, text.
                 if bcode == 0 && !pressed {
+                    if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()).filter(|p| p.drag.is_some()) {
+                        p.drag = None;
+                        self.redraw();
+                        return;
+                    }
                     if self.split_drag {
                         self.split_drag = false;
                         self.sync_size(false);
@@ -3925,6 +3944,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         | Hit::Review(_)
                                         | Hit::MdLink(_)
                                         | Hit::MdDetails(_)
+                                        | Hit::MdScrollbar
                                         | Hit::Action(_)),
                                     ) => {
                                         self.focus_editor = true;

@@ -1653,6 +1653,10 @@ pub struct Preview {
     pub page: f32,
     /// Anchor to scroll to once laid out.
     pending_anchor: Option<String>,
+    /// Scroll bar at the last draw: track top, track height, thumb height, max scroll.
+    bar: Option<(f32, f32, f32, f32)>,
+    /// While the thumb is dragged: where it was grabbed, from its top.
+    pub drag: Option<f32>,
 }
 
 impl Default for Preview {
@@ -1685,11 +1689,29 @@ impl Preview {
             fonts: None,
             page: 0.0,
             pending_anchor: None,
+            bar: None,
+            drag: None,
         }
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
         self.scroll = (self.scroll + dy).max(0.0);
+    }
+
+    /// Press on the scroll bar at `y`: grab the thumb, or jump there and grab it.
+    pub fn bar_press(&mut self, y: f32) {
+        let Some((ty, th, thumb, max)) = self.bar else { return };
+        let top = ty + (th - thumb) * (self.scroll / max.max(1.0));
+        let grab = if y >= top && y < top + thumb { y - top } else { thumb / 2.0 };
+        self.drag = Some(grab);
+        self.bar_drag(y);
+    }
+
+    /// The thumb dragged to `y`.
+    pub fn bar_drag(&mut self, y: f32) {
+        let (Some((ty, th, thumb, max)), Some(grab)) = (self.bar, self.drag) else { return };
+        let room = (th - thumb).max(1.0);
+        self.scroll = ((y - grab - ty) / room).clamp(0.0, 1.0) * max;
     }
 
     pub fn toggle_details(&mut self, id: u32) {
@@ -1830,14 +1852,21 @@ impl Preview {
                 hits.push((rc, Hit::MdLink(url.to_string())));
             }
         }
-        // Scroll bar.
+        // Scroll bar (drag the thumb, or click the track to jump).
+        self.bar = None;
         if max_scroll > 0.0 {
             let total = layout.height + 2.0 * top_pad;
             let th = (area.h * area.h / total).max(24.0 * scale);
             let ty = area.y + (area.h - th) * (self.scroll / max_scroll);
-            let bw = (6.0 * scale).round();
-            let c = if dark { [1.0, 1.0, 1.0, 0.18] } else { [0.0, 0.0, 0.0, 0.18] };
+            let strip = (14.0 * scale).round();
+            let strip_rect = Rect { x: area.x + area.w - strip, y: area.y, w: strip, h: area.h };
+            let active = self.drag.is_some();
+            let bw = if active { (8.0 * scale).round() } else { (6.0 * scale).round() };
+            let alpha = if active { 0.35 } else { 0.18 };
+            let c = if dark { [1.0, 1.0, 1.0, alpha] } else { [0.0, 0.0, 0.0, alpha] };
             r.rrect(area.x + area.w - bw - 3.0 * scale, ty, bw, th, bw / 2.0, c);
+            self.bar = Some((area.y, area.h, th, max_scroll));
+            hits.push((strip_rect, Hit::MdScrollbar));
         }
     }
 }
