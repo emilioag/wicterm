@@ -689,6 +689,11 @@ impl App {
         self.session.as_ref().and_then(|s| s.active_tab)
     }
 
+    fn active_tab_info(&self) -> Option<&proto::TabInfo> {
+        let s = self.session.as_ref()?;
+        s.tabs.iter().find(|t| Some(t.id) == s.active_tab)
+    }
+
     fn active_cwd(&self) -> Option<PathBuf> {
         let s = self.session.as_ref()?;
         s.tabs.iter().find(|t| Some(t.id) == s.active_tab)?.cwd.clone()
@@ -3765,11 +3770,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.edit_key(&event) {
                     return;
                 }
-                let app_cursor = self.mouse_mode() & mode::APP_CURSOR != 0;
+                let m = self.mouse_mode();
+                let agent = self.active_tab_info().is_some_and(|t| watch::agent_of(t.process.as_deref(), &t.title).is_some());
+                let modes = input::KeyModes { app_cursor: m & mode::APP_CURSOR != 0, kitty: m & mode::KITTY_KEYS != 0, agent };
                 self.expected_cursor = None;
-                if let Some(bytes) =
-                    input::key_bytes(&event, self.mods, app_cursor, self.cfg.window.option_as_alt)
-                {
+                if let Some(bytes) = input::key_bytes(&event, self.mods, modes, self.cfg.window.option_as_alt) {
                     if let Some(tab) = self.active_tab() {
                         self.selection = None;
                         self.send(ClientMsg::Input { tab, data: bytes });

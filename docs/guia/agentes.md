@@ -14,6 +14,20 @@ wicterm agents uninstall   # lo quita
 Antes de tocar la configuración de cada agente se guarda una copia
 `*.wicterm-backup`.
 
+## Saltos de línea con Shift+Enter
+
+En Claude Code y los demás agentes, ++shift+enter++ escribe un salto de línea
+en lugar de enviar el mensaje. wicterm implementa el protocolo de teclado de
+kitty, que estos programas activan para distinguir ++shift+enter++ de
+++enter++. Si un agente no lo activa, wicterm le envía ++shift+enter++ como
+++option+enter++ (`ESC` + `CR`), que también entienden como salto de línea.
+
+!!! note
+    El protocolo de kitty vive en el daemon de sesiones: tras actualizar desde
+    una versión anterior a la 0.1.17, las pestañas que ya estaban abiertas usan
+    el respaldo de ++option+enter++ hasta que reinicies el daemon
+    (`wicterm kill-server`, que cierra las sesiones).
+
 ## Herramientas MCP
 
 Desde cualquier agente que corra en wicterm:

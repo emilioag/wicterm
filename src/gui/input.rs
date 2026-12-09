@@ -67,12 +67,52 @@ fn modifier_param(mods: ModifiersState) -> u8 {
     1 + mods.shift_key() as u8 + 2 * mods.alt_key() as u8 + 4 * mods.control_key() as u8
 }
 
+/// What the program in the terminal expects from the keyboard.
+#[derive(Clone, Copy, Default)]
+pub struct KeyModes {
+    pub app_cursor: bool,
+    /// The kitty keyboard protocol is on (the program asked for it).
+    pub kitty: bool,
+    /// A coding agent (Claude Code…) runs in the foreground: without the
+    /// kitty protocol, Shift+Enter is sent as Option+Enter (ESC CR), which
+    /// they read as a new line.
+    pub agent: bool,
+}
+
+/// kitty protocol: a modified Enter / Tab / Backspace / Esc as `CSI code;mods u`
+/// (`m` is the xterm modifier parameter, 1 = none).
+fn kitty_bytes(named: &NamedKey, m: u8, modes: KeyModes) -> Option<Vec<u8>> {
+    if !modes.kitty || m <= 1 {
+        return None;
+    }
+    let code = match named {
+        NamedKey::Enter => 13,
+        NamedKey::Tab => 9,
+        NamedKey::Backspace => 127,
+        NamedKey::Escape => 27,
+        _ => return None,
+    };
+    Some(format!("\x1b[{code};{m}u").into_bytes())
+}
+
+/// Enter without the kitty protocol: CR, or ESC CR for Option+Enter (and for
+/// Shift+Enter to a coding agent, which reads it as a new line).
+fn enter_bytes(alt: bool, shift: bool, modes: KeyModes) -> Vec<u8> {
+    if alt || (modes.agent && shift) { b"\x1b\r".to_vec() } else { b"\r".to_vec() }
+}
+
 /// Translate a key press into bytes for the PTY. `None` = nothing to send.
-pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool, option_as_alt: bool) -> Option<Vec<u8>> {
+pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, modes: KeyModes, option_as_alt: bool) -> Option<Vec<u8>> {
     if mods.super_key() {
         return None;
     }
+    let app_cursor = modes.app_cursor;
     let m = modifier_param(mods);
+    if let Key::Named(named) = &ev.logical_key
+        && let Some(b) = kitty_bytes(named, m, modes)
+    {
+        return Some(b);
+    }
     let csi = |s: &str| Some(format!("\x1b[{s}").into_bytes());
     let cursor = |c: char| {
         if m > 1 {
@@ -94,7 +134,7 @@ pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool, option_a
 
     if let Key::Named(named) = &ev.logical_key {
         let r = match named {
-            NamedKey::Enter => Some(if alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
+            NamedKey::Enter => Some(enter_bytes(alt, mods.shift_key(), modes)),
             NamedKey::Tab => {
                 if mods.shift_key() {
                     csi("Z")
@@ -181,4 +221,28 @@ pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, app_cursor: bool, option_a
     }
 
     ev.text.as_ref().filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_enter() {
+        let shift = ModifiersState::SHIFT;
+        let kitty = KeyModes { kitty: true, ..Default::default() };
+        // The program asked for the kitty protocol: its own sequence.
+        assert_eq!(kitty_bytes(&NamedKey::Enter, modifier_param(shift), kitty), Some(b"\x1b[13;2u".to_vec()));
+        assert_eq!(kitty_bytes(&NamedKey::Tab, modifier_param(ModifiersState::CONTROL), kitty), Some(b"\x1b[9;5u".to_vec()));
+        // Plain keys and other programs: as before.
+        assert_eq!(kitty_bytes(&NamedKey::Enter, 1, kitty), None);
+        assert_eq!(kitty_bytes(&NamedKey::Enter, modifier_param(shift), KeyModes::default()), None);
+        assert_eq!(kitty_bytes(&NamedKey::ArrowUp, modifier_param(shift), kitty), None);
+        // Without it: ESC CR to a coding agent, CR to anything else.
+        let agent = KeyModes { agent: true, ..Default::default() };
+        assert_eq!(enter_bytes(false, true, agent), b"\x1b\r");
+        assert_eq!(enter_bytes(false, true, KeyModes::default()), b"\r");
+        assert_eq!(enter_bytes(false, false, agent), b"\r");
+        assert_eq!(enter_bytes(true, false, KeyModes::default()), b"\x1b\r");
+    }
 }

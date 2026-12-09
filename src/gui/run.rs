@@ -149,6 +149,9 @@ pub struct Run {
     py_busy: bool,
     /// Scan again when the one going finishes (asked for meanwhile).
     py_again: bool,
+    /// The last command line typed in the run tab (to tell it from what the
+    /// user ran there afterwards: a coding agent, an editor…).
+    typed: Option<String>,
     /// What the user chose (configuration id, environment name). While it is
     /// missing (a scan in progress, a Docker file not found yet) a default is
     /// shown; when it shows up again it is selected again.
@@ -989,10 +992,28 @@ impl App {
         self.run.envs.iter().find(|e| &e.name == n)
     }
 
-    /// The run tab, if it is still open.
+    /// The run tab, if it is still open and still ours: idle at its shell, or
+    /// running what ▶ typed there. A tab the user has since started something
+    /// else in (claude, vim…) is left alone: ▶ opens a new one, ■ doesn't touch it.
     fn run_tab_alive(&self) -> Option<TabId> {
         let t = self.run.tab?;
-        self.session.as_ref()?.tabs.iter().any(|x| x.id == t && !x.exited).then_some(t)
+        let tab = self.session.as_ref()?.tabs.iter().find(|x| x.id == t && !x.exited)?;
+        if super::watch::agent_of(tab.process.as_deref(), &tab.title).is_some() {
+            return None;
+        }
+        let running = self.blocks.get(&t).and_then(|b| b.last()).filter(|b| b.exit.is_none());
+        match running {
+            Some(b) => {
+                let (cmd, typed) = (b.command.trim(), self.run.typed.as_deref().unwrap_or("").trim());
+                (!cmd.is_empty() && !typed.is_empty() && (cmd == typed || typed.contains(cmd) || cmd.contains(typed))).then_some(t)
+            }
+            // Idle, or a program the shell integration didn't see start: ours
+            // only if it is the shell itself.
+            None => {
+                let shell = tab.process.as_deref().is_none_or(|p| icons::is_shell(p.trim_start_matches('-')));
+                (shell || self.run.typed.is_some()).then_some(t)
+            }
+        }
     }
 
     /// Something is running in the run tab.
@@ -1041,6 +1062,7 @@ impl App {
                 self.run.pending = Some(Pending { line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
             } else {
                 self.send(ClientMsg::Input { tab, data: format!("{line}\r").into_bytes() });
+                self.run.typed = Some(line);
             }
         } else {
             let known = self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
@@ -1094,6 +1116,7 @@ impl App {
         let p = self.run.pending.take()?;
         if let Some(tab) = p.tab {
             self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
+            self.run.typed = Some(p.line);
         }
         self.redraw();
         None

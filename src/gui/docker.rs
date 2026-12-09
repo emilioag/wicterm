@@ -24,14 +24,17 @@
 //!   pyright or basedpyright). Library files it points at (go to definition)
 //!   are copied out on demand.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
-    /// The folder Docker works in and mounts in the container: the compose
-    /// file's folder, or the Dockerfile's build context.
+    /// The host folder that is in the container at `workdir`: the compose
+    /// service's bind mount of the project (`..:/app`), else the build context.
     pub root: PathBuf,
+    /// Where docker runs: the compose file's folder, or the build context.
+    pub dir: PathBuf,
     /// Name in the environment menu ("Docker: api (backend)").
     pub name: String,
     /// A compose service (else a lone Dockerfile, built as `image`).
@@ -51,7 +54,7 @@ pub struct Target {
     pub expose: Vec<u16>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 struct Service {
     name: String,
     build: Option<PathBuf>,
@@ -59,8 +62,16 @@ struct Service {
     inline: Option<String>,
     workdir: Option<String>,
     ports: bool,
-    /// Container path the project folder (".") is mounted at.
-    mount: Option<String>,
+    /// Bind mounts: (host folder, container path), host resolved from the compose file's folder.
+    mounts: Vec<(PathBuf, String)>,
+}
+
+impl Service {
+    /// Container path of the bind mount that holds the compose file's folder
+    /// (`.:/code`, `..:/app:z` from docker/local.yml): (host folder, path).
+    fn project_mount(&self, dir: &Path) -> Option<(PathBuf, String)> {
+        self.mounts.iter().filter(|(h, _)| dir.starts_with(h)).min_by_key(|(h, _)| h.components().count()).cloned()
+    }
 }
 
 fn indent(l: &str) -> usize {
@@ -86,29 +97,55 @@ fn inline_list(v: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn project_mount(volume: &str) -> Option<String> {
+/// A bind mount `host:container[:opts]` with a relative host path (`.`, `..`,
+/// `./src`, `$PWD`): (host folder, container path).
+fn bind_mount(volume: &str, dir: &Path) -> Option<(PathBuf, String)> {
     let mut parts = volume.splitn(3, ':');
-    let (host, cont) = (parts.next()?, parts.next()?);
-    matches!(host, "." | "./" | "${PWD}" | "$PWD").then(|| cont.trim_end_matches('/').to_string())
+    let (host, cont) = (parts.next()?.trim(), parts.next()?.trim());
+    let host = match host {
+        "${PWD}" | "$PWD" => ".",
+        h => h,
+    };
+    if !(host == "." || host == ".." || host.starts_with("./") || host.starts_with("../")) || !cont.starts_with('/') {
+        return None;
+    }
+    Some((normalize(&dir.join(host)), cont.trim_end_matches('/').to_string()))
 }
 
-/// Just enough YAML for compose files: services and the keys we need.
-fn parse_compose(text: &str, dir: &Path) -> Vec<Service> {
-    let lines: Vec<&str> = text.lines().collect();
+/// `key: &name` → (key, Some(name)); `key:` → (key, None).
+fn split_anchor(k: &str, v: &str) -> (String, Option<String>) {
+    let anchor = v.strip_prefix('&').map(|a| a.split_whitespace().next().unwrap_or("").to_string()).filter(|a| !a.is_empty());
+    (unquote(k), anchor)
+}
+
+/// Blocks named by YAML anchors anywhere in the file (`x-app: &app`,
+/// `django: &django`): anchor → the block's lines.
+fn anchors<'a>(lines: &[&'a str]) -> HashMap<String, Vec<&'a str>> {
+    let mut out = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        let Some((k, v)) = t.split_once(':') else { continue };
+        let (_, Some(name)) = split_anchor(k, v.trim()) else { continue };
+        let ind = indent(l);
+        let body: Vec<&str> =
+            lines[i + 1..].iter().take_while(|x| x.trim().is_empty() || x.trim().starts_with('#') || indent(x) > ind).copied().collect();
+        out.insert(name, body);
+    }
+    out
+}
+
+/// The services block: (name, its lines).
+fn service_blocks<'a>(lines: &[&'a str]) -> Vec<(String, Vec<&'a str>)> {
     let Some(start) = lines.iter().position(|l| l.trim_end().starts_with("services:") && indent(l) == 0) else {
         return Vec::new();
     };
-    let mut out: Vec<Service> = Vec::new();
-    let (mut svc_ind, mut prop_ind) = (None, None);
-    let mut key = String::new();
-    let mut inline_ind: Option<usize> = None;
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut svc_ind = None;
     for l in &lines[start + 1..] {
         let t = l.trim();
         if t.is_empty() || t.starts_with('#') {
-            if inline_ind.is_some() {
-                if let Some(s) = out.last_mut() {
-                    s.inline.get_or_insert_with(String::new).push('\n');
-                }
+            if let Some(last) = out.last_mut() {
+                last.1.push(l);
             }
             continue;
         }
@@ -116,39 +153,136 @@ fn parse_compose(text: &str, dir: &Path) -> Vec<Service> {
         if ind == 0 {
             break;
         }
+        let si = *svc_ind.get_or_insert(ind);
+        if ind == si {
+            let (k, _) = t.split_once(':').unwrap_or((t, ""));
+            out.push((unquote(k), Vec::new()));
+        } else if let Some(last) = out.last_mut() {
+            last.1.push(l);
+        }
+    }
+    out
+}
+
+/// Reads a service's properties from its lines into `s`: what it merges
+/// (`<<: *anchor`) or extends first, then its own keys over them.
+fn apply_props(
+    body: &[&str],
+    dir: &Path,
+    anchors: &HashMap<String, Vec<&str>>,
+    services: &[(String, Vec<&str>)],
+    s: &mut Service,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(pi) = body.iter().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).map(|l| indent(l)) else { return };
+    // Inherited first.
+    let mut i = 0;
+    while i < body.len() {
+        let l = body[i];
+        let t = l.trim();
+        if indent(l) == pi {
+            let (k, v) = t.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((t, ""));
+            match k {
+                "<<" => {
+                    let names: Vec<String> = if v.starts_with('[') { inline_list(v) } else { vec![unquote(v)] };
+                    for n in names {
+                        if let Some(block) = n.strip_prefix('*').and_then(|n| anchors.get(n)) {
+                            apply_props(block, dir, anchors, services, s, depth + 1);
+                        }
+                    }
+                }
+                "extends" => {
+                    // `extends: base`, `extends: { service: base, file: x.yml }` or a block.
+                    let mut svc = None;
+                    let mut file = None;
+                    if !v.is_empty() && !v.starts_with('{') {
+                        svc = Some(unquote(v));
+                    } else if let Some(inner) = v.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                        for kv in inner.split(',') {
+                            if let Some((a, b)) = kv.split_once(':') {
+                                match a.trim() {
+                                    "service" => svc = Some(unquote(b)),
+                                    "file" => file = Some(unquote(b)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else {
+                        for x in body[i + 1..].iter().take_while(|x| x.trim().is_empty() || indent(x) > pi) {
+                            if let Some((a, b)) = x.trim().split_once(':') {
+                                match a.trim() {
+                                    "service" => svc = Some(unquote(b)),
+                                    "file" => file = Some(unquote(b)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if let Some(svc) = svc {
+                        match file {
+                            Some(f) => {
+                                let path = dir.join(&f);
+                                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                                let fdir = path.parent().unwrap_or(dir).to_path_buf();
+                                let lines: Vec<&str> = text.lines().collect();
+                                let (an, sv) = (self::anchors(&lines), service_blocks(&lines));
+                                if let Some((_, b)) = sv.iter().find(|(n, _)| *n == svc) {
+                                    apply_props(b, &fdir, &an, &sv, s, depth + 1);
+                                }
+                            }
+                            None => {
+                                if let Some((_, b)) = services.iter().find(|(n, _)| *n == svc) {
+                                    apply_props(b, dir, anchors, services, s, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    // Its own keys.
+    let mut key = String::new();
+    let mut inline_ind: Option<usize> = None;
+    let mut own_mounts: Option<Vec<(PathBuf, String)>> = None;
+    for l in body {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') {
+            if inline_ind.is_some() {
+                s.inline.get_or_insert_with(String::new).push('\n');
+            }
+            continue;
+        }
+        let ind = indent(l);
         if let Some(k) = inline_ind {
             if ind > k {
-                if let Some(s) = out.last_mut() {
-                    let buf = s.inline.get_or_insert_with(String::new);
-                    buf.push_str(t);
-                    buf.push('\n');
-                }
+                let buf = s.inline.get_or_insert_with(String::new);
+                buf.push_str(t);
+                buf.push('\n');
                 continue;
             }
             inline_ind = None;
         }
-        let si = *svc_ind.get_or_insert(ind);
-        if ind == si {
-            out.push(Service { name: unquote(t.trim_end_matches(':')), ..Default::default() });
-            prop_ind = None;
-            key.clear();
-            continue;
-        }
-        let Some(s) = out.last_mut() else { continue };
-        let pi = *prop_ind.get_or_insert(ind);
         let (k, v) = t.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((t, ""));
         if ind == pi {
             key = k.to_string();
             match k {
                 "build" => {
-                    s.build = Some(if v.is_empty() { dir.to_path_buf() } else { dir.join(unquote(v)) });
+                    s.build = Some(if v.is_empty() { dir.to_path_buf() } else { normalize(&dir.join(unquote(v))) });
+                    s.dockerfile = None;
+                    s.inline = None;
                 }
                 "working_dir" => s.workdir = Some(unquote(v)),
-                "ports" => s.ports = !v.is_empty() && v != "[]" || s.ports,
+                "ports" => s.ports = !v.is_empty() && v != "[]",
                 "volumes" => {
-                    if let Some(m) = inline_list(v).iter().find_map(|x| project_mount(x)) {
-                        s.mount = Some(m);
-                    }
+                    // A service's volumes replace the merged ones.
+                    let m = own_mounts.insert(Vec::new());
+                    m.extend(inline_list(v).iter().filter_map(|x| bind_mount(x, dir)));
                 }
                 _ => {}
             }
@@ -156,7 +290,7 @@ fn parse_compose(text: &str, dir: &Path) -> Vec<Service> {
         }
         match key.as_str() {
             "build" => match k {
-                "context" => s.build = Some(dir.join(unquote(v))),
+                "context" => s.build = Some(normalize(&dir.join(unquote(v)))),
                 "dockerfile" => s.dockerfile = Some(unquote(v)),
                 "dockerfile_inline" => {
                     inline_ind = Some(ind);
@@ -168,14 +302,44 @@ fn parse_compose(text: &str, dir: &Path) -> Vec<Service> {
             },
             "ports" if t.starts_with('-') => s.ports = true,
             "volumes" if t.starts_with('-') => {
-                if let Some(m) = project_mount(&unquote(t.trim_start_matches('-'))) {
-                    s.mount = Some(m);
+                let item = t.trim_start_matches('-').trim();
+                if let Some(m) = bind_mount(&unquote(item), dir) {
+                    own_mounts.get_or_insert_with(Vec::new).push(m);
+                } else if item.starts_with("type:") || item.starts_with("source:") {
+                    // Long syntax: not followed (rare for the project folder).
                 }
             }
             _ => {}
         }
     }
-    out
+    if let Some(m) = own_mounts {
+        s.mounts = m;
+    }
+}
+
+/// Just enough YAML for compose files: services, the keys we need, anchors
+/// and merges (`<<: *django`), `extends`. Paths are resolved from `dir`.
+fn parse_compose(text: &str, dir: &Path) -> Vec<Service> {
+    let lines: Vec<&str> = text.lines().collect();
+    let an = anchors(&lines);
+    let blocks = service_blocks(&lines);
+    blocks
+        .iter()
+        .map(|(name, body)| {
+            let mut s = Service { name: name.clone(), ..Default::default() };
+            apply_props(body, dir, &an, &blocks, &mut s, 0);
+            s
+        })
+        .collect()
+}
+
+/// A YAML file with a top-level `services:` (a compose file, whatever its name).
+fn looks_like_compose(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext != "yml" && ext != "yaml" {
+        return false;
+    }
+    std::fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| l.trim_end() == "services:" || l.starts_with("services:")))
 }
 
 /// (uses Python, last WORKDIR, EXPOSEd ports) of a Dockerfile.
@@ -242,6 +406,19 @@ pub fn find_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         if dir.join("Dockerfile").is_file() {
             all.push(dir.join("Dockerfile"));
         }
+        // docker/local.yml, compose/dev.yaml…: compose files with their own names.
+        let dname = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if matches!(dname.as_str(), "docker" | "compose" | "deploy" | "devops" | "ops" | "infra")
+            && let Ok(rd) = std::fs::read_dir(&dir)
+        {
+            let mut own: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && compose_file(&dir).as_deref() != Some(p.as_path()) && looks_like_compose(p))
+                .collect();
+            own.sort();
+            all.extend(own);
+        }
         if d >= 3 {
             continue;
         }
@@ -257,7 +434,7 @@ pub fn find_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     }
     // The root's first, then by depth and path.
     all.sort_by_key(|p| (depth(p), p.clone()));
-    all.into_iter().partition(|p| is_compose(p))
+    all.into_iter().partition(|p| is_compose(p) || looks_like_compose(p))
 }
 
 /// "" for the root, else " (backend)".
@@ -266,6 +443,16 @@ fn place(root: &Path, dir: &Path) -> String {
         Ok(r) if !r.as_os_str().is_empty() => format!(" ({})", r.display()),
         _ => String::new(),
     }
+}
+
+/// "" for the root's compose.yaml, " (backend)" for backend/compose.yaml,
+/// " (docker/local.yml)" for a compose file with its own name.
+fn compose_place(root: &Path, file: &Path) -> String {
+    let dir = file.parent().unwrap_or(root);
+    if compose_file(dir).as_deref() == Some(file) {
+        return place(root, dir);
+    }
+    format!(" ({})", file.strip_prefix(root).unwrap_or(file).display())
 }
 
 fn image_name(ctx: &Path, dockerfile: &Path) -> String {
@@ -295,19 +482,21 @@ fn compose_targets(root: &Path, file: &Path, wanted: &[String], spec: Option<&Sp
         if !(if wanted.is_empty() { python } else { wanted.contains(&s.name) }) {
             continue;
         }
+        let pm = s.project_mount(dir);
         let workdir = spec
             .and_then(|sp| sp.workdir.clone())
-            .or(s.mount.clone())
+            .or(pm.as_ref().map(|(_, c)| c.clone()))
             .or(s.workdir.clone())
             .or(wd)
             .unwrap_or_else(|| "/app".into());
         let name = match spec.and_then(|sp| sp.name.clone()) {
             Some(n) if wanted.len() > 1 || (wanted.is_empty() && out.iter().any(|t| t.name == n)) => format!("{n}: {}", s.name),
             Some(n) => n,
-            None => format!("Docker: {}{}", s.name, place(root, dir)),
+            None => format!("Docker: {}{}", s.name, compose_place(root, file)),
         };
         out.push(Target {
-            root: dir.to_path_buf(),
+            root: pm.as_ref().map(|(h, _)| h.clone()).unwrap_or_else(|| ctx.clone()),
+            dir: dir.to_path_buf(),
             name,
             compose: true,
             service: s.name.clone(),
@@ -315,7 +504,7 @@ fn compose_targets(root: &Path, file: &Path, wanted: &[String], spec: Option<&Sp
             compose_file: compose_flag(dir, file),
             dockerfile: df,
             workdir,
-            mount: s.mount.is_none(),
+            mount: pm.is_none(),
             has_ports: s.ports,
             expose,
         });
@@ -354,6 +543,7 @@ fn dockerfile_target(root: &Path, df: &Path, ctx: &Path, spec: Option<&Spec>) ->
     let fname = df.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Dockerfile".into());
     Some(Target {
         root: ctx.to_path_buf(),
+        dir: ctx.to_path_buf(),
         name: spec.and_then(|s| s.name.clone()).unwrap_or_else(|| format!("Docker: {fname}{}", place(root, ctx))),
         compose: false,
         service: fname,
@@ -380,7 +570,7 @@ pub fn detect(root: &Path, specs: &[Spec], auto: bool) -> Vec<Target> {
             continue;
         }
         seen_files.push(file.clone());
-        if is_compose(&file) {
+        if is_compose(&file) || looks_like_compose(&file) {
             compose_targets(root, &file, &sp.services, Some(sp), &mut out, &mut used);
         } else {
             let ctx = sp.context.as_ref().map(|c| normalize(&root.join(c))).unwrap_or_else(|| file.parent().unwrap_or(root).to_path_buf());
@@ -419,17 +609,18 @@ pub fn detect(root: &Path, specs: &[Spec], auto: bool) -> Vec<Target> {
 pub fn spec_of(root: &Path, t: &Target) -> Spec {
     let rel = |p: &Path| p.strip_prefix(root).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string());
     if t.compose {
-        let file = if t.compose_file.is_empty() { compose_file(&t.root).unwrap_or_else(|| t.root.join("compose.yaml")) } else { t.root.join(&t.compose_file) };
+        let file = if t.compose_file.is_empty() { compose_file(&t.dir).unwrap_or_else(|| t.dir.join("compose.yaml")) } else { t.dir.join(&t.compose_file) };
         Spec { file: rel(&file), services: vec![t.service.clone()], ..Default::default() }
     } else {
-        let own_dir = t.dockerfile.parent() == Some(t.root.as_path());
-        Spec { file: rel(&t.dockerfile), context: (!own_dir).then(|| match rel(&t.root) { r if r.is_empty() => ".".into(), r => r }), ..Default::default() }
+        let own_dir = t.dockerfile.parent() == Some(t.dir.as_path());
+        Spec { file: rel(&t.dockerfile), context: (!own_dir).then(|| match rel(&t.dir) { r if r.is_empty() => ".".into(), r => r }), ..Default::default() }
     }
 }
 
 /// Compose files of the project (for compose up / down): `specs`' and, with `auto`, those found.
 pub fn compose_files(root: &Path, specs: &[Spec], auto: bool) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = specs.iter().map(|s| normalize(&root.join(&s.file))).filter(|f| f.is_file() && is_compose(f)).collect();
+    let mut out: Vec<PathBuf> =
+        specs.iter().map(|s| normalize(&root.join(&s.file))).filter(|f| f.is_file() && (is_compose(f) || looks_like_compose(f))).collect();
     if auto {
         for f in find_files(root).0 {
             if !out.contains(&f) {
@@ -517,7 +708,7 @@ pub fn command_with(t: &Target, cwd: &Path, env: &[(String, String)], cmd: &str,
     }
     // The image's virtualenv (uv sync / python -m venv in the WORKDIR) comes first.
     let inner = format!("[ -d {wd}/.venv/bin ] && export PATH={wd}/.venv/bin:$PATH; {cmd}");
-    let root = q(&t.root.display().to_string());
+    let root = q(&t.dir.display().to_string());
     if t.compose {
         format!("cd {root} && docker compose{} run --rm {} {} sh -c {}", file_flag(t), args.join(" "), q(&t.service), q(&inner))
     } else {
@@ -539,7 +730,7 @@ fn file_flag(t: &Target) -> String {
 
 /// The Dockerfile for `docker build -f`: relative to the context when inside it.
 fn dockerfile_arg(t: &Target) -> String {
-    t.dockerfile.strip_prefix(&t.root).map(|p| p.display().to_string()).unwrap_or_else(|_| t.dockerfile.display().to_string())
+    t.dockerfile.strip_prefix(&t.dir).map(|p| p.display().to_string()).unwrap_or_else(|_| t.dockerfile.display().to_string())
 }
 
 // ------------------------------------------------------------------ editor
@@ -559,7 +750,7 @@ pub fn cache_dir(t: &Target) -> PathBuf {
 
 fn docker(t: &Target) -> Command {
     let mut c = Command::new("docker");
-    c.current_dir(&t.root).env("PATH", super::lsp::login_path()).stdin(Stdio::null());
+    c.current_dir(&t.dir).env("PATH", super::lsp::login_path()).stdin(Stdio::null());
     c
 }
 
@@ -613,7 +804,7 @@ exec "$L/bin/basedpyright-langserver" --stdio
 /// for a server rooted at `dir` (inside the project). The project is
 /// mounted at its own path, so file URIs need no translation.
 pub fn lsp_command(t: &Target, dir: &Path) -> Vec<String> {
-    let root = q(&t.root.display().to_string());
+    let root = q(&t.dir.display().to_string());
     // The server's folder and Docker's both have to be there (Docker's may be
     // a subfolder of the project, backend/compose.yaml).
     let mut shared = t.root.clone();
@@ -694,10 +885,10 @@ mod tests {
         let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["web", "api", "dev", "redis"]);
         assert!(s[0].inline.as_deref().unwrap().contains("FROM nginx"));
-        assert!(s[0].ports && s[0].mount.is_none());
+        assert!(s[0].ports && s[0].project_mount(Path::new("/p")).is_none());
         assert_eq!(s[1].build.as_deref(), Some(Path::new("/p/.")));
         assert!(!s[1].ports);
-        assert_eq!((s[2].workdir.as_deref(), s[2].mount.as_deref(), s[2].ports), (Some("/code"), Some("/code"), true));
+        assert_eq!((s[2].workdir.as_deref(), s[2].project_mount(Path::new("/p")).map(|m| m.1), s[2].ports), (Some("/code"), Some("/code".to_string()), true));
         assert!(s[3].build.is_none());
     }
 
@@ -707,6 +898,7 @@ mod tests {
         assert!(py);
         let t = Target {
             root: "/p".into(),
+            dir: "/p".into(),
             name: "Docker: api".into(),
             compose_file: String::new(),
             compose: true,
@@ -730,6 +922,7 @@ mod tests {
     fn lsp_in_container() {
         let t = Target {
             root: "/Users/me/my app".into(),
+            dir: "/Users/me/my app".into(),
             name: "Docker: api".into(),
             compose_file: String::new(),
             compose: true,
@@ -749,7 +942,7 @@ mod tests {
         ));
         assert!(cmd[2].contains("W=/app"));
         if let Ok(out) = std::env::var("WICTERM_PRINT_LSP") {
-            let real = Target { root: out.clone().into(), workdir: "/app".into(), ..t };
+            let real = Target { root: out.clone().into(), dir: out.clone().into(), workdir: "/app".into(), ..t };
             println!("{}", serde_json::to_string(&lsp_command(&real, Path::new(&out))).unwrap());
         }
     }
@@ -771,10 +964,15 @@ mod tests {
         w("tools/Dockerfile.dev", "FROM python:3.13\n");
         w("ops/docker-compose.dev.yml", "services:\n  job:\n    build:\n      context: ../worker\n");
 
-        // Found in the folders: backend's compose service and worker's lone Dockerfile.
+        // Found in the folders: backend's compose service, and ops/'s compose file
+        // with its own name (ops/ is a Docker folder), which builds worker/Dockerfile.
         let found = detect(&root, &[], true);
         let names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Docker: api (backend)", "Docker: job (ops/docker-compose.dev.yml)"]);
+        std::fs::rename(root.join("ops"), root.join("other")).unwrap();
+        let names: Vec<String> = detect(&root, &[], true).into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["Docker: api (backend)", "Docker: Dockerfile (worker)"]);
+        std::fs::rename(root.join("other"), root.join("ops")).unwrap();
         assert_eq!((found[0].root.clone(), found[0].workdir.as_str()), (root.join("backend"), "/srv"));
         let line = command(&found[0], &root.join("backend/app"), &[], "python x.py");
         assert!(line.starts_with(&format!("cd {} && docker compose run --rm", root.join("backend").display())), "{line}");
@@ -786,21 +984,78 @@ mod tests {
             Spec { file: "ops/docker-compose.dev.yml".into(), services: vec!["job".into()], ..Default::default() },
         ];
         let mine = detect(&root, &specs, false);
-        assert_eq!(mine.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Tools", "Docker: job (ops)"]);
+        assert_eq!(mine.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Tools", "Docker: job (ops/docker-compose.dev.yml)"]);
         let tools = &mine[0];
         assert_eq!((tools.root.clone(), tools.workdir.as_str(), tools.image.as_str()), (normalize(&root), "/code", format!("wicterm-{}-dev:dev", root.file_name().unwrap().to_string_lossy()).as_str()));
         assert!(command(tools, &root, &[], "pytest").contains("-f tools/Dockerfile.dev ."));
         let job = &mine[1];
-        assert_eq!(job.root, root.join("ops"));
+        // Run from ops/, with its build context (worker/) in the container.
+        assert_eq!((job.dir.clone(), job.root.clone()), (root.join("ops"), root.join("worker")));
         assert!(command(job, &root.join("ops"), &[], "true").contains("docker compose -f docker-compose.dev.yml run"));
         // run.toml's first, then the found ones (worker's Dockerfile is job's build now).
         let all = detect(&root, &specs, true);
-        assert_eq!(all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Tools", "Docker: job (ops)", "Docker: api (backend)"]);
+        assert_eq!(all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Tools", "Docker: job (ops/docker-compose.dev.yml)", "Docker: api (backend)"]);
         assert_eq!(compose_files(&root, &specs, true), [root.join("ops/docker-compose.dev.yml"), root.join("backend/compose.yaml")]);
 
         // The language server sees both the project folder it serves and Docker's.
         let cmd = lsp_command(&found[0], &root);
         assert!(cmd[2].contains(&format!("-v {r}:{r}", r = root.display())), "{}", cmd[2]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// cookiecutter-django: docker/local.yml, anchors and merges, the project
+    /// mounted from the parent folder (`..:/app:z`).
+    #[test]
+    fn cookiecutter_django_layout() {
+        let root = std::env::temp_dir().join(format!("wicterm-cookie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let w = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        w(
+            "docker/local.yml",
+            "volumes:\n  local_postgres_data: {}\n\nservices:\n  django: &django\n    build:\n      context: ..\n      dockerfile: ./compose/local/django/Dockerfile\n    image: reveni/backend\n    container_name: backend_local_django\n    depends_on:\n      - postgres\n    volumes:\n      - ..:/app:z\n    env_file:\n      - ../.envs/.local/.django\n    ports:\n      - '8000:8000'\n    command: /start\n\n  postgres:\n    build:\n      context: ..\n      dockerfile: ./compose/production/postgres/Dockerfile\n    volumes:\n      - local_postgres_data:/var/lib/postgresql/data\n\n  celeryworker:\n    <<: *django\n    image: reveni_celeryworker\n    ports: []\n    command: /start-celeryworker\n",
+        );
+        w("compose/local/django/Dockerfile", "FROM python:3.12-slim-bookworm\nWORKDIR /app\n");
+        w("compose/production/postgres/Dockerfile", "FROM postgres:16\n");
+        w("manage.py", "");
+
+        let found = detect(&root, &[], true);
+        let names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Docker: django (docker/local.yml)", "Docker: celeryworker (docker/local.yml)"]);
+        let dj = &found[0];
+        assert_eq!((dj.dir.clone(), dj.root.clone()), (root.join("docker"), normalize(&root)));
+        assert_eq!((dj.workdir.as_str(), dj.mount, dj.has_ports, dj.compose_file.as_str()), ("/app", false, true, "local.yml"));
+        assert_eq!(dj.dockerfile, root.join("compose/local/django/Dockerfile"));
+        let line = command(dj, &root, &[], "python manage.py runserver");
+        assert!(
+            line.starts_with(&format!("cd {} && docker compose -f local.yml run --rm --service-ports -w /app django sh -c ", root.join("docker").display())),
+            "{line}"
+        );
+        assert!(line.contains("python manage.py runserver 0.0.0.0:8000"), "{line}");
+        // The worker inherits the build and the mount, but publishes no ports.
+        let cw = &found[1];
+        assert_eq!((cw.root.clone(), cw.workdir.as_str(), cw.has_ports), (normalize(&root), "/app", false));
+
+        // Chosen in run.toml: only that service.
+        let spec = Spec { file: "docker/local.yml".into(), services: vec!["django".into()], ..Default::default() };
+        let mine = detect(&root, &[spec.clone()], false);
+        assert_eq!(mine.iter().map(|t| t.service.as_str()).collect::<Vec<_>>(), ["django"]);
+        assert_eq!(spec_of(&root, &mine[0]), spec);
+        assert_eq!(compose_files(&root, &[], true), [root.join("docker/local.yml")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extension_fields_and_extends() {
+        let dir = Path::new("/p");
+        let text = "x-app: &app\n  build:\n    context: .\n  volumes: [\".:/code\"]\n\nservices:\n  web:\n    <<: *app\n    ports: [\"80:80\"]\n  worker:\n    extends:\n      service: web\n    ports: []\n  \"quoted\": &q\n    build: ./q\n";
+        let s = parse_compose(text, dir);
+        assert_eq!(s.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["web", "worker", "quoted"]);
+        assert_eq!((s[0].build.clone(), s[0].project_mount(dir).map(|m| m.1), s[0].ports), (Some(dir.to_path_buf()), Some("/code".into()), true));
+        assert_eq!((s[1].build.clone(), s[1].project_mount(dir).map(|m| m.1), s[1].ports), (Some(dir.to_path_buf()), Some("/code".into()), false));
+        assert_eq!(s[2].build.clone(), Some(PathBuf::from("/p/q")));
     }
 }

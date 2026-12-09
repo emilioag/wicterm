@@ -862,7 +862,8 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
 
     let size = Arc::new(Mutex::new(ws));
     let proxy = Proxy { tab: id, tx: st.hub_tx.clone(), size: size.clone() };
-    let tcfg = TermConfig { scrolling_history: cfg.terminal.scrollback, ..Default::default() };
+    // kitty_keyboard: programs that ask for it (Claude Code…) tell Shift+Enter from Enter.
+    let tcfg = TermConfig { scrolling_history: cfg.terminal.scrollback, kitty_keyboard: true, ..Default::default() };
     let term = Term::new(
         tcfg,
         &TermSize { cols: ws.num_cols as usize, lines: ws.num_lines as usize },
@@ -995,6 +996,7 @@ fn mode_bits(m: TermMode) -> u32 {
         }
     };
     set(TermMode::APP_CURSOR, proto::mode::APP_CURSOR);
+    set(TermMode::KITTY_KEYBOARD_PROTOCOL, proto::mode::KITTY_KEYS);
     set(TermMode::APP_KEYPAD, proto::mode::APP_KEYPAD);
     set(TermMode::BRACKETED_PASTE, proto::mode::BRACKETED_PASTE);
     set(TermMode::ALT_SCREEN, proto::mode::ALT_SCREEN);

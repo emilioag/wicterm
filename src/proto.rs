@@ -190,6 +190,9 @@ pub mod mode {
     pub const MOUSE_MOTION: u32 = 1 << 7;
     pub const ALT_SCROLL: u32 = 1 << 8;
     pub const FOCUS_REPORT: u32 = 1 << 9;
+    /// The program asked for the kitty keyboard protocol (`CSI > 1 u`):
+    /// modified Enter, Tab, Backspace and Esc come as `CSI code;mods u`.
+    pub const KITTY_KEYS: u32 = 1 << 10;
     /// The program takes the mouse. Click, drag and motion tracking (1000,
     /// 1002, 1003) replace each other, so any of them means reporting.
     pub const MOUSE_ANY: u32 = MOUSE_REPORT | MOUSE_DRAG | MOUSE_MOTION;

@@ -1,6 +1,6 @@
 [package]
 name = "wicterm"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
 description = "GPU-accelerated terminal for macOS with persistent sessions"
 license = "MIT"
@@ -14,7 +14,7 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
-toml = "0.9"
+toml = { version = "0.9", features = ["preserve_order"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 dirs = "6"
 arboard = "3"

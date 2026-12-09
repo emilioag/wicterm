@@ -13,7 +13,9 @@ configuración** con tres botones:
 («Run: …», «Debug: …»).
 
 La configuración se ejecuta en una **pestaña de terminal propia**, que se
-reutiliza en cada ejecución. Si el terminal estaba oculto, se muestra.
+reutiliza en cada ejecución. Si el terminal estaba oculto, se muestra. Si en
+esa pestaña arrancas otra cosa (Claude Code, un editor…), deja de ser la de
+ejecución: ▶ abre una nueva y ■ no la toca.
 
 ## Qué se detecta
 
@@ -96,6 +98,14 @@ niveles): un proyecto con `backend/compose.yaml` y `worker/Dockerfile` ofrece
 «Docker: api (backend)» y «Docker: Dockerfile (worker)». Un `Dockerfile` que
 construye un servicio de compose, o que está junto a un compose, no aparece
 por separado.
+
+También se reconocen los compose con nombre propio dentro de carpetas como
+`docker/`, `compose/`, `deploy/` u `ops/` (cualquier YAML con `services:`), como
+el `docker/local.yml` de cookiecutter-django: «Docker: django
+(docker/local.yml)». Se entienden las anclas y la herencia de YAML
+(`django: &django`, `<<: *django`), los campos `x-…` y `extends`, y un volumen
+con ruta relativa como `..:/app:z`: ese es el proyecto en el contenedor, así que
+la configuración se ejecuta en `/app` sin montar nada más.
 
 Con uno elegido, ▶ ejecuta con `docker compose run` (o `docker build` +
 `docker run`) desde la carpeta del compose o del contexto de construcción:
