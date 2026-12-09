@@ -147,10 +147,33 @@ pub fn text_search(root: &Path, origin: &Path, word: &str, open: &HashMap<PathBu
             }
         }
     };
-    gotodef::each_project_file(root, origin, |p, text| match open.get(p) {
-        Some(t) => scan(p, t),
-        None => scan(p, text),
-    });
+    // With the project index, only the files that contain the word are read.
+    if let Some(ix) = super::index::lookup(root) {
+        let mut files: Vec<PathBuf> = ix
+            .files_with_word(word)
+            .into_iter()
+            .filter(|p| p.starts_with(root) && gotodef::same_kind(origin, p))
+            .collect();
+        // Open buffers may have it unsaved.
+        files.extend(open.keys().filter(|p| p.starts_with(root) && gotodef::same_kind(origin, p)).cloned());
+        files.sort();
+        files.dedup();
+        for p in files {
+            match open.get(&p) {
+                Some(t) => scan(&p, t),
+                None => {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        scan(&p, &t)
+                    }
+                }
+            }
+        }
+    } else {
+        gotodef::each_project_file(root, origin, |p, text| match open.get(p) {
+            Some(t) => scan(p, t),
+            None => scan(p, text),
+        });
+    }
     // Open files outside the project folder (or not of its kind) still count when it is the origin.
     if !origin.starts_with(root)
         && let Some(t) = open.get(origin)

@@ -49,6 +49,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Preferences: Decrease Font Size", "font_smaller"),
     ("Preferences: Reset Font Size", "font_reset"),
     ("File: Open File…", "open_file"),
+    ("Go to Symbol in Project…", "goto_symbol"),
     ("File: New File", "new_file"),
     ("File: Save", "save_file"),
     ("File: Save As…", "save_as"),

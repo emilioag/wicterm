@@ -598,6 +598,7 @@ impl Config {
             ("cmd+w", "close_tab"),
             ("cmd+j", "toggle_editor_focus"),
             ("cmd+p", "open_file"),
+            ("cmd+shift+o", "goto_symbol"),
             ("cmd+shift+p", "command_palette"),
             ("cmd+n", "new_file"),
             ("cmd+s", "save_file"),

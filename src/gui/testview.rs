@@ -953,6 +953,11 @@ fn file_name(p: &Path) -> String {
 
 /// Files under `root` with one of `exts`, skipping build and vendor folders.
 fn walk(root: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    // The project index has the list already.
+    if let Some(ix) = super::index::lookup(root) {
+        out.extend(ix.files_with_suffix(root, exts).into_iter().take(MAX_SCAN.saturating_sub(out.len())));
+        return;
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };

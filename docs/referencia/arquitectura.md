@@ -24,6 +24,7 @@ actualizarse sin que los shells se enteren.
 | `src/gui/render.rs`, `shader.wgsl`, `glyphs.rs` | renderer wgpu y atlas de glifos |
 | `src/gui/editor.rs`, `highlight.rs`, `find.rs`, `workspace.rs` | editor, resaltado (syntect), buscar/reemplazar, pestañas de archivos |
 | `src/gui/lsp.rs`, `gotodef.rs`, `usages.rs`, `outline.rs` | cliente LSP, ir a la definición, usos y outline (con alternativas sin servidor) |
+| `src/gui/index.rs` | índice del proyecto en SQLite (`.wicterm/cache/index.db`): archivos, símbolos y texto completo, al día con FSEvents |
 | `src/gui/project.rs` | proyectos wicterm (`.wicterm/`) y archivos ocultos |
 | `src/gui/run.rs`, `rundialog.rs`, `docker.rs` | configuraciones de ejecución, entornos de Python, Docker |
 | `src/gui/debug.rs` | depurador: cliente DAP para debugpy, breakpoints, panel Debug |

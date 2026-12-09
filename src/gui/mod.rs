@@ -36,6 +36,7 @@ mod debug;
 mod shellcmd;
 mod subagents;
 mod project;
+mod index;
 
 use crate::Target;
 use crate::client;
@@ -91,6 +92,10 @@ pub enum UserEvent {
     Tests(logs::Batch),
     /// The run menu's scan of the project's Python files (run.rs).
     RunScan(Box<(PathBuf, Vec<run::RunConfig>)>),
+    /// The project index changed (index.rs).
+    Index(PathBuf, index::Note),
+    /// Go to symbol: what the index found for a query.
+    Symbols(String, Vec<index::SymHit>),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -517,6 +522,8 @@ struct App {
     /// Usages listed in the other sessions (each session keeps its own).
     usages_stash: HashMap<proto::SessionId, usages::Usages>,
     run: run::Run,
+    /// The current project's index (index.rs).
+    index: Option<index::Handle>,
     run_dialog: Option<rundialog::Dialog>,
     debug: debug::Debug,
     /// The wicterm project the terminal is in (a folder with .wicterm/).
@@ -640,6 +647,7 @@ impl App {
             usages: usages::Usages::default(),
             usages_stash: HashMap::new(),
             run: run::Run::default(),
+            index: None,
             run_dialog: None,
             debug: debug::Debug::default(),
             project: None,
@@ -997,6 +1005,14 @@ impl App {
             "open_file" => {
                 if self.quick.take().is_none() {
                     self.open_quick();
+                }
+                self.redraw();
+            }
+            "goto_symbol" => {
+                self.quick = None;
+                self.open_quick();
+                if let Some(q) = &mut self.quick {
+                    q.query = TextField::new("#");
                 }
                 self.redraw();
             }
@@ -3549,6 +3565,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Message(m) => self.toast(m),
             UserEvent::Logs(b) => self.on_logs(b),
             UserEvent::Tests(b) => self.on_tests(b),
+            UserEvent::Index(root, n) => self.on_index(root, n),
+            UserEvent::Symbols(q, hits) => self.on_symbols(q, hits),
             UserEvent::RunScan(b) => {
                 let (root, configs) = *b;
                 self.on_run_scan(root, configs);

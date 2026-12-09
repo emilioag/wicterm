@@ -37,11 +37,14 @@ pub struct QuickOpen {
     pub loaded: bool,
     /// Picking the app icon (palette › Change App Icon…).
     pub icons: bool,
+    /// Go to symbol (query starts with `#`): candidates from the project index.
+    pub symbols: Vec<super::index::SymHit>,
 }
 
 /// A row of the quick-open box.
 pub enum QuickItem {
     File(String),
+    Symbol(super::index::SymHit),
     Cmd(super::palette::Entry),
 }
 
@@ -1869,9 +1872,42 @@ impl App {
             .clone()
             .or_else(|| self.files.get(self.active_file).and_then(|f| f.path.parent().map(Path::to_path_buf)))
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| "/".into()));
-        self.quick = Some(QuickOpen { query: TextField::default(), root, files: Vec::new(), sel: 0, loaded: false, icons: false });
+        self.quick = Some(QuickOpen { query: TextField::default(), root, files: Vec::new(), sel: 0, loaded: false, icons: false, symbols: Vec::new() });
         self.ensure_quick_files();
         self.redraw();
+    }
+
+    /// True while the box lists project symbols (query starts with `#`).
+    fn quick_is_symbols(q: &QuickOpen) -> bool {
+        !q.icons && q.query.text().starts_with('#')
+    }
+
+    /// Go to symbol: ask the index for the query, on a background thread
+    /// (a big project has millions of symbols; typing must not wait).
+    fn quick_symbols(&mut self) {
+        let Some(q) = &mut self.quick else { return };
+        if !Self::quick_is_symbols(q) {
+            return;
+        }
+        let query = q.query.text()[1..].trim().to_string();
+        let Some(ix) = super::index::lookup(&q.root).filter(|_| !query.is_empty()) else {
+            q.symbols.clear();
+            return;
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let hits = ix.symbols_like(&query, 5000);
+            let _ = proxy.send_event(UserEvent::Symbols(query, hits));
+        });
+    }
+
+    /// Symbols found for `query` (dropped if the box asks for something else now).
+    pub(super) fn on_symbols(&mut self, query: String, hits: Vec<super::index::SymHit>) {
+        let Some(q) = &mut self.quick else { return };
+        if Self::quick_is_symbols(q) && q.query.text()[1..].trim() == query {
+            q.symbols = hits;
+            self.redraw();
+        }
     }
 
     /// True while the box lists commands (query starts with `>`) or icons.
@@ -1882,11 +1918,16 @@ impl App {
     /// List the files under the root the first time they are needed.
     fn ensure_quick_files(&mut self) {
         let Some(q) = &mut self.quick else { return };
-        if q.loaded || Self::quick_is_palette(q) {
+        if q.loaded || Self::quick_is_palette(q) || Self::quick_is_symbols(q) {
             return;
         }
         q.loaded = true;
         let root = q.root.clone();
+        // The project index has the list already.
+        if let Some(ix) = super::index::lookup(&root) {
+            q.files = ix.files_under(&root);
+            return;
+        }
         let exclude = self.tree.exclude().clone();
         let mut files = Vec::new();
         let mut stack = vec![root.clone()];
@@ -1937,6 +1978,19 @@ impl App {
                 scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             }
             return scored.into_iter().map(|(_, _, e)| QuickItem::Cmd(e)).collect();
+        }
+        if Self::quick_is_symbols(q) {
+            let query = text[1..].trim();
+            let mut scored: Vec<(i32, &super::index::SymHit)> = q
+                .symbols
+                .iter()
+                .filter_map(|s| {
+                    let exact = if s.name == query { 1000 } else if s.name.eq_ignore_ascii_case(query) { 500 } else { 0 };
+                    Some((fuzzy(&s.name, query)? + exact, s))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())).then_with(|| a.1.path.cmp(&b.1.path)));
+            return scored.into_iter().take(200).map(|(_, s)| QuickItem::Symbol(s.clone())).collect();
         }
         let query = text;
         let mut scored: Vec<(i32, &String)> = q
@@ -1991,6 +2045,12 @@ impl App {
                 self.quick = None;
                 self.open_file(&path);
             }
+            Some(QuickItem::Symbol(s)) => {
+                self.quick = None;
+                if self.open_file(&s.path) {
+                    self.jump_to(&s.path, (s.line as u32, s.col as u32), false);
+                }
+            }
             Some(QuickItem::Cmd(e)) => self.run_palette(e.cmd),
             None => {}
         }
@@ -2002,6 +2062,7 @@ impl App {
             q.sel = 0;
         }
         self.ensure_quick_files();
+        self.quick_symbols();
     }
 
     pub(super) fn draw_quick(&mut self, r: &mut Renderer, l: &Layout) {
@@ -2027,12 +2088,32 @@ impl App {
         let x0 = x + cw;
         let ty = y + ch * 0.6;
         let palette = Self::quick_is_palette(q);
-        let title = if q.icons { "App Icon " } else if palette { "" } else { "Open " };
+        let title = if q.icons {
+            "App Icon "
+        } else if palette || Self::quick_is_symbols(q) {
+            ""
+        } else {
+            "Open "
+        };
         let used = r.text(x0, ty, title, th.sb_fg, true, cols);
         q.query.draw(r, x0 + used as f32 * cw, ty, cols.saturating_sub(used + 2), th.accent, th.accent, false);
         let mut ry = y + ch * 2.1;
         if matches.is_empty() {
-            let msg = if palette { "no matching commands" } else if q.files.is_empty() { "no files" } else { "no matches" };
+            let msg = if palette {
+                "no matching commands"
+            } else if Self::quick_is_symbols(q) {
+                if super::index::lookup(&q.root).is_none() {
+                    "go to symbol needs a wicterm project (its index)"
+                } else if q.query.text().len() < 2 {
+                    "type a symbol name"
+                } else {
+                    "no matching symbols"
+                }
+            } else if q.files.is_empty() {
+                "no files"
+            } else {
+                "no matches"
+            };
             r.text(x0, ry, msg, th.sb_muted, false, cols);
         }
         let first = q.sel.saturating_sub(shown - 1);
@@ -2058,6 +2139,21 @@ impl App {
                     if dn > 0 {
                         r.text(x0 + (cols - dn - 1) as f32 * cw, ty, &e.detail, th.sb_muted, false, dn);
                     }
+                    hits.push((rect, Hit::Quick(k)));
+                    ry += row_h;
+                    continue;
+                }
+                QuickItem::Symbol(s) => {
+                    let (b, ci) = super::outline::badge(s.kind);
+                    r.text(x0, ty, b, if ci == 8 { th.sb_muted } else { th.ansi[ci] }, true, 1);
+                    let rel = s.path.strip_prefix(&q.root).unwrap_or(&s.path).display().to_string();
+                    let place = format!("{rel}:{}", s.line + 1);
+                    let used = r.text(x0 + 2.0 * cw, ty, &s.name, th.sb_fg, k == q.sel, cols - 4);
+                    let mut x = used + 3;
+                    if !s.detail.is_empty() && x + 2 < cols {
+                        x += r.text(x0 + x as f32 * cw, ty, &s.detail, th.sb_muted, false, (cols - x) / 2) + 2;
+                    }
+                    r.text(x0 + x as f32 * cw, ty, &place, th.sb_muted, false, cols.saturating_sub(x + 1));
                     hits.push((rect, Hit::Quick(k)));
                     ry += row_h;
                     continue;

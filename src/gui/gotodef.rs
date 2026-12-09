@@ -551,7 +551,7 @@ fn qualifier(before: &str) -> Option<String> {
     (!q.is_empty() && !q.starts_with('.')).then(|| q.to_string())
 }
 
-fn scan_lang(path: &Path) -> &'static str {
+pub(super) fn scan_lang(path: &Path) -> &'static str {
     match family(path) {
         Family::Python => "python",
         Family::Js => match language_id(path) {
@@ -578,16 +578,19 @@ const SKIP: [&str; 14] = [
 const MAX_FILES: usize = 5000;
 const MAX_SIZE: u64 = 1 << 20;
 
+/// `p` is in the same language family as `origin` (searched along with it).
+pub fn same_kind(origin: &Path, p: &Path) -> bool {
+    match family(origin) {
+        Family::Other => scan_lang(p) == scan_lang(origin),
+        f => family(p) == f,
+    }
+}
+
 /// Calls `f` with each text file of the project under `root` in the same
 /// language family as `path` (`path` itself included), and its text.
 /// Dependency, build and hidden folders are skipped; so are big files.
 pub fn each_project_file(root: &Path, path: &Path, mut f: impl FnMut(&Path, &str)) {
-    let fam = family(path);
-    let my_lang = scan_lang(path);
-    let same_kind = |p: &Path| match fam {
-        Family::Other => scan_lang(p) == my_lang,
-        f => family(p) == f,
-    };
+    let same_kind = |p: &Path| same_kind(path, p);
     let mut stack = vec![root.to_path_buf()];
     let mut seen = 0;
     while let Some(dir) = stack.pop() {
@@ -623,6 +626,20 @@ pub fn each_project_file(root: &Path, path: &Path, mut f: impl FnMut(&Path, &str
 /// `word`: the best one (a function or type at the top, nearest the file).
 fn project_search(q: &Query) -> Option<Found> {
     let mut best: Option<((u8, usize, u8, usize), Found)> = None;
+    // The project index knows every declaration: no file is read.
+    if let Some(ix) = super::index::lookup(q.root).or_else(|| super::index::lookup(q.path)) {
+        for d in ix.definitions(q.word) {
+            if d.path == q.path || !d.path.starts_with(q.root) || !same_kind(q.path, &d.path) {
+                continue;
+            }
+            let distance = distance(q.path, &d.path);
+            let key = (!is_definition(d.kind) as u8, d.depth, (distance > 0) as u8, distance);
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, Found { path: d.path, line: d.line, col: d.col }));
+            }
+        }
+        return best.map(|(_, f)| f);
+    }
     each_project_file(q.root, q.path, |p, text| {
         if p == q.path || !text.contains(q.word) {
             return;

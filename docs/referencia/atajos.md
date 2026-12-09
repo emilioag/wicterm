@@ -44,6 +44,7 @@ cada comando.
 | ++cmd+alt+t++ | mostrar / ocultar el terminal bajo el editor | `toggle_terminal` |
 | ++cmd+j++ | foco editor / terminal | `toggle_editor_focus` |
 | ++cmd+p++ | abrir archivo por nombre | `open_file` |
+| ++cmd+shift+o++ | ir a un símbolo del proyecto | `goto_symbol` |
 | ++cmd+shift+p++ | paleta de comandos | `command_palette` |
 | ++cmd+comma++ | abrir la configuración | `open_config` |
 | ++cmd+equal++ ++cmd+minus++ ++cmd+0++ | tamaño de fuente | `font_bigger` / `font_smaller` / `font_reset` |

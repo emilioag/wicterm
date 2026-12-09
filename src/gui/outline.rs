@@ -57,7 +57,7 @@ impl Outline {
 }
 
 /// (badge, colour: ANSI palette index, 8 = muted) for a SymbolKind.
-fn badge(kind: u32) -> (&'static str, usize) {
+pub(super) fn badge(kind: u32) -> (&'static str, usize) {
     match kind {
         2..=4 => ("M", 6),
         5 => ("C", 3),

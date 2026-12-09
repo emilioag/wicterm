@@ -102,6 +102,10 @@ pub enum Pick {
     DlgAdd(u16),
     /// Dialog environment: 0 project default, n = environment n-1, MAX none.
     DlgEnv(u16),
+    /// Dialog "+" › Docker: 0 empty, n = copy of detected Docker environment n-1.
+    DlgAddDocker(u16),
+    /// Dialog: Docker file n of the project picked for the File field.
+    DlgFile(u16),
     /// Restart the editor's language server in the Docker environment.
     LspRestart,
 }
@@ -152,6 +156,25 @@ struct RunToml {
     environment: Option<String>,
     #[serde(default)]
     run: Vec<TomlConfig>,
+    /// Docker environments written by hand (compose files / Dockerfiles anywhere).
+    #[serde(default)]
+    docker: Vec<super::docker::Spec>,
+    /// Also look for compose files and Dockerfiles in the project (default true).
+    detect_docker: Option<bool>,
+}
+
+/// Docker environments written in run.toml, and whether to look for more.
+pub(super) fn docker_settings(root: &Path) -> (Vec<super::docker::Spec>, bool) {
+    let t = load_toml(root);
+    (t.docker, t.detect_docker.unwrap_or(true))
+}
+
+fn load_toml(root: &Path) -> RunToml {
+    let Ok(text) = std::fs::read_to_string(root.join(".wicterm/run.toml")) else { return RunToml::default() };
+    toml::from_str::<RunToml>(&text).unwrap_or_else(|e| {
+        log::warn!("run.toml: {e}");
+        RunToml::default()
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -245,9 +268,9 @@ fn python_files(root: &Path, max_depth: usize, exclude: &super::project::Exclude
     out
 }
 
-/// What a Python file offers to run (kept in the project index).
+/// What a Python file offers to run (kept in the project index, index.rs).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-enum PyKind {
+pub(super) enum PyKind {
     Plain,
     Django,
     /// Web apps: (attribute, "FastAPI" | "Flask", is a factory).
@@ -255,7 +278,7 @@ enum PyKind {
     Script,
 }
 
-fn classify(name: &str, text: &str) -> PyKind {
+pub(super) fn classify(name: &str, text: &str) -> PyKind {
     if name == "manage.py" && text.contains("DJANGO_SETTINGS_MODULE") {
         return PyKind::Django;
     }
@@ -269,64 +292,13 @@ fn classify(name: &str, text: &str) -> PyKind {
     PyKind::Plain
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct IndexEntry {
-    mtime: u64,
-    size: u64,
-    kind: PyKind,
-}
-
-/// The project's Python files and what each offers, so that looking at the
-/// project again reads only the files that changed (.wicterm/cache/index.json).
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct PyIndex {
-    version: u32,
-    /// Path relative to the project → entry.
-    files: std::collections::BTreeMap<String, IndexEntry>,
-}
-
-const INDEX_VERSION: u32 = 1;
-
-fn index_path(root: &Path) -> PathBuf {
-    root.join(".wicterm/cache/index.json")
-}
-
-fn load_index(root: &Path) -> PyIndex {
-    std::fs::read(index_path(root))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<PyIndex>(&b).ok())
-        .filter(|i| i.version == INDEX_VERSION)
-        .unwrap_or_default()
-}
-
-/// Write the index (only inside a wicterm project), keeping it out of git.
-fn save_index(root: &Path, idx: &PyIndex) {
-    if !root.join(".wicterm").is_dir() {
-        return;
-    }
-    let path = index_path(root);
-    let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "*\n");
-    }
-    let Ok(json) = serde_json::to_vec(idx) else { return };
-    let tmp = path.with_extension("json.wicterm-tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-}
-
-/// Configurations the indexed Python files offer (no file is read).
-fn python_configs(root: &Path, idx: &PyIndex) -> Vec<RunConfig> {
+/// Configurations the Python files offer: (path relative to root, what), in path order.
+fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
     let mut configs = Vec::new();
     let mut scripts = Vec::new();
-    for (rel_path, e) in &idx.files {
+    for (rel_path, kind) in files {
         let f = root.join(rel_path);
-        match &e.kind {
+        match kind {
             PyKind::Plain => {}
             PyKind::Script => scripts.push(f),
             PyKind::Django => {
@@ -385,36 +357,35 @@ fn python_configs(root: &Path, idx: &PyIndex) -> Vec<RunConfig> {
     configs
 }
 
-/// Python configurations as last indexed: instant, maybe out of date.
-fn cached_python(root: &Path) -> Vec<RunConfig> {
-    python_configs(root, &load_index(root))
+/// Python configurations from the project index, if it is ready.
+fn indexed_python(root: &Path) -> Option<Vec<RunConfig>> {
+    let ix = super::index::lookup(root).filter(|ix| ix.root == root || std::fs::canonicalize(root).is_ok_and(|r| r == ix.root))?;
+    let files: Vec<(String, PyKind)> =
+        ix.run_entries().into_iter().filter_map(|(p, k)| Some((p, serde_json::from_str(&k).ok()?))).collect();
+    Some(python_configs(&ix.root, &files))
 }
 
-/// Look at the project's Python files, reading only those new or changed
-/// since the index was written, and bring the index up to date.
+/// Python configurations as last indexed: instant, maybe out of date.
+fn cached_python(root: &Path) -> Vec<RunConfig> {
+    indexed_python(root).unwrap_or_default()
+}
+
+/// The project's Python configurations: from the index, or (not ready yet)
+/// reading the files.
 fn scan_python(root: &Path, shallow: bool, exclude: &super::project::Exclude) -> Vec<RunConfig> {
-    let old = load_index(root);
-    let mut idx = PyIndex { version: INDEX_VERSION, files: Default::default() };
-    let mut changed = false;
-    for (f, mtime, size) in python_files(root, if shallow { 1 } else { 4 }, exclude) {
-        let key = rel(root, &f);
-        if let Some(e) = old.files.get(&key).filter(|e| e.mtime == mtime && e.size == size) {
-            idx.files.insert(key, e.clone());
+    if let Some(c) = indexed_python(root) {
+        return c;
+    }
+    let mut files = Vec::new();
+    for (f, _, size) in python_files(root, if shallow { 1 } else { 4 }, exclude) {
+        if size > 512 * 1024 {
             continue;
         }
-        changed = true;
-        let kind = if size > 512 * 1024 {
-            PyKind::Plain
-        } else {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            std::fs::read_to_string(&f).map_or(PyKind::Plain, |t| classify(&name, &t))
-        };
-        idx.files.insert(key, IndexEntry { mtime, size, kind });
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        files.push((rel(root, &f), classify(&name, &text)));
     }
-    if changed || idx.files.len() != old.files.len() || old.version != INDEX_VERSION {
-        save_index(root, &idx);
-    }
-    python_configs(root, &idx)
+    python_configs(root, &files)
 }
 
 /// Where Python must run from to import `file` as a module, and that module:
@@ -549,14 +520,7 @@ fn package_scripts(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
 
 /// The project's own configurations (.wicterm/run.toml) and its default environment.
 pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
-    let Ok(text) = std::fs::read_to_string(root.join(".wicterm/run.toml")) else { return (None, Vec::new()) };
-    let t = match toml::from_str::<RunToml>(&text) {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!("run.toml: {e}");
-            return (None, Vec::new());
-        }
-    };
+    let t = load_toml(root);
     let configs = t
         .run
         .into_iter()
@@ -581,9 +545,11 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
 fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
     // Hand-written configurations come first.
     let (toml_env, user) = load_user(root);
+    let t = load_toml(root);
+    let docker_auto = auto && t.detect_docker.unwrap_or(true);
     let mut configs = Vec::new();
     if !auto {
-        return (user, configs, python_envs(root), toml_env);
+        return (user, configs, python_envs(root, &t.docker, false), toml_env);
     }
 
     // Node scripts, at the root and one level down (frontend/, web/…).
@@ -617,13 +583,23 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
             });
         }
     }
-    if super::docker::compose_file(root).is_some() {
-        for (id, name, cmd) in [("compose:up", "compose up", "docker compose up --build"), ("compose:down", "compose down", "docker compose down")] {
+    // compose up / down for each compose file ("compose up (backend)").
+    for file in super::docker::compose_files(root, &t.docker, docker_auto) {
+        let dir = file.parent().unwrap_or(root).to_path_buf();
+        let at = rel(root, &dir);
+        let default = super::docker::compose_file(&dir).as_deref() == Some(file.as_path());
+        let fname = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let flag = if default { String::new() } else { format!(" -f {}", shell_quote(Path::new(&fname))) };
+        let mut label = if at.is_empty() { String::new() } else { at.clone() };
+        if !default {
+            label = if label.is_empty() { fname.clone() } else { format!("{label}/{fname}") };
+        }
+        for (verb, args) in [("up", "up --build"), ("down", "down")] {
             configs.push(RunConfig {
-                id: id.into(),
-                name: name.into(),
-                command: cmd.into(),
-                cwd: root.to_path_buf(),
+                id: if label.is_empty() { format!("compose:{verb}") } else { format!("compose:{verb}:{label}") },
+                name: if label.is_empty() { format!("compose {verb}") } else { format!("compose {verb} ({label})") },
+                command: format!("docker compose{flag} {args}"),
+                cwd: dir.clone(),
                 env: Vec::new(),
                 kind: Kind::Docker,
                 python: false,
@@ -646,11 +622,11 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
         });
     }
 
-    (user, configs, python_envs(root), toml_env)
+    (user, configs, python_envs(root, &t.docker, docker_auto), toml_env)
 }
 
 /// Python environments: venvs in the project, uv / poetry / pipenv, conda envs.
-fn python_envs(root: &Path) -> Vec<PyEnv> {
+fn python_envs(root: &Path, docker: &[super::docker::Spec], docker_auto: bool) -> Vec<PyEnv> {
     let mut envs = vec![PyEnv { name: "System".into(), detail: "PATH as is".into(), setup: Setup::None, python: None }];
     let mut venvs = Vec::new();
     let look = |dir: &Path, depth: usize, venvs: &mut Vec<PathBuf>| {
@@ -700,10 +676,12 @@ fn python_envs(root: &Path) -> Vec<PyEnv> {
         }
     }
     // Docker: compose services built with Python, or a lone Dockerfile.
-    for t in super::docker::detect(root) {
+    for t in super::docker::detect(root, docker, docker_auto) {
+        let at = rel(root, &t.root);
+        let place = if at.is_empty() { t.workdir.clone() } else { format!("{at} → {}", t.workdir) };
         envs.push(PyEnv {
-            name: if t.compose { format!("Docker: {}", t.service) } else { "Docker: Dockerfile".into() },
-            detail: if t.compose { format!("compose · {}", t.workdir) } else { format!("image · {}", t.workdir) },
+            name: t.name.clone(),
+            detail: if t.compose { format!("compose · {place}") } else { format!("image · {place}") },
             setup: Setup::Docker(t),
             python: None,
         });
@@ -1180,7 +1158,7 @@ impl App {
                 self.run_save_selection();
             }
             Pick::Edit => self.run_dialog_open(),
-            Pick::DlgAdd(_) | Pick::DlgEnv(_) => self.run_dialog_pick(pick),
+            Pick::DlgAdd(_) | Pick::DlgEnv(_) | Pick::DlgAddDocker(_) | Pick::DlgFile(_) => self.run_dialog_pick(pick),
             Pick::LspRestart => {
                 if let Some(root) = self.run.root.clone() {
                     // Library files copied out of the container may be stale.
@@ -1222,7 +1200,18 @@ impl App {
                  # command = \"uvicorn app.main:app --reload --port 8000\"\n\
                  # cwd = \"backend\"          # relative to the project root\n\
                  # env = { DEBUG = \"1\" }\n\
-                 # python = true            # run inside the selected Python environment\n",
+                 # python = true            # run inside the selected Python environment\n\
+                 #\n\
+                 # Docker environments: compose files and Dockerfiles in any folder are found;\n\
+                 # list them here when they aren't (other names, contexts, services…).\n\
+                 # detect_docker = true      # also look for them in the project\n\
+                 #\n\
+                 # [[docker]]\n\
+                 # file = \"backend/compose.yaml\"   # a compose file or a Dockerfile\n\
+                 # services = [\"api\"]              # compose: only these services\n\
+                 # workdir = \"/code\"               # where the folder is mounted in the container\n\
+                 # context = \".\"                   # Dockerfile: build context (default: its folder)\n\
+                 # name = \"API\"                    # name in the environment menu\n",
             );
             let found: Vec<&RunConfig> = self.run.configs.iter().filter(|c| c.id != "current").take(8).collect();
             if !found.is_empty() {
@@ -1340,36 +1329,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn index_reads_only_what_changed() {
-        let root = std::env::temp_dir().join(format!("wicterm-run-index-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".wicterm")).unwrap();
-        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
-        std::fs::write(root.join("b.py"), "if __name__ == '__main__':\n    pass\n").unwrap();
-        let ex = super::super::project::Exclude::default();
-        let names = |c: &[RunConfig]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&scan_python(&root, false, &ex)), ["b.py"]);
-        assert_eq!(std::fs::read_to_string(root.join(".wicterm/cache/.gitignore")).unwrap(), "*\n");
-        assert_eq!(names(&cached_python(&root)), ["b.py"]);
-        // An entry whose mtime and size still match is trusted, not read again.
-        let mut idx = load_index(&root);
-        idx.files.get_mut("a.py").unwrap().kind = PyKind::Script;
-        save_index(&root, &idx);
-        assert_eq!(names(&scan_python(&root, false, &ex)), ["a.py", "b.py"]);
-        // A changed file is read again; a removed one leaves the index.
-        std::fs::write(root.join("a.py"), "x = 22\n").unwrap();
-        std::fs::remove_file(root.join("b.py")).unwrap();
-        assert!(scan_python(&root, false, &ex).is_empty());
-        assert_eq!(load_index(&root).files.len(), 1);
-        // Excluded folders are not looked at.
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        std::fs::write(root.join("data/c.py"), "if __name__ == '__main__':\n    pass\n").unwrap();
-        let ex = super::super::project::Exclude::new(&root, &["data".into()]);
-        assert!(scan_python(&root, false, &ex).is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn finds_fastapi_and_venv() {

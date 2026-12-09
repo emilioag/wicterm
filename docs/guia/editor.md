@@ -10,6 +10,9 @@ terminal.
 
 - Doble clic en el árbol de archivos, o ++cmd+p++ para buscar por nombre
   (búsqueda difusa).
+- ++cmd+shift+o++ (o escribir `#` en ++cmd+p++) busca un **símbolo** en todo
+  el proyecto: clases, funciones, métodos y constantes, con su archivo y su
+  línea. Usa el [índice del proyecto](proyectos.md#indice-del-proyecto).
 - ++cmd+n++ crea un archivo sin título; ++cmd+s++ en uno que nunca se ha guardado
   abre el panel de macOS (++cmd+shift+s++ = Guardar como). La escritura es
   atómica.
@@ -86,7 +89,9 @@ contenedor** ([Ejecutar](ejecutar.md#docker)).
 ## Ir a la definición
 
 ++cmd++ + clic o ++f12++ salta a la definición; ++ctrl+minus++ vuelve atrás. Sin
-servidor de lenguaje, wicterm busca la definición en el texto del proyecto.
+servidor de lenguaje, wicterm busca la definición en el texto del proyecto (en
+un proyecto, en su [índice](proyectos.md#indice-del-proyecto), sin leer
+archivos).
 
 Al dejar el ratón quieto sobre un símbolo se muestra su firma, su documentación
 y los errores de ese punto.
@@ -102,7 +107,9 @@ de cada uso.
 - ++f4++ / ++shift+f4++ recorren la lista.
 - Los usos vienen del servidor de lenguaje (`textDocument/references`); sin
   servidor, o si no encuentra nada, de una búsqueda de la palabra completa en
-  los archivos del proyecto del mismo lenguaje.
+  los archivos del proyecto del mismo lenguaje. En un proyecto, el
+  [índice](proyectos.md#indice-del-proyecto) dice qué archivos contienen la
+  palabra y solo se leen esos.
 
 ## Outline
 

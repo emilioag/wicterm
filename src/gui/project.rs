@@ -151,6 +151,7 @@ impl App {
         let root = self.project.clone().or_else(|| self.tree.root.clone()).unwrap_or_default();
         let ex = Exclude::new(&root, &self.cfg.files.exclude);
         self.tree.set_exclude(ex);
+        self.index_update();
     }
 
     /// Make `dir` a project and go there (cd in the terminal).

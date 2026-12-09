@@ -27,7 +27,8 @@ encuentra:
 - Scripts de `package.json` (npm, pnpm, yarn o bun según el lockfile; también
   en subcarpetas como `frontend/`).
 - `cargo run` / `cargo test`, `go run .`.
-- *compose up* / *compose down* si hay un `compose.yaml`.
+- *compose up* / *compose down* por cada `compose.yaml` del proyecto (en una
+  subcarpeta: *compose up (backend)*).
 - **Current File**: el archivo abierto en el editor (Python, JS/TS, Go, Rust,
   shell, Ruby, Lua).
 
@@ -37,12 +38,11 @@ al lado en el menú.
 Fuera de un proyecto solo aparece **Current File**. Con `detect = false`, solo
 las configuraciones de `.wicterm/run.toml` y *Current File*.
 
-La búsqueda de archivos de Python se hace en segundo plano y se guarda en
-`.wicterm/cache/index.json` (fuera de git: la carpeta lleva su propio
-`.gitignore`). El menú y *Edit Configurations…* se abren al instante con lo que
-dice el índice, y la búsqueda solo vuelve a leer los archivos que cambiaron
-desde la última vez. Las carpetas de `[files] exclude` no se recorren: es la
-forma de dejar fuera carpetas de datos grandes.
+Lo que ofrece cada archivo de Python sale del
+[índice del proyecto](proyectos.md#indice-del-proyecto): el menú y *Edit
+Configurations…* se abren al instante, y un archivo nuevo o cambiado aparece en
+la lista en cuanto se guarda. Las carpetas de `[files] exclude` no se miran: es
+la forma de dejar fuera carpetas de datos grandes.
 
 ## Entorno de Python
 
@@ -89,11 +89,18 @@ uno.
 
 ## Docker
 
-Los servicios de `compose.yaml` construidos con un Dockerfile de Python (o un
-`Dockerfile` suelto) aparecen como entornos **«Docker: servicio»**. Con uno
-elegido, ▶ ejecuta con `docker compose run`:
+Los servicios de un `compose.yaml` construidos con un Dockerfile de Python, y
+los `Dockerfile` sueltos de Python, aparecen como entornos **«Docker:
+servicio»**. Se buscan en la raíz del proyecto y en sus carpetas (hasta tres
+niveles): un proyecto con `backend/compose.yaml` y `worker/Dockerfile` ofrece
+«Docker: api (backend)» y «Docker: Dockerfile (worker)». Un `Dockerfile` que
+construye un servicio de compose, o que está junto a un compose, no aparece
+por separado.
 
-- Monta el proyecto sobre el `WORKDIR` de la imagen, conservando su `.venv`.
+Con uno elegido, ▶ ejecuta con `docker compose run` (o `docker build` +
+`docker run`) desde la carpeta del compose o del contexto de construcción:
+
+- Monta esa carpeta sobre el `WORKDIR` de la imagen, conservando su `.venv`.
 - Usa la carpeta de la configuración como directorio de trabajo.
 - Publica los puertos (los del servicio, los `EXPOSE` o el del servidor) y hace
   que uvicorn, Flask y Django escuchen en `0.0.0.0`.
@@ -107,3 +114,50 @@ tiene y, si no, instala basedpyright la primera vez en el volumen `wicterm-lsp`
 (compartido entre proyectos). Ir a la definición de una librería abre una copia
 de solo lectura del archivo del contenedor. *Restart Language Server* en el
 menú lo reinicia tras cambiar dependencias.
+
+### Configurar los entornos Docker
+
+Cuando la detección no basta (un compose con otro nombre, un
+`Dockerfile.dev`, un contexto distinto de la carpeta del Dockerfile, un
+servicio que no usa Python a la vista), decláralos en *Edit Configurations…*:
+
+- En la lista de la izquierda, bajo las configuraciones, está el grupo
+  **Docker environments**. **+ › Docker environment** añade uno vacío; los de
+  debajo parten de uno detectado para retocarlo. **−** lo quita.
+- A la derecha: nombre, archivo (el **▾** lista los compose y Dockerfiles del
+  proyecto), servicios (separados por comas), carpeta en el contenedor y
+  contexto de construcción. Debajo, **Offers** muestra los entornos que dará y
+  **Runs** cómo se ejecutará un comando en él.
+- La casilla **Detect Docker files**, abajo a la izquierda, decide si además
+  se buscan los del proyecto.
+
+Se guardan en `.wicterm/run.toml`, que también puedes editar a mano:
+
+```toml
+detect_docker = true            # además, buscar los del proyecto (por defecto)
+
+[[docker]]
+file = "backend/compose.yaml"   # un compose o un Dockerfile, relativo al proyecto
+services = ["api", "worker"]    # compose: solo estos (por defecto, los de Python)
+workdir = "/code"               # dónde se monta la carpeta en el contenedor
+
+[[docker]]
+file = "ops/docker-compose.dev.yml"   # cualquier nombre: se usa `-f`
+
+[[docker]]
+file = "tools/Dockerfile.dev"
+context = "."                   # contexto de construcción (por defecto, su carpeta)
+name = "Tools"                  # nombre en el menú
+```
+
+- Los declarados van primero en el menú y se ofrecen aunque no parezcan de
+  Python.
+- Con `detect_docker = false` solo se usan los declarados (y no aparece *compose
+  up* de los demás).
+- `workdir` corrige la carpeta del contenedor cuando no se deduce bien (por
+  defecto: el volumen `.:/ruta` del servicio, su `working_dir`, el último
+  `WORKDIR` del Dockerfile o `/app`).
+- El nombre del menú es el que usa `environment = "…"` en `run.toml` para
+  elegirlo por defecto o para una configuración concreta.
+- *Edit Configurations…* guarda las configuraciones, los entornos Docker y
+  `detect_docker`, y conserva cualquier otra clave que escribas a mano.

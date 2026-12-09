@@ -108,7 +108,7 @@ scheme = "auto"        # "auto" (the window theme's) | "catppuccin-mocha" | "cat
 # toggle_files toggle_history history prev_command next_command copy_last_output
 # toggle_sidebar_position sessions new_session detach copy paste
 # clear_scrollback font_bigger font_smaller font_reset open_config quit
-# scroll_page_up scroll_page_down toggle_editor_focus open_file command_palette check_updates update_app close_file
+# scroll_page_up scroll_page_down toggle_editor_focus open_file goto_symbol command_palette check_updates update_app close_file
 # next_file prev_file new_file save_file save_as find replace find_next
 # find_prev goto_definition go_back hide hide_others minimize none
 [keybindings]

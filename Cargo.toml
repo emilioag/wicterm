@@ -1,6 +1,6 @@
 [package]
 name = "wicterm"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 description = "GPU-accelerated terminal for macOS with persistent sessions"
 license = "MIT"
@@ -28,6 +28,7 @@ two-face = { version = "0.4", default-features = false, features = ["syntect-fan
 rfd = "0.18.0"
 similar = "3.2.1"
 notify = "8"
+rusqlite = { version = "0.43", features = ["bundled"] }
 tiny-skia = "0.11"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 

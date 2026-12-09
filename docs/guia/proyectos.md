@@ -10,6 +10,7 @@ en cualquier subcarpeta, estás «en el proyecto»:
 - El menú de ejecución detecta lo que se puede ejecutar
   ([Ejecutar](ejecutar.md)). Fuera de un proyecto no se detecta nada: pasar por
   un directorio con el terminal no lo analiza.
+- El proyecto se **indexa** (ver [Índice del proyecto](#indice-del-proyecto)).
 
 Al entrar en un proyecto aparece el aviso «project *nombre*»; al salir vuelve
 la configuración global.
@@ -18,7 +19,8 @@ la configuración global.
 mi-api/
 ├── .wicterm/
 │   ├── settings.toml   # ajustes del proyecto
-│   └── run.toml        # configuraciones de ejecución
+│   ├── run.toml        # configuraciones de ejecución
+│   └── cache/          # índice del proyecto (fuera de git)
 ├── app/
 └── pyproject.toml
 ```
@@ -124,3 +126,41 @@ Con `detect = true` el selector de ejecución busca apps FastAPI y Flask,
 Django, scripts, `package.json`, Cargo, Go y Docker Compose. Con `false` solo
 ofrece las que escribas tú en `.wicterm/run.toml` y *Current File*. Ver
 [Ejecutar](ejecutar.md).
+
+## Índice del proyecto
+
+Dentro de un proyecto, wicterm mantiene un índice en
+`.wicterm/cache/index.db` (SQLite). La carpeta `cache/` lleva su propio
+`.gitignore`, así que no entra en git aunque subas `.wicterm/`.
+
+Qué guarda:
+
+- **Los archivos** del proyecto, sin las carpetas de dependencias, de build y
+  ocultas (`node_modules`, `target`, `venv`, `.git`…) ni las de
+  `[files] exclude`.
+- **Los símbolos** de cada archivo de código: clases, funciones, métodos,
+  constantes…
+- **Las palabras** de cada archivo de código (un índice de texto completo).
+- Lo que ofrece cada archivo de Python al menú de ejecución.
+
+Qué se gana:
+
+| | Sin índice | Con índice |
+|---|---|---|
+| ++cmd+p++ | recorre el disco cada vez | lista al instante |
+| Ir a la definición sin servidor de lenguaje | lee hasta 5000 archivos | consulta los símbolos |
+| Buscar usos sin servidor | lee hasta 5000 archivos | lee solo los que contienen la palabra |
+| Ir a un símbolo (++cmd+shift+o++) | — | busca en todo el proyecto |
+| Menú de ejecución y vista de tests | recorren el disco | consultan el índice |
+
+La primera vez se construye en segundo plano: en un proyecto grande, unos
+segundos (unos 13 s para 22 000 archivos), y aparece el aviso *project indexed*.
+Mientras tanto todo funciona como sin índice. Después se mantiene al día con
+los avisos de cambios de macOS (FSEvents): un archivo guardado, un `git
+checkout` o un archivo que escribe un agente llegan al índice en menos de un
+segundo. Al volver a abrir el proyecto solo se comprueban fechas y tamaños, y se
+releen los archivos que cambiaron.
+
+Para dejar fuera carpetas grandes (datos, artefactos), añádelas a
+`[files] exclude`. Para reconstruir el índice desde cero, borra
+`.wicterm/cache/`.
