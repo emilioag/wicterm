@@ -653,11 +653,13 @@ fn listen_everywhere(cmd: &str) -> (String, Option<u16>) {
         return (c, Some(port));
     }
     if cmd.contains("manage.py runserver") {
-        let addr = cmd.split("runserver").nth(1).map(str::trim).unwrap_or("");
-        if addr.is_empty() {
-            return (format!("{cmd} 0.0.0.0:8000"), Some(8000));
-        }
-        let port = addr.rsplit(':').next().and_then(|p| p.split_whitespace().next()?.parse().ok());
+        // The address is the first word after runserver that is not a flag
+        // (`runserver --noreload` under the debugger has none).
+        let rest = cmd.split("runserver").nth(1).unwrap_or("");
+        let Some(addr) = rest.split_whitespace().find(|w| !w.starts_with('-')) else {
+            return (cmd.replacen("runserver", "runserver 0.0.0.0:8000", 1), Some(8000));
+        };
+        let port = addr.rsplit(':').next().and_then(|p| p.parse().ok());
         return (cmd.to_string(), port.or(Some(8000)));
     }
     (cmd.to_string(), None)
@@ -935,6 +937,18 @@ mod tests {
             "cd /p && docker compose run --rm -p 8000:8000 -v /p:/app -v /app/.venv -v /app/node_modules -w /app api sh -c \
              '[ -d /app/.venv/bin ] && export PATH=/app/.venv/bin:$PATH; python -m uvicorn apps.api.main:create_app --factory --reload --host 0.0.0.0'"
         );
+    }
+
+    #[test]
+    fn runserver_listens_everywhere() {
+        let l = |c: &str| listen_everywhere(c);
+        assert_eq!(l("python manage.py runserver"), ("python manage.py runserver 0.0.0.0:8000".into(), Some(8000)));
+        // Under the debugger: a flag after runserver is not an address.
+        assert_eq!(
+            l("python -m debugpy --connect h:1 manage.py runserver --noreload"),
+            ("python -m debugpy --connect h:1 manage.py runserver 0.0.0.0:8000 --noreload".into(), Some(8000))
+        );
+        assert_eq!(l("python manage.py runserver 0.0.0.0:9000 --noreload").1, Some(9000));
     }
 
     #[test]

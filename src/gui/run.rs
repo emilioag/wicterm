@@ -133,6 +133,9 @@ struct Pending {
     tab: Option<TabId>,
     known: Vec<TabId>,
     at: Instant,
+    /// Rerun in a tab that was stopped: wait for what ran there to exit (a
+    /// `docker compose run` takes seconds), at most until this time.
+    stopping: Option<Instant>,
 }
 
 /// A configuration's run tab.
@@ -1195,7 +1198,7 @@ impl App {
             } else if self.tab_running(tab) {
                 self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
                 let name = c.name.clone();
-                self.run.pending.push(Pending { config: id, name, line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
+                self.run.pending.push(Pending { config: id, name, line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY, stopping: Some(Instant::now() + STOP_GRACE) });
             } else {
                 self.send(ClientMsg::Input { tab, data: format!("{line}\r").into_bytes() });
                 if let Some(s) = self.run.slots.get_mut(&id) {
@@ -1206,7 +1209,7 @@ impl App {
             let known = self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
             self.run.slots.remove(&id);
             let name = c.name.clone();
-            self.run.pending.push(Pending { config: id, name, line, tab: None, known, at: Instant::now() + Duration::from_secs(10) });
+            self.run.pending.push(Pending { config: id, name, line, tab: None, known, at: Instant::now() + Duration::from_secs(10), stopping: None });
             self.send(ClientMsg::NewTab { cwd: Some(c.cwd.clone()) });
         }
         self.toast(format!("{what}: {}", c.name));
@@ -1273,6 +1276,13 @@ impl App {
             }
             // Asked for a new tab that never showed up: give up.
             let Some(tab) = p.tab else { continue };
+            // Typed while the old program still runs, the line would go to it.
+            if p.stopping.is_some_and(|d| now < d) && self.tab_running(tab) {
+                let again = now + Duration::from_millis(100);
+                next = Some(next.map_or(again, |n| n.min(again)));
+                self.run.pending.push(p);
+                continue;
+            }
             if !p.line.is_empty() {
                 self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
             }
