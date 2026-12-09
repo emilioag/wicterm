@@ -12,10 +12,13 @@ configuración** con tres botones:
 ++ctrl+alt+r++ abre el menú del selector. Todo está también en la paleta
 («Run: …», «Debug: …»).
 
-La configuración se ejecuta en una **pestaña de terminal propia**, que se
-reutiliza en cada ejecución. Si el terminal estaba oculto, se muestra. Si en
-esa pestaña arrancas otra cosa (Claude Code, un editor…), deja de ser la de
-ejecución: ▶ abre una nueva y ■ no la toca.
+Cada configuración se ejecuta en una **pestaña de terminal propia**, con el
+nombre de la configuración, que se reutiliza cada vez que la vuelves a
+ejecutar. Ejecutar otra configuración abre otra pestaña: pueden correr varias
+a la vez sin pisarse. ▶, ↻ y ■ actúan sobre la configuración elegida en el
+selector. Si el terminal estaba oculto, se muestra. Si en esa pestaña arrancas
+otra cosa (Claude Code, un editor…), deja de ser la de ejecución: ▶ abre una
+nueva y ■ no la toca.
 
 ## Qué se detecta
 
@@ -124,6 +127,33 @@ depends_on = ["DB"]
   de configuraciones para marcarlas) y *Ready when*; un nombre que no existe o
   un ciclo (A → B → A) se avisa al guardar.
 
+## Configuraciones compuestas
+
+Para arrancar juntas varias configuraciones que no dependen unas de otras (el
+backend, el worker de Celery y Celery beat), crea una **compuesta** (las
+*Compound* de PyCharm): una configuración sin comando que lista las demás.
+
+```toml
+[[run]]
+name = "Todo"
+compound = ["Backend", "Celery", "Beat"]
+```
+
+- ▶ en «Todo» abre su pestaña y debajo una terminal por cada parte, cada una
+  con su nombre. Cada parte arranca antes sus propias dependencias
+  (`depends_on`) y respeta su `ready`.
+- **■** en «Todo» las para todas y cierra sus terminales; ▶ otra vez arranca
+  las que hayan terminado.
+- Cada parte sigue siendo una configuración normal: puedes lanzar el backend
+  solo, en su propia pestaña.
+- En el diálogo es el campo *Run together*, con su **▾** para marcar las
+  configuraciones. Una configuración puede tener comando y además *Run
+  together*: entonces arranca las demás a su lado.
+
+Usa `depends_on` para lo que de verdad tiene que estar antes (la base de datos
+antes que el backend) y `compound` para lo que simplemente quieres arrancar a
+la vez.
+
 ### Solo tus configuraciones
 
 La casilla **Detected configurations** del diálogo (o `detect_configurations =
@@ -163,8 +193,11 @@ Con uno elegido, ▶ ejecuta con `docker compose run` (o `docker build` +
 
 - Monta esa carpeta sobre el `WORKDIR` de la imagen, conservando su `.venv`.
 - Usa la carpeta de la configuración como directorio de trabajo.
-- Publica los puertos (los del servicio, los `EXPOSE` o el del servidor) y hace
-  que uvicorn, Flask y Django escuchen en `0.0.0.0`.
+- Si el comando es un servidor (runserver, uvicorn, gunicorn, Flask, npm…),
+  publica los puertos (los del servicio, los `EXPOSE` o el del servidor) y hace
+  que uvicorn, Flask y Django escuchen en `0.0.0.0`. Los demás (celery, beat,
+  scripts) no publican nada, así que pueden correr a la vez que el servidor en
+  la misma imagen sin chocar por el puerto.
 - Arranca también las dependencias del servicio (bases de datos…).
 
 Para el editor, el servidor de lenguaje de Python corre **dentro del

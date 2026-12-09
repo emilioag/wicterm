@@ -11,7 +11,10 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 /// Text fields of a configuration, in Tab order.
-const FIELDS: [&str; 6] = ["Name", "Command", "Working directory", "Environment variables", "Depends on", "Ready when"];
+const FIELDS: [&str; 7] = ["Name", "Command", "Working directory", "Environment variables", "Depends on", "Ready when", "Run together"];
+/// Fields holding configuration names, with a ▾ to tick them.
+const F_DEPS: usize = 4;
+const F_COMPOUND: usize = 6;
 /// Text fields of a Docker environment, in Tab order.
 const DFIELDS: [&str; 5] = ["Name", "File", "Services", "Container folder", "Build context"];
 const DHINTS: [&str; 5] = [
@@ -31,7 +34,8 @@ pub enum DlgHit {
     /// The ▾ of the Docker File field: the project's Docker files.
     FileMenu,
     /// The ▾ of the Depends on field: the other configurations, to tick.
-    DepsMenu,
+    /// The ▾ of a field of configuration names (F_DEPS, F_COMPOUND).
+    DepsMenu(u8),
     /// "Detected configurations in the run menu".
     DetectConfigs,
     /// "Detect Docker files in the project".
@@ -48,7 +52,7 @@ pub enum DlgHit {
 }
 
 pub struct Entry {
-    fields: [TextField; 6],
+    fields: [TextField; 7],
     /// Run inside a Python environment.
     python: bool,
     /// That environment (None = the project's).
@@ -107,8 +111,10 @@ pub struct Dialog {
     /// Offer the detected configurations in the run menu (run.toml's
     /// `detect_configurations`).
     detect_configs: bool,
-    /// What the Depends on menu offers, in its order.
+    /// What the Depends on / Run together menu offers, in its order, and
+    /// which of the two fields it fills.
     dep_names: Vec<String>,
+    dep_field: usize,
     /// Docker environments found in the project, offered by "+": (name, detail, entry).
     docker_templates: Vec<(String, String, Spec)>,
     /// The project's compose files and Dockerfiles (relative), for the File field.
@@ -176,6 +182,7 @@ impl From<Spec> for OutDocker {
 #[derive(serde::Serialize)]
 struct OutConfig {
     name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<String>,
@@ -189,6 +196,8 @@ struct OutConfig {
     depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ready: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    compound: Vec<String>,
 }
 
 /// "A=1; B=two words" → pairs (also accepts newlines or spaces between simple pairs).
@@ -227,6 +236,7 @@ fn entry_from(root: &Path, c: &RunConfig) -> Entry {
             TextField::new(&format_env(&c.env)),
             TextField::new(&c.depends_on.join(", ")),
             TextField::new(c.ready.as_deref().unwrap_or("")),
+            TextField::new(&c.compound.join(", ")),
         ],
         python: c.python,
         environment: c.environment.clone(),
@@ -288,6 +298,7 @@ impl App {
             detect_docker,
             detect_configs,
             dep_names: Vec::new(),
+            dep_field: F_DEPS,
             docker_templates,
             docker_files,
             focus: sel.map(|_| 0),
@@ -368,10 +379,11 @@ impl App {
             DlgHit::Inside => d.focus = None,
             DlgHit::Detect => d.detect_docker = !d.detect_docker,
             DlgHit::DetectConfigs => d.detect_configs = !d.detect_configs,
-            DlgHit::DepsMenu => {
+            DlgHit::DepsMenu(field) => {
                 let Some(i) = d.sel else { return };
+                let field = field as usize;
                 let me = d.entries[i].text(0);
-                let ticked: Vec<String> = dep_list(&d.entries[i].text(4));
+                let ticked: Vec<String> = dep_list(&d.entries[i].text(field));
                 let mut names: Vec<String> = d.entries.iter().map(|e| e.text(0)).filter(|n| !n.is_empty() && *n != me).collect();
                 for t in &d.templates {
                     if !names.contains(&t.name) && t.name != me {
@@ -379,7 +391,11 @@ impl App {
                     }
                 }
                 if names.is_empty() {
-                    d.error = Some("add the configurations it depends on first (+)".into());
+                    d.error = Some(if field == F_COMPOUND {
+                        "add the configurations to run together first (+)".into()
+                    } else {
+                        "add the configurations it depends on first (+)".into()
+                    });
                     return;
                 }
                 let items = names
@@ -392,6 +408,7 @@ impl App {
                     })
                     .collect();
                 d.dep_names = names;
+                d.dep_field = field;
                 self.menu = Some(ContextMenu::new(anchor.0, anchor.1 + 4.0, items));
             }
             DlgHit::FileMenu => {
@@ -483,6 +500,7 @@ impl App {
                         TextField::new(""),
                         TextField::new(""),
                         TextField::new(""),
+                        TextField::new(""),
                     ],
                     python: true,
                     environment: None,
@@ -515,14 +533,15 @@ impl App {
             Pick::DlgDep(k) => {
                 let name = d.dep_names.get(k as usize).cloned();
                 if let (Some(n), Some(e)) = (name, d.sel.and_then(|s| d.entries.get_mut(s))) {
-                    let mut deps = dep_list(&e.fields[4].text());
+                    let f = d.dep_field;
+                    let mut deps = dep_list(&e.fields[f].text());
                     match deps.iter().position(|x| *x == n) {
                         Some(i) => {
                             deps.remove(i);
                         }
                         None => deps.push(n),
                     }
-                    e.fields[4] = TextField::new(&deps.join(", "));
+                    e.fields[f] = TextField::new(&deps.join(", "));
                 }
             }
             Pick::DlgFile(i) => {
@@ -574,10 +593,11 @@ impl App {
                 k += 1;
             }
             let command = e.text(1);
-            if command.is_empty() {
+            let compound = dep_list(&e.text(F_COMPOUND));
+            if command.is_empty() && compound.is_empty() {
                 d.sel = Some(i);
                 d.focus = Some(1);
-                d.error = Some(format!("“{name}” has no command"));
+                d.error = Some(format!("“{name}” has no command (or configurations to run together)"));
                 return false;
             }
             let env = match parse_env(&e.text(3)) {
@@ -604,20 +624,21 @@ impl App {
                 environment: e.environment.clone().filter(|_| e.python),
                 python: (!e.python).then_some(false),
                 env: env.into_iter().collect(),
-                depends_on: dep_list(&e.text(4)),
+                depends_on: dep_list(&e.text(F_DEPS)),
+                compound,
                 ready: (!ready.is_empty()).then_some(ready),
             });
         }
         // Dependencies name configurations: these or detected ones, and not in a cycle.
         let configs: Vec<(String, Vec<String>)> = out
             .iter()
-            .map(|c| (c.name.clone(), c.depends_on.clone()))
+            .map(|c| (c.name.clone(), c.depends_on.iter().chain(&c.compound).cloned().collect()))
             .chain(d.templates.iter().map(|t| (t.name.clone(), Vec::new())))
             .collect();
         for (i, c) in out.iter().enumerate() {
             if let Err(msg) = super::rundeps::dependency_order(&c.name, &configs) {
                 d.sel = Some(i);
-                d.focus = Some(4);
+                d.focus = Some(if c.compound.is_empty() { F_DEPS } else { F_COMPOUND } as u8);
                 d.error = Some(msg);
                 return false;
             }
@@ -706,7 +727,7 @@ impl App {
         hits.push((Rect { x: 0.0, y: 0.0, w: win_w, h: win_h }, Hit::RunDlg(DlgHit::Inside)));
         let w = (cw * 104.0).min(win_w - 4.0 * cw).max(cw * 60.0);
         let row = (ch * 1.9).round();
-        let h = (row * 15.5).min(win_h - l.top - 2.0 * ch).max(row * 9.0);
+        let h = (row * 17.0).min(win_h - l.top - 2.0 * ch).max(row * 9.0);
         let x = ((win_w - w) / 2.0).round();
         let y = (l.top + (win_h - l.top - h) / 3.0).round().max(l.top + ch);
         let radius = (10.0 * s).round();
@@ -839,6 +860,7 @@ impl App {
                 "KEY=value; OTHER=value",
                 "▾ to pick the configurations started first",
                 "as a dependency: port:5432 or 5s (empty = at once)",
+                "▾ configurations started with it, each in its own terminal",
             ];
             for (k, label) in FIELDS.iter().enumerate() {
                 let ty = fy + (field_h - ch) / 2.0;
@@ -849,7 +871,7 @@ impl App {
                 r.rrect(b.x + s, b.y + s, b.w - 2.0 * s, b.h - 2.0 * s, (5.0 * s).round() - s, mix(bg, [0.0, 0.0, 0.0, 1.0], 0.2));
                 let tx = b.x + cw * 0.7;
                 // Depends on: a ▾ to tick configurations instead of typing names.
-                let deps = k == 4;
+                let deps = k == F_DEPS || k == F_COMPOUND;
                 let cols = if deps { box_cols.saturating_sub(3) } else { box_cols };
                 if focused {
                     e.fields[k].draw(r, tx, ty, cols, fg, accent, false);
@@ -868,7 +890,7 @@ impl App {
                         r.rrect(bb.x, bb.y, bb.w, bb.h, (5.0 * s).round(), with_alpha(fg, 0.12));
                     }
                     r.text(bb.x + cw * 0.8, ty, "▾", fg, false, 1);
-                    hits.push((bb, Hit::RunDlg(DlgHit::DepsMenu)));
+                    hits.push((bb, Hit::RunDlg(DlgHit::DepsMenu(k as u8))));
                 }
                 fy += field_h + ch * 0.6;
             }
@@ -1023,6 +1045,7 @@ impl App {
             detail: String::new(),
             environment: e.environment.clone(),
             depends_on: Vec::new(),
+            compound: Vec::new(),
             ready: None,
         };
         let env = c
@@ -1064,6 +1087,17 @@ mod tests {
                 env: [("PORT".to_string(), "8000".to_string())].into_iter().collect(),
                 depends_on: vec!["DB".into()],
                 ready: Some("port:8000".into()),
+                compound: Vec::new(),
+            }, OutConfig {
+                name: "All".into(),
+                command: String::new(),
+                cwd: None,
+                environment: None,
+                python: None,
+                env: Default::default(),
+                depends_on: Vec::new(),
+                ready: None,
+                compound: vec!["api".into(), "worker".into()],
             }],
         };
         let path = root.join(".wicterm/run.toml");
@@ -1081,6 +1115,10 @@ mod tests {
         assert_eq!(c.env, vec![("PORT".to_string(), "8000".to_string())]);
         assert!(c.python);
         assert_eq!((c.depends_on.clone(), c.ready.as_deref()), (vec!["DB".to_string()], Some("port:8000")));
+        // A compound: no command, its parts.
+        let all = &configs[1];
+        assert_eq!((all.command.as_str(), all.compound.clone(), all.detail.as_str()), ("", vec!["api".to_string(), "worker".to_string()], "compound"));
+        assert!(!text.contains("command = \"\""), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1475,6 +1475,7 @@ impl App {
             detail: "Tests".into(),
             environment: None,
             depends_on: Vec::new(),
+            compound: Vec::new(),
             ready: None,
         };
         let editor_focused = self.editor_focused();
@@ -1484,7 +1485,7 @@ impl App {
                 cfg.name = label;
             }
         }
-        if self.debug_active() && self.tests.tab.is_some_and(|t| self.run.tab == Some(t)) {
+        if self.debug_active() && self.tests.tab.is_some_and(|t| self.is_run_tab(t)) {
             self.debug_disconnect(true);
         }
         self.tests_launch(cfg);

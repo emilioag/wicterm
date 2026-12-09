@@ -98,6 +98,9 @@ pub enum ClientMsg {
     /// scrollback), both included: a selection larger than the screen.
     /// Reply: Clipboard.
     SelectionText { tab: TabId, start: (u16, i64), end: (u16, i64) },
+    /// A fixed name for a tab (a run configuration's), shown instead of the
+    /// title programs set; None goes back to their title.
+    SetTabName { tab: TabId, name: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

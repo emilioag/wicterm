@@ -246,6 +246,8 @@ enum MenuAction {
     OpenWith(u8),
     /// Opens submenu `n` (hovering shows it).
     Sub(u8),
+    /// Logs view row menu: 0 copy the line(s), 1 copy the JSON.
+    Logs(u8),
 }
 
 /// Right-click menu in the sidebar.
@@ -460,6 +462,8 @@ struct App {
     /// Terminal selection: (column, line from the top of the scrollback), so
     /// it stays put while the view scrolls and can be larger than the screen.
     selection: Option<Sel>,
+    /// Tabs already told that their program takes the mouse (⇧-drag selects).
+    mouse_hint: std::collections::HashSet<TabId>,
     /// Last scroll made by dragging a selection past the terminal's edge.
     sel_autoscroll: Option<Instant>,
     last_click: Option<(Instant, Hit)>,
@@ -610,6 +614,7 @@ impl App {
             selecting: false,
             selection: None,
             sel_autoscroll: None,
+            mouse_hint: Default::default(),
             last_click: None,
             expected_cursor: None,
             kbd_sel: None,
@@ -1272,7 +1277,7 @@ impl App {
     /// The frame, if the shell is reading a command we can edit with the mouse.
     fn prompt_frame(&self) -> Option<&Frame> {
         let f = self.frame.as_ref()?;
-        if f.mode & (mode::ALT_SCREEN | mode::MOUSE_ANY) != 0 || f.display_offset != 0 {
+        if f.mode & mode::ALT_SCREEN != 0 || self.mouse_mode() & mode::MOUSE_ANY != 0 || f.display_offset != 0 {
             return None;
         }
         if f.edit.is_none() {
@@ -1662,8 +1667,13 @@ impl App {
         self.send_bytes(data);
     }
 
+    /// The tab's terminal modes, but mouse reporting is left out while the
+    /// shell reads a command: a program stopped with Ctrl-C (■) can leave it
+    /// on, and the shell has no use for it (clicks would print garbage and
+    /// nothing could be selected).
     fn mouse_mode(&self) -> u32 {
-        self.frame.as_ref().map(|f| f.mode).unwrap_or(0)
+        let Some(f) = self.frame.as_ref() else { return 0 };
+        if f.edit.is_some() && f.mode & mode::ALT_SCREEN == 0 { f.mode & !mode::MOUSE_ANY } else { f.mode }
     }
 
     fn report_mouse(&mut self, button: u8, cell: (u16, u16), pressed: bool) {
@@ -1889,6 +1899,7 @@ impl App {
                     MenuAction::Pr(op) => self.pr_menu(op),
                     MenuAction::Header => {}
                     MenuAction::Run(p) => self.run_pick(p),
+                    MenuAction::Logs(op) => self.logs_click(if op == 0 { logs::LogHit::CopyRaw } else { logs::LogHit::CopyJson }),
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -4007,6 +4018,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.tests_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
                     self.redraw();
                 }
+                if self.mouse_buttons & 1 != 0 && self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1)) {
+                    let row = match self.sidebar_hit(self.mouse.0, self.mouse.1) {
+                        Some(Hit::Log(logs::LogHit::Row(i))) => Some(i),
+                        _ => None,
+                    };
+                    self.logs_drag(row);
+                }
                 if self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1))
                     || self.active_tab().and_then(|t| self.shell_block(t)).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none())
                 {
@@ -4271,7 +4289,16 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if !pressed && bcode == 0 {
+                    self.logs_drag_end();
+                }
                 if self.logs_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 2 {
+                        if let Some(Hit::Log(logs::LogHit::Row(i))) = self.sidebar_hit(x, y) {
+                            self.logs_menu(i, x, y);
+                        }
+                        return;
+                    }
                     if pressed && bcode == 0 {
                         self.focus_editor = false;
                         match self.sidebar_hit(x, y) {
@@ -4313,6 +4340,15 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(cell) = self.cell_at(x, y) else { return };
                 let reporting = self.mouse_mode() & mode::MOUSE_ANY != 0 && !self.mods.shift_key();
                 if reporting {
+                    // Once per tab: why dragging doesn't select here.
+                    if pressed
+                        && bcode == 0
+                        && let Some(tab) = self.active_tab()
+                        && self.mouse_hint.insert(tab)
+                    {
+                        let who = self.active_tab_info().and_then(|t| t.process.clone()).unwrap_or_else(|| "the program".into());
+                        self.toast(format!("{who} takes the mouse here: ⇧-drag to select text"));
+                    }
                     self.report_mouse(bcode, cell, pressed);
                     return;
                 }

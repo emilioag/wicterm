@@ -663,6 +663,21 @@ fn listen_everywhere(cmd: &str) -> (String, Option<u16>) {
     (cmd.to_string(), None)
 }
 
+/// Whether `cmd` looks like it serves on a port (and needs it published).
+fn serves(cmd: &str) -> bool {
+    const SERVERS: &[&str] = &[
+        "uvicorn", "gunicorn", "hypercorn", "daphne", "granian", "waitress-serve", "runserver", "runserver_plus",
+        "fastapi", "flask", "http.server", "jupyter", "streamlit", "gradio", "mkdocs", "npm", "pnpm", "yarn", "bun",
+        "node", "next", "vite", "nginx", "rails", "puma", "php", "--port", "--bind", "-b",
+    ];
+    if listen_everywhere(cmd).1.is_some() {
+        return true;
+    }
+    cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
+        .map(|w| w.split('=').next().unwrap_or(w).rsplit('/').next().unwrap_or(w))
+        .any(|w| SERVERS.contains(&w))
+}
+
 fn port_flag(cmd: &str) -> Option<u16> {
     let words: Vec<&str> = cmd.split_whitespace().collect();
     words.iter().enumerate().find_map(|(i, w)| match w.strip_prefix("--port=") {
@@ -684,7 +699,11 @@ pub fn command_with(t: &Target, cwd: &Path, env: &[(String, String)], cmd: &str,
     let inner_wd = if sub.is_empty() { wd.to_string() } else { format!("{wd}/{sub}") };
     let (cmd, port) = listen_everywhere(cmd);
     let mut args: Vec<String> = Vec::new();
-    if t.has_ports {
+    // Only a server gets the published ports: a worker (celery, beat, a
+    // script) running beside it in the same image would ask for the same
+    // host port and fail with "port is already allocated".
+    if !serves(&cmd) {
+    } else if t.has_ports {
         args.push("--service-ports".into());
     } else {
         let mut ports: Vec<u16> = t.expose.clone();
@@ -916,6 +935,42 @@ mod tests {
             "cd /p && docker compose run --rm -p 8000:8000 -v /p:/app -v /app/.venv -v /app/node_modules -w /app api sh -c \
              '[ -d /app/.venv/bin ] && export PATH=/app/.venv/bin:$PATH; python -m uvicorn apps.api.main:create_app --factory --reload --host 0.0.0.0'"
         );
+    }
+
+    #[test]
+    fn only_servers_publish_ports() {
+        for (cmd, yes) in [
+            ("python manage.py runserver", true),
+            ("gunicorn app.wsgi -b 0.0.0.0:8000", true),
+            ("/app/.venv/bin/uvicorn main:app", true),
+            ("npm run dev", true),
+            ("celery -A app worker -l info", false),
+            ("celery -A app beat -l info", false),
+            ("python manage.py migrate", false),
+            ("python scripts/sync.py", false),
+        ] {
+            assert_eq!(serves(cmd), yes, "{cmd}");
+        }
+        let t = Target {
+            root: "/p".into(),
+            dir: "/p".into(),
+            name: "Dockerfile".into(),
+            compose_file: String::new(),
+            compose: false,
+            service: String::new(),
+            image: "wicterm-p".into(),
+            dockerfile: "/p/Dockerfile".into(),
+            workdir: "/app".into(),
+            mount: true,
+            has_ports: false,
+            expose: vec![8000],
+        };
+        assert!(command(&t, Path::new("/p"), &[], "python manage.py runserver").contains("-p 8000:8000"));
+        let w = command(&t, Path::new("/p"), &[], "celery -A app worker");
+        assert!(!w.contains("8000"), "{w}");
+        let c = Target { compose: true, service: "web".into(), has_ports: true, ..t };
+        assert!(command(&c, Path::new("/p"), &[], "python manage.py runserver").contains("--service-ports"));
+        assert!(!command(&c, Path::new("/p"), &[], "celery -A app beat").contains("--service-ports"));
     }
 
     #[test]

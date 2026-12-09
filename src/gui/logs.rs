@@ -103,6 +103,11 @@ pub struct LogView {
     pub follow: bool,
     /// Selected entry (index into the entries); its detail panel is open.
     sel: Option<usize>,
+    /// The other end of a selection of several rows (drag or ⇧-click), as
+    /// an entry index: rows from `sel` to it are selected.
+    sel_end: Option<usize>,
+    /// The row a drag started on (the button is down).
+    drag_from: Option<usize>,
     detail_scroll: usize,
     /// Tree nodes folded / unfolded by hand (against their default).
     toggled: HashSet<String>,
@@ -137,6 +142,8 @@ impl LogView {
             scroll: 0,
             follow: true,
             sel: None,
+            sel_end: None,
+            drag_from: None,
             detail_scroll: 0,
             toggled: HashSet::new(),
             error: None,
@@ -257,6 +264,21 @@ impl LogView {
         }
         self.search = TextField::new(&q);
         self.set_query(&q);
+    }
+
+    /// The selected entries, in order: the range from `sel` to `sel_end`
+    /// among the filtered rows, or just `sel`.
+    fn selected_entries(&self) -> Vec<usize> {
+        let Some(a) = self.sel_row() else { return Vec::new() };
+        let b = self.sel_end.and_then(|e| self.filtered.binary_search(&e).ok()).unwrap_or(a);
+        self.filtered[a.min(b)..=a.max(b)].to_vec()
+    }
+
+    /// Raw text of the selected rows, as the program printed them.
+    fn selected_text(&self) -> Option<(String, usize)> {
+        let rows = self.selected_entries();
+        let lines: Vec<String> = rows.iter().filter_map(|&i| self.parser.entries.get(i)).map(|e| e.raw.join("\n")).collect();
+        (!lines.is_empty()).then(|| (lines.join("\n"), lines.len()))
     }
 
     /// Position of the selection in the filtered rows.
@@ -794,6 +816,7 @@ impl App {
                 LogHit::Clear => {
                     v.floor = v.parser.entries.len();
                     v.sel = None;
+                    v.sel_end = None;
                     v.follow = true;
                     v.refilter();
                 }
@@ -810,10 +833,19 @@ impl App {
                     v.refilter();
                 }
                 LogHit::Row(i) => {
-                    if v.sel == Some(i) && !double {
-                        v.sel = None;
-                    } else if let Ok(row) = v.filtered.binary_search(&i) {
-                        v.select_row(row);
+                    if self.mods.shift_key() && v.sel.is_some() {
+                        // ⇧-click: every row from the selected one to this.
+                        v.sel_end = Some(i);
+                    } else {
+                        let several = v.sel_end.is_some_and(|e| Some(e) != v.sel);
+                        v.sel_end = None;
+                        if v.sel == Some(i) && !double && !several {
+                            v.sel = None;
+                        } else if let Ok(row) = v.filtered.binary_search(&i) {
+                            v.select_row(row);
+                        }
+                        // Dragging from here selects the rows it goes over.
+                        v.drag_from = Some(i);
                     }
                 }
                 LogHit::Bucket(i) => {
@@ -822,7 +854,10 @@ impl App {
                         v.scroll = row.min(v.filtered.len().saturating_sub(v.rows.max(1)));
                     }
                 }
-                LogHit::DetailClose => v.sel = None,
+                LogHit::DetailClose => {
+                    v.sel = None;
+                    v.sel_end = None;
+                }
                 LogHit::Node(p) => {
                     if !v.toggled.remove(&p) {
                         v.toggled.insert(p);
@@ -845,8 +880,8 @@ impl App {
                     v.set_query(&q);
                 }
                 LogHit::CopyRaw => {
-                    if let Some(e) = v.sel.and_then(|i| v.parser.entries.get(i)) {
-                        copy = Some((e.raw.join("\n"), "line"));
+                    if let Some((text, n)) = v.selected_text() {
+                        copy = Some((text, if n == 1 { "line" } else { "lines" }));
                     }
                 }
                 LogHit::CopyJson => {
@@ -872,6 +907,46 @@ impl App {
         if toggle {
             self.toggle_logs();
         }
+        self.redraw();
+    }
+
+    /// The pointer moved with the button down: a drag that started on a row
+    /// selects the rows from there to the one under the pointer.
+    pub(super) fn logs_drag(&mut self, row: Option<usize>) {
+        let Some(t) = self.active_tab() else { return };
+        let Some(v) = self.logs.get_mut(&t) else { return };
+        let (Some(from), Some(to)) = (v.drag_from, row) else { return };
+        if v.sel != Some(from) {
+            v.sel = Some(from);
+        }
+        v.sel_end = (to != from).then_some(to);
+        self.redraw();
+    }
+
+    /// The button came up: the drag is over.
+    pub(super) fn logs_drag_end(&mut self) {
+        if let Some(v) = self.active_tab().and_then(|t| self.logs.get_mut(&t)) {
+            v.drag_from = None;
+        }
+    }
+
+    /// Right-click on a row: copy it (or the selected rows, if it is one of them).
+    pub(super) fn logs_menu(&mut self, i: usize, x: f32, y: f32) {
+        let Some(t) = self.active_tab() else { return };
+        let Some(v) = self.logs.get_mut(&t) else { return };
+        if !v.selected_entries().contains(&i) {
+            v.sel_end = None;
+            if let Ok(row) = v.filtered.binary_search(&i) {
+                v.select_row(row);
+            }
+        }
+        let n = v.selected_entries().len();
+        let json = n == 1 && v.parser.entries.get(i).is_some_and(|e| e.attrs.is_some());
+        let mut items = vec![(if n == 1 { "Copy Line".to_string() } else { format!("Copy {n} Lines") }, MenuAction::Logs(0))];
+        if json {
+            items.push(("Copy JSON".to_string(), MenuAction::Logs(1)));
+        }
+        self.menu = Some(ContextMenu::new(x, y, items));
         self.redraw();
     }
 
@@ -1264,11 +1339,17 @@ impl App {
         }
         let (mx, my) = self.mouse;
         let msg_cells = cols.saturating_sub(c_msg);
+        // Rows of a multi-row selection, as positions in `filtered`.
+        let (lo, hi) = match (v.sel_row(), v.sel_end.and_then(|e| v.filtered.binary_search(&e).ok())) {
+            (Some(a), Some(b)) => (a.min(b), a.max(b)),
+            (Some(a), None) => (a, a),
+            _ => (usize::MAX, 0),
+        };
         for (k, &i) in v.filtered.iter().enumerate().skip(v.scroll).take(rows) {
             let e = &entries[i];
             let ry = y + (k - v.scroll) as f32 * rh;
             let rect = Rect { x: t.x, y: ry, w: t.w, h: rh };
-            let sel = v.sel == Some(i);
+            let sel = k >= lo && k <= hi;
             let lc = self.level_color(e.level);
             let bg = if sel {
                 Some(th.selection)

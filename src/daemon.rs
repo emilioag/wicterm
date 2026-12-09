@@ -163,6 +163,8 @@ struct Tab {
     parent: Option<TabId>,
     /// When Enter was last typed (see `pty::LastEnter`).
     last_enter: wpty::LastEnter,
+    /// Name given by the client (SetTabName): shown instead of `title`.
+    name: Option<String>,
 }
 
 impl Drop for Tab {
@@ -181,7 +183,7 @@ impl Tab {
     fn info(&self) -> TabInfo {
         TabInfo {
             id: self.id,
-            title: self.title.clone(),
+            title: self.name.clone().unwrap_or_else(|| self.title.clone()),
             cwd: self.cwd.clone(),
             process: self.process.clone(),
             exited: false,
@@ -620,6 +622,16 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                 broadcast_session(st, sid);
             }
         }
+        ClientMsg::SetTabName { tab, name } => {
+            if let Some((si, ti)) = find_tab(st, tab) {
+                let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                if st.sessions[si].tabs[ti].name != name {
+                    st.sessions[si].tabs[ti].name = name;
+                    let sid = st.sessions[si].id;
+                    broadcast_session(st, sid);
+                }
+            }
+        }
         ClientMsg::SetTabParent { tab, parent } => {
             if let Some((si, ti)) = find_tab(st, tab) {
                 let s = &mut st.sessions[si];
@@ -979,6 +991,7 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         logs,
         parent: None,
         last_enter,
+        name: None,
     })
 }
 

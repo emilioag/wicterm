@@ -89,6 +89,9 @@ pub struct Dep {
     pub tab: TabId,
     /// The run tab it was listed under (told to the daemon).
     parent: Option<TabId>,
+    /// The configuration (id) that started it: its run tab is the parent,
+    /// and its ■ stops it.
+    owner: String,
 }
 
 /// Starting the dependencies of a run, then the run.
@@ -137,11 +140,16 @@ impl App {
     /// Run `c` (its command line `line`) after its dependencies. Returns
     /// false when it has none (the caller runs it straight away).
     pub(super) fn deps_start(&mut self, c: &RunConfig, line: &str, what: &str) -> bool {
-        if c.depends_on.is_empty() {
+        if c.depends_on.is_empty() && c.compound.is_empty() {
             return false;
         }
-        let configs: Vec<(String, Vec<String>)> =
-            self.run.configs.iter().map(|x| (x.name.clone(), x.depends_on.clone())).collect();
+        // A compound's parts come after its dependencies, each after its own.
+        let configs: Vec<(String, Vec<String>)> = self
+            .run
+            .configs
+            .iter()
+            .map(|x| (x.name.clone(), x.depends_on.iter().chain(&x.compound).cloned().collect()))
+            .collect();
         let order = match dependency_order(&c.name, &configs) {
             Ok(o) => o,
             Err(msg) => {
@@ -171,16 +179,30 @@ impl App {
         true
     }
 
-    /// ■: stop every dependency (and anything still waiting to start).
-    pub(super) fn deps_stop(&mut self) -> bool {
-        let had = self.deps.chain.take().is_some() || !self.deps.running.is_empty();
-        for d in std::mem::take(&mut self.deps.running) {
+    /// ■: stop what `owner` (a configuration id; None: every one) started,
+    /// and its start if it is still going.
+    pub(super) fn deps_stop(&mut self, owner: Option<&str>) -> bool {
+        let mine = |o: &str| owner.is_none_or(|w| w == o);
+        let mut had = false;
+        if self.deps.chain.as_ref().is_some_and(|c| mine(&c.main.id)) {
+            self.deps.chain = None;
+            had = true;
+        }
+        let (stop, keep): (Vec<Dep>, Vec<Dep>) = std::mem::take(&mut self.deps.running).into_iter().partition(|d| mine(&d.owner));
+        self.deps.running = keep;
+        for d in stop {
+            had = true;
             if self.tab_exists(d.tab) {
                 self.send(ClientMsg::Input { tab: d.tab, data: b"\x03".to_vec() });
                 self.deps.closing.push((d.tab, Instant::now() + STOP_GRACE));
             }
         }
         had
+    }
+
+    /// `owner` (a configuration id) is starting, or has terminals running.
+    pub(super) fn deps_active(&self, owner: &str) -> bool {
+        self.deps.chain.as_ref().is_some_and(|c| c.main.id == owner) || self.deps.running.iter().any(|d| d.owner == owner)
     }
 
     /// A tab showed up: if a dependency asked for it, it is its tab.
@@ -195,15 +217,18 @@ impl App {
             }
         }
         // The run's tab closed: its dependencies go too.
-        let orphans: Vec<TabId> = self
+        // Its run tab closed: what that configuration started stops too.
+        let mut orphans: Vec<String> = self
             .deps
             .running
             .iter()
             .filter(|d| d.parent.is_some_and(|p| !self.tab_exists(p)))
-            .map(|d| d.tab)
+            .filter(|d| self.deps.chain.as_ref().is_none_or(|c| c.main.id != d.owner))
+            .map(|d| d.owner.clone())
             .collect();
-        if !orphans.is_empty() && self.deps.chain.is_none() {
-            self.deps_stop();
+        orphans.dedup();
+        for o in orphans {
+            self.deps_stop(Some(&o));
         }
         self.deps.running.retain(|d| self.session.as_ref().is_some_and(|s| s.tabs.iter().any(|t| t.id == d.tab)));
     }
@@ -226,6 +251,10 @@ impl App {
                         self.deps.chain = None;
                         return None;
                     };
+                    // A compound inside: its parts are in the queue already.
+                    if c.command.trim().is_empty() {
+                        continue;
+                    }
                     let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
                     let line = command_line(&c, env);
                     let ready = c.ready.as_deref().and_then(parse_ready);
@@ -248,12 +277,14 @@ impl App {
                     let Step::Typing { name, line, ready, tab, .. } = std::mem::replace(&mut ch.step, Step::Next) else {
                         unreachable!()
                     };
+                    let owner = ch.main.id.clone();
                     self.send(ClientMsg::Input { tab, data: format!("{line}\r").into_bytes() });
-                    let parent = self.run_tab_alive();
+                    self.send(ClientMsg::SetTabName { tab, name: Some(name.clone()) });
+                    let parent = self.run_tab_of(&owner);
                     if let Some(p) = parent {
                         self.send(ClientMsg::SetTabParent { tab, parent: Some(p) });
                     }
-                    self.deps.running.push(Dep { name: name.clone(), tab, parent });
+                    self.deps.running.push(Dep { name: name.clone(), tab, parent, owner });
                     if let Some(ready) = ready {
                         if let Ready::Port(p) = ready {
                             self.toast(format!("waiting for {name} (port {p})…"));
@@ -297,18 +328,19 @@ impl App {
     /// known, and close stopped ones. Returns when to look again.
     pub(super) fn deps_tick(&mut self) -> Option<Instant> {
         let mut next = self.deps_advance();
-        // Dependencies started before the run had its tab (a first ▶, or
+        // Started before their configuration had its run tab (a first ▶, or
         // a run tab taken over by something else): list them under it.
-        if self.deps.chain.is_none()
-            && let Some(run) = self.run_tab_alive()
-        {
-            let moved: Vec<TabId> = self.deps.running.iter().filter(|d| d.parent != Some(run)).map(|d| d.tab).collect();
-            for tab in moved {
-                self.send(ClientMsg::SetTabParent { tab, parent: Some(run) });
-            }
-            for d in self.deps.running.iter_mut() {
-                d.parent = Some(run);
-            }
+        let moves: Vec<(usize, TabId)> = self
+            .deps
+            .running
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| self.run_tab_of(&d.owner).filter(|&p| d.parent != Some(p)).map(|p| (i, p)))
+            .collect();
+        for (i, p) in moves {
+            let tab = self.deps.running[i].tab;
+            self.deps.running[i].parent = Some(p);
+            self.send(ClientMsg::SetTabParent { tab, parent: Some(p) });
         }
         let now = Instant::now();
         let closing = std::mem::take(&mut self.deps.closing);
@@ -330,10 +362,6 @@ impl App {
         next
     }
 
-    /// The dependencies are being started (▶ shows as busy).
-    pub(super) fn deps_starting(&self) -> bool {
-        self.deps.chain.is_some()
-    }
 }
 
 #[cfg(test)]
@@ -350,6 +378,13 @@ mod tests {
         assert_eq!(dependency_order("API", &c).unwrap(), vec!["Net", "DB", "Cache"]);
         assert_eq!(dependency_order("Worker", &c).unwrap(), vec!["Net", "DB", "Cache", "API"]);
         assert_eq!(dependency_order("Net", &c).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn compound_parts_after_their_dependencies() {
+        // deps_start lists a compound's parts with its dependencies.
+        let c = cfgs(&[("All", &["Backend", "Celery", "Beat"]), ("Backend", &["DB"]), ("Celery", &["DB"]), ("Beat", &[]), ("DB", &[])]);
+        assert_eq!(dependency_order("All", &c).unwrap(), vec!["DB", "Backend", "Celery", "Beat"]);
     }
 
     #[test]

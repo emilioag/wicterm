@@ -72,6 +72,10 @@ pub struct RunConfig {
     /// Configurations (by name) started first, each in a terminal listed
     /// under this run's, and left running on rerun; ■ stops them all.
     pub depends_on: Vec<String>,
+    /// Configurations (by name) started together with this one, each in a
+    /// terminal listed under its run tab (a "compound": its command may be
+    /// empty). ■ stops them all.
+    pub compound: Vec<String>,
     /// When this configuration, run as a dependency, is ready for the next
     /// one to start: "port:5432" (accepts connections on localhost), "5s"
     /// (after that long). None: straight away.
@@ -121,11 +125,22 @@ pub enum Pick {
 
 /// Command waiting to be typed into the run tab.
 struct Pending {
+    /// The configuration (id) it runs, and its name for the tab.
+    config: String,
+    name: String,
     line: String,
     /// None: a new tab was asked for; it is the one not in `known`.
     tab: Option<TabId>,
     known: Vec<TabId>,
     at: Instant,
+}
+
+/// A configuration's run tab.
+struct Slot {
+    tab: TabId,
+    /// The last command line typed there (to tell it from what the user ran
+    /// there afterwards: a coding agent, an editor…).
+    typed: Option<String>,
 }
 
 #[derive(Default)]
@@ -136,15 +151,17 @@ pub struct Run {
     /// Selected configuration and environment, by id / name.
     pub config: Option<String>,
     pub env: Option<String>,
-    /// The tab runs go to.
-    pub tab: Option<TabId>,
-    pending: Option<Pending>,
+    /// Each configuration's run tab, by configuration id: ▶ on another
+    /// configuration opens its own tab instead of taking this one's.
+    slots: std::collections::HashMap<String, Slot>,
+    /// Commands waiting for their tab (a new one, or one being stopped).
+    pending: Vec<Pending>,
     /// Environment named in run.toml.
     toml_env: Option<String>,
     /// Where the selector was drawn (the menu opens under it).
     pub button: Option<Rect>,
-    /// Stopped run tab to close once its command has exited (or at the deadline).
-    closing: Option<(TabId, Instant)>,
+    /// Stopped run tabs to close once their command has exited (or at the deadline).
+    closing: Vec<(TabId, Instant)>,
     /// (project, environment) last told to the language server.
     applied: Option<(Option<PathBuf>, Option<String>)>,
     scanned: Option<Instant>,
@@ -158,9 +175,6 @@ pub struct Run {
     py_busy: bool,
     /// Scan again when the one going finishes (asked for meanwhile).
     py_again: bool,
-    /// The last command line typed in the run tab (to tell it from what the
-    /// user ran there afterwards: a coding agent, an editor…).
-    typed: Option<String>,
     /// run.toml's `detect_configurations = false`: only its own configurations.
     hide_detected: bool,
     /// run.toml can't be read: why (told once per change).
@@ -225,6 +239,7 @@ fn hide_detected(root: &Path) -> bool {
 #[derive(serde::Deserialize)]
 struct TomlConfig {
     name: String,
+    #[serde(default)]
     command: String,
     cwd: Option<String>,
     #[serde(default)]
@@ -233,6 +248,8 @@ struct TomlConfig {
     environment: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
+    #[serde(default)]
+    compound: Vec<String>,
     ready: Option<String>,
 }
 
@@ -362,6 +379,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                     detail: "Django".into(),
                     environment: None,
                     depends_on: Vec::new(),
+                    compound: Vec::new(),
                     ready: None,
                 });
             }
@@ -385,6 +403,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                         detail: format!("{label} · {target}"),
                         environment: None,
                         depends_on: Vec::new(),
+                        compound: Vec::new(),
                         ready: None,
                     });
                 }
@@ -405,6 +424,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
             python: true,
             environment: None,
             depends_on: Vec::new(),
+            compound: Vec::new(),
             ready: None,
         });
     }
@@ -569,6 +589,7 @@ fn package_scripts(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
             detail: format!("{runner} script"),
             environment: None,
             depends_on: Vec::new(),
+            compound: Vec::new(),
             ready: None,
         });
     }
@@ -580,17 +601,19 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
     let configs = t
         .run
         .into_iter()
+        .filter(|c| !c.command.trim().is_empty() || !c.compound.is_empty())
         .map(|c| RunConfig {
             id: format!("user:{}", c.name),
             cwd: c.cwd.filter(|d| !d.is_empty()).map(|d| root.join(d)).unwrap_or_else(|| root.to_path_buf()),
             env: c.env.into_iter().collect(),
             kind: Kind::Shell,
             python: c.python.unwrap_or(true),
-            detail: "custom".into(),
+            detail: if c.command.trim().is_empty() { "compound".into() } else { "custom".into() },
             environment: c.environment.filter(|e| !e.is_empty()),
             name: c.name,
             command: c.command,
             depends_on: c.depends_on.into_iter().filter(|d| !d.trim().is_empty()).collect(),
+            compound: c.compound.into_iter().filter(|d| !d.trim().is_empty()).collect(),
             ready: c.ready.filter(|r| !r.trim().is_empty()),
         })
         .collect();
@@ -639,6 +662,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 detail: String::new(),
                 environment: None,
                 depends_on: Vec::new(),
+                compound: Vec::new(),
                 ready: None,
             });
         }
@@ -666,6 +690,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 detail: "Docker Compose".into(),
                 environment: None,
                 depends_on: Vec::new(),
+                compound: Vec::new(),
                 ready: None,
             });
         }
@@ -682,6 +707,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
             detail: String::new(),
             environment: None,
             depends_on: Vec::new(),
+            compound: Vec::new(),
             ready: None,
         });
     }
@@ -796,6 +822,10 @@ fn quote_value(v: &str) -> String {
 
 /// The line typed into the terminal for a configuration.
 pub(super) fn command_line(c: &RunConfig, env: Option<&PyEnv>) -> String {
+    // A compound alone: nothing to type, its parts run in their own terminals.
+    if c.command.trim().is_empty() {
+        return String::new();
+    }
     if let (true, Some(Setup::Docker(t))) = (c.python, env.map(|e| &e.setup)) {
         return super::docker::command(t, &c.cwd, &c.env, &c.command);
     }
@@ -844,6 +874,7 @@ fn current_file_config(path: &Path) -> Option<RunConfig> {
         detail: "Current File".into(),
         environment: None,
         depends_on: Vec::new(),
+        compound: Vec::new(),
         ready: None,
     })
 }
@@ -1068,11 +1099,13 @@ impl App {
         self.run.envs.iter().find(|e| &e.name == n)
     }
 
-    /// The run tab, if it is still open and still ours: idle at its shell, or
-    /// running what ▶ typed there. A tab the user has since started something
-    /// else in (claude, vim…) is left alone: ▶ opens a new one, ■ doesn't touch it.
-    pub(super) fn run_tab_alive(&self) -> Option<TabId> {
-        let t = self.run.tab?;
+    /// `id`'s run tab, if it is still open and still ours: idle at its shell,
+    /// or running what ▶ typed there. A tab the user has since started
+    /// something else in (claude, vim…) is left alone: ▶ opens a new one, ■
+    /// doesn't touch it.
+    pub(super) fn run_tab_of(&self, id: &str) -> Option<TabId> {
+        let slot = self.run.slots.get(id)?;
+        let t = slot.tab;
         let tab = self.session.as_ref()?.tabs.iter().find(|x| x.id == t && !x.exited)?;
         if super::watch::agent_of(tab.process.as_deref(), &tab.title).is_some() {
             return None;
@@ -1080,21 +1113,30 @@ impl App {
         let running = self.shell_block(t).filter(|b| b.exit.is_none());
         match running {
             Some(b) => {
-                let (cmd, typed) = (b.command.trim(), self.run.typed.as_deref().unwrap_or("").trim());
+                let (cmd, typed) = (b.command.trim(), slot.typed.as_deref().unwrap_or("").trim());
                 (!cmd.is_empty() && !typed.is_empty() && (cmd == typed || typed.contains(cmd) || cmd.contains(typed))).then_some(t)
             }
             // Idle, or a program the shell integration didn't see start: ours
             // only if it is the shell itself.
             None => {
                 let shell = tab.process.as_deref().is_none_or(|p| icons::is_shell(p.trim_start_matches('-')));
-                (shell || self.run.typed.is_some()).then_some(t)
+                (shell || slot.typed.is_some()).then_some(t)
             }
         }
     }
 
-    /// Something is running in the run tab.
-    pub(super) fn run_running(&self) -> bool {
-        let Some(t) = self.run_tab_alive() else { return false };
+    /// The selected configuration's run tab (see `run_tab_of`).
+    pub(super) fn run_tab_alive(&self) -> Option<TabId> {
+        self.run_tab_of(self.run.config.as_deref()?)
+    }
+
+    /// `tab` is some configuration's run tab.
+    pub(super) fn is_run_tab(&self, tab: TabId) -> bool {
+        self.run.slots.values().any(|s| s.tab == tab)
+    }
+
+    /// Something runs in `tab` (a command the shell saw start, or a program).
+    fn tab_running(&self, t: TabId) -> bool {
         let block = self.shell_block(t).is_some_and(|b| b.exit.is_none());
         let proc_ = self
             .session
@@ -1103,6 +1145,11 @@ impl App {
             .and_then(|x| x.process.as_deref())
             .is_some_and(|p| !icons::is_shell(p.trim_start_matches('-')));
         block || proc_
+    }
+
+    /// Something is running in the selected configuration's run tab.
+    pub(super) fn run_running(&self) -> bool {
+        self.run_tab_alive().is_some_and(|t| self.tab_running(t))
     }
 
     /// ▶: run the selected configuration (stopping the previous run first).
@@ -1122,110 +1169,143 @@ impl App {
         self.run_line(&c, line, "Run");
     }
 
-    /// Run `c` as `line`: after its dependencies (rundeps), if it has any.
-    /// `what` names it in the toast ("Run", "Debug").
+    /// Run `c` as `line`: after its dependencies and with its compound's
+    /// parts (rundeps), if it has any. `what` names it in the toast ("Run", "Debug").
     pub(super) fn run_line(&mut self, c: &RunConfig, line: String, what: &str) {
         if !self.deps_start(c, &line, what) {
             self.run_line_now(c, line, what);
         }
     }
 
-    /// Type `line` in the run tab (stopping what runs there first), or in a
-    /// new tab if there is none.
+    /// Type `line` in `c`'s run tab (stopping what runs there first), or in a
+    /// new tab if it has none. An empty line (a compound) only opens the tab.
     pub(super) fn run_line_now(&mut self, c: &RunConfig, line: String, what: &str) {
-        // ▶ right after ■: keep the tab, it runs again.
-        self.run.closing = None;
         if self.terminal_hidden && !self.files.is_empty() {
             self.toggle_terminal();
         }
-        if let Some(tab) = self.run_tab_alive() {
+        let id = c.id.clone();
+        self.run.pending.retain(|p| p.config != id);
+        if let Some(tab) = self.run_tab_of(&id) {
+            // ▶ right after ■: keep the tab, it runs again.
+            self.run.closing.retain(|(t, _)| *t != tab);
             self.send(ClientMsg::SelectTab { tab });
             self.send(ClientMsg::ScrollToBottom { tab });
-            if self.run_running() {
+            self.send(ClientMsg::SetTabName { tab, name: Some(c.name.clone()) });
+            if line.is_empty() {
+            } else if self.tab_running(tab) {
                 self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
-                self.run.pending = Some(Pending { line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
+                let name = c.name.clone();
+                self.run.pending.push(Pending { config: id, name, line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
             } else {
                 self.send(ClientMsg::Input { tab, data: format!("{line}\r").into_bytes() });
-                self.run.typed = Some(line);
+                if let Some(s) = self.run.slots.get_mut(&id) {
+                    s.typed = Some(line);
+                }
             }
         } else {
             let known = self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
-            self.run.tab = None;
-            self.run.pending = Some(Pending { line, tab: None, known, at: Instant::now() + Duration::from_secs(10) });
+            self.run.slots.remove(&id);
+            let name = c.name.clone();
+            self.run.pending.push(Pending { config: id, name, line, tab: None, known, at: Instant::now() + Duration::from_secs(10) });
             self.send(ClientMsg::NewTab { cwd: Some(c.cwd.clone()) });
         }
         self.toast(format!("{what}: {}", c.name));
     }
 
-    /// ■: interrupt what runs in the run tab.
+    /// ■: interrupt what the selected configuration runs (its tab, and the
+    /// terminals of its dependencies and compound).
     pub(super) fn run_stop(&mut self) {
         let debugging = self.debug_active();
         if debugging {
             self.debug_disconnect(true);
         }
-        let deps = self.deps_stop();
-        match self.run_tab_alive() {
+        let id = self.run.config.clone().unwrap_or_default();
+        let deps = self.deps_stop(Some(&id));
+        self.run.pending.retain(|p| p.config != id);
+        match self.run_tab_of(&id) {
             Some(tab) => {
                 // Ctrl-C lets the program shut down cleanly (docker compose
                 // removes its container); the tab closes when it has exited.
                 self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
-                self.run.pending = None;
-                self.run.closing = Some((tab, Instant::now() + STOP_GRACE));
+                self.run.closing.retain(|(t, _)| *t != tab);
+                self.run.closing.push((tab, Instant::now() + STOP_GRACE));
             }
             None if debugging || deps => {}
             None => self.toast("nothing is running"),
         }
     }
 
-    /// A new tab showed up: if a run asked for it, it is the run tab.
+    /// A new tab showed up: if a run asked for one, it is that run's tab.
     pub(super) fn run_session_update(&mut self) {
         self.deps_session_update();
-        let Some(p) = &mut self.run.pending else { return };
-        if p.tab.is_some() {
-            return;
-        }
         let Some(s) = &self.session else { return };
-        if let Some(t) = s.tabs.iter().map(|t| t.id).find(|t| !p.known.contains(t)) {
-            p.tab = Some(t);
-            p.at = Instant::now() + NEW_TAB_DELAY;
-            self.run.tab = Some(t);
+        let mut claimed: Vec<TabId> = self.run.slots.values().map(|x| x.tab).collect();
+        claimed.extend(self.run.pending.iter().filter_map(|p| p.tab));
+        claimed.extend(self.deps.running.iter().map(|d| d.tab));
+        let mut named = Vec::new();
+        for p in self.run.pending.iter_mut().filter(|p| p.tab.is_none()) {
+            if let Some(t) = s.tabs.iter().map(|t| t.id).find(|t| !p.known.contains(t) && !claimed.contains(t)) {
+                claimed.push(t);
+                p.tab = Some(t);
+                p.at = Instant::now() + NEW_TAB_DELAY;
+                self.run.slots.insert(p.config.clone(), Slot { tab: t, typed: None });
+                named.push((t, p.name.clone()));
+            }
+        }
+        for (tab, name) in named {
+            self.send(ClientMsg::SetTabName { tab, name: Some(name) });
         }
     }
 
-    /// Type the waiting command when its time comes. Returns when to look again.
+    /// Type the waiting commands when their time comes. Returns when to look again.
     pub(super) fn run_tick(&mut self) -> Option<Instant> {
-        let closing = match (self.run_close_tick(), self.deps_tick()) {
+        let mut next = match (self.run_close_tick(), self.deps_tick()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let Some(p) = self.run.pending.as_ref() else { return closing };
-        if Instant::now() < p.at {
-            return Some(p.at);
+        let now = Instant::now();
+        let mut typed = false;
+        for p in std::mem::take(&mut self.run.pending) {
+            if now < p.at {
+                next = Some(next.map_or(p.at, |n| n.min(p.at)));
+                self.run.pending.push(p);
+                continue;
+            }
+            // Asked for a new tab that never showed up: give up.
+            let Some(tab) = p.tab else { continue };
+            if !p.line.is_empty() {
+                self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
+            }
+            if let Some(s) = self.run.slots.get_mut(&p.config) {
+                s.typed = (!p.line.is_empty()).then_some(p.line);
+            }
+            typed = true;
         }
-        let p = self.run.pending.take()?;
-        if let Some(tab) = p.tab {
-            self.send(ClientMsg::Input { tab, data: format!("{}\r", p.line).into_bytes() });
-            self.run.typed = Some(p.line);
+        if typed {
+            self.redraw();
         }
-        self.redraw();
-        None
+        next
     }
 
-    /// Close the stopped run tab once nothing runs in it any more.
+    /// Close the stopped run tabs once nothing runs in them any more.
     fn run_close_tick(&mut self) -> Option<Instant> {
-        let (tab, deadline) = self.run.closing?;
-        if self.run.tab != Some(tab) || self.run_tab_alive().is_none() {
-            self.run.closing = None;
-            return None;
+        let now = Instant::now();
+        let mut next = None;
+        for (tab, deadline) in std::mem::take(&mut self.run.closing) {
+            let open = self.session.as_ref().is_some_and(|s| s.tabs.iter().any(|t| t.id == tab && !t.exited));
+            if !open || !self.is_run_tab(tab) {
+                continue;
+            }
+            if self.tab_running(tab) && now < deadline {
+                self.run.closing.push((tab, deadline));
+                next = Some(now + Duration::from_millis(100));
+                continue;
+            }
+            self.run.slots.retain(|_, s| s.tab != tab);
+            self.send(ClientMsg::CloseTab { tab });
+            self.redraw();
         }
-        if self.run_running() && Instant::now() < deadline {
-            return Some(Instant::now() + Duration::from_millis(100));
-        }
-        self.run.closing = None;
-        self.run.tab = None;
-        self.send(ClientMsg::CloseTab { tab });
-        self.redraw();
-        None
+        next
     }
 
     /// Open the configuration / environment menu under the selector.
@@ -1394,7 +1474,8 @@ impl App {
         let hover_bg = with_alpha(fg, 0.07);
         let ic = self.icons(r);
         let icon_w = if ic.nerd() { cw * 1.5 } else { cw };
-        let running = self.run_running() || self.deps_starting() || !self.deps.running.is_empty();
+        let sel = self.run.config.clone().unwrap_or_default();
+        let running = self.run_running() || self.deps_active(&sel);
         let has = self.run_selected().is_some();
 
         // ■ stop (red while something runs).
