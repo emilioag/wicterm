@@ -53,7 +53,7 @@ pub enum LogHit {
     Next,
 }
 
-struct Fetcher {
+pub(super) struct Fetcher {
     stop: Arc<AtomicBool>,
 }
 
@@ -420,15 +420,17 @@ fn key_matches(k: &str, op: &Op, e: &Entry) -> bool {
 
 // ------------------------------------------------------------------ fetching
 
-fn spawn_fetcher(tab: TabId, since: u64, proxy: EventLoopProxy<UserEvent>) -> Fetcher {
+/// Ask the daemon for the tab's lines from `since` on, every `POLL`, and
+/// hand them to the GUI wrapped by `wrap` (the logs and tests views).
+pub(super) fn spawn_fetcher(tab: TabId, since: u64, proxy: EventLoopProxy<UserEvent>, wrap: fn(Batch) -> UserEvent) -> Fetcher {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     std::thread::Builder::new()
         .name("logs".into())
         .spawn(move || {
-            let send = |b: Batch| proxy.send_event(UserEvent::Logs(b)).is_ok();
+            let send = |b: Batch| proxy.send_event(wrap(b)).is_ok();
             let fail = |e: String| {
-                let _ = proxy.send_event(UserEvent::Logs(Batch { tab, first: 0, lines: Vec::new(), error: Some(e) }));
+                let _ = proxy.send_event(wrap(Batch { tab, first: 0, lines: Vec::new(), error: Some(e) }));
             };
             let mut conn = match client::connect_existing() {
                 Ok(c) => c,
@@ -458,7 +460,7 @@ fn spawn_fetcher(tab: TabId, since: u64, proxy: EventLoopProxy<UserEvent>) -> Fe
                         }
                         // An older daemon drops the connection on a request it does not know.
                         return fail(
-                            "The running daemon is older than the logs view. Restart it to use logs: `wicterm kill-server` (this closes the sessions).".into(),
+                            "The running daemon is older than this view. Restart it to use it: `wicterm kill-server` (this closes the sessions).".into(),
                         );
                     }
                 };
@@ -700,6 +702,9 @@ impl App {
             v.open = true;
             v.error = None;
             self.focus_editor = false;
+            if let Some(t) = self.tests.views.get_mut(&tab) {
+                t.open = false;
+            }
         }
         self.logs_tick();
         self.redraw();
@@ -715,7 +720,7 @@ impl App {
             let want = v.open && Some(*tab) == active && v.error.is_none();
             if want && v.fetcher.is_none() {
                 let since = if v.seen == 0 { 0 } else { v.next_seq() };
-                v.fetcher = Some(spawn_fetcher(*tab, since, proxy.clone()));
+                v.fetcher = Some(spawn_fetcher(*tab, since, proxy.clone(), UserEvent::Logs));
             } else if !want {
                 v.fetcher = None;
             }
@@ -1449,7 +1454,7 @@ impl LogView {
     }
 }
 
-fn fmt_count(n: usize) -> String {
+pub(super) fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -1461,7 +1466,7 @@ fn fmt_count(n: usize) -> String {
     out
 }
 
-fn one_line(s: &str, max: usize) -> String {
+pub(super) fn one_line(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (n, c) in s.chars().enumerate() {
         if n >= max {
@@ -1478,7 +1483,7 @@ fn one_line(s: &str, max: usize) -> String {
 }
 
 /// Break text into lines of at most `w` cells (at spaces when possible).
-fn wrap(s: &str, w: usize) -> Vec<String> {
+pub(super) fn wrap(s: &str, w: usize) -> Vec<String> {
     let w = w.max(4);
     let mut out = Vec::new();
     for para in s.split('\n') {

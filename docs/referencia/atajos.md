@@ -60,6 +60,8 @@ cada comando.
 | ++cmd+g++ / ++cmd+shift+g++ | coincidencia siguiente / anterior | `find_next` / `find_prev` |
 | ++cmd+shift+v++ | vista previa de Markdown (como en GitHub) | `toggle_markdown_preview` |
 | ++cmd+shift+l++ | vista de logs de la pestaña de terminal | `toggle_logs` |
+| ++cmd+shift+t++ | tests de la pestaña de terminal | `toggle_tests` |
+| ++ctrl+shift+r++ | ejecutar los tests (el del cursor en un archivo de tests) | `run_tests` |
 | ++f12++ o ++cmd++ + clic | ir a la definición | `goto_definition` |
 | ++ctrl+minus++ | volver | `go_back` |
 | ++shift+f12++, ++alt+f7++ o ++cmd+shift++ + clic | buscar usos | `find_usages` |

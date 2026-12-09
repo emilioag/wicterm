@@ -711,7 +711,7 @@ impl App {
         self.redraw();
     }
 
-    fn jump_to(&mut self, path: &Path, pos: LspPos, utf8: bool) {
+    pub(super) fn jump_to(&mut self, path: &Path, pos: LspPos, utf8: bool) {
         if let Some(ed) = self.files.get(self.active_file) {
             self.nav_back.push((ed.path.clone(), ed.cursor));
             if self.nav_back.len() > 100 {

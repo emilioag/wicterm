@@ -624,6 +624,8 @@ impl Config {
             ("cmd+alt+t", "toggle_terminal"),
             ("cmd+shift+v", "toggle_markdown_preview"),
             ("cmd+shift+l", "toggle_logs"),
+            ("cmd+shift+t", "toggle_tests"),
+            ("ctrl+shift+r", "run_tests"),
             ("cmd+shift+r", "run"),
             ("cmd+f2", "run_stop"),
             ("shift+f9", "debug"),

@@ -15,6 +15,8 @@ mod highlight;
 mod markdown;
 mod logparse;
 mod logs;
+mod testparse;
+mod testview;
 mod lsp;
 mod workspace;
 mod glyphs;
@@ -85,6 +87,8 @@ pub enum UserEvent {
     Subagents(subagents::Subs),
     /// Output lines for a logs view (logs.rs).
     Logs(logs::Batch),
+    /// Output lines for a tests view (testview.rs).
+    Tests(logs::Batch),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -210,6 +214,8 @@ enum Hit {
     MdScrollbar,
     /// Something in the logs view.
     Log(logs::LogHit),
+    /// Something in the tests view.
+    Test(testview::TestHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -384,6 +390,8 @@ struct App {
     subagents_dismissed: std::collections::HashSet<String>,
     /// Logs views of the tabs (⇧⌘L).
     logs: HashMap<TabId, logs::LogView>,
+    /// Tests views of the tabs (⇧⌘T) and the tests tab (⌃⇧R).
+    tests: testview::Tests,
     window: Option<Arc<Window>>,
     r: Option<Renderer>,
     writer: Option<BufWriter<UnixStream>>,
@@ -541,6 +549,7 @@ impl App {
             subagents: subagents::Subs::new(),
             subagents_dismissed: subagents::load_dismissed(),
             logs: HashMap::new(),
+            tests: testview::Tests::default(),
             window: None,
             r: None,
             writer: None,
@@ -964,6 +973,8 @@ impl App {
             "toggle_terminal" => self.toggle_terminal(),
             "toggle_markdown_preview" => self.toggle_md_preview(),
             "toggle_logs" => self.toggle_logs(),
+            "toggle_tests" => self.toggle_tests(),
+            "run_tests" => self.run_tests(),
             "run" => self.run_start(),
             "run_stop" => self.run_stop(),
             "run_menu" => self.run_menu(),
@@ -1687,6 +1698,7 @@ impl App {
             Hit::Git(h) => self.git_click(h, double),
             Hit::Pr(h) => self.pr_click(h),
             Hit::Log(h) => self.logs_click(h),
+            Hit::Test(h) => self.tests_click(h, double),
             Hit::Update => self.start_update(),
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
@@ -1927,6 +1939,7 @@ impl App {
     fn on_session_changed(&mut self) {
         self.project_update();
         self.logs_tick();
+        self.tests_tick();
         if let (Some(w), Some(s)) = (&self.window, &self.session) {
             let title = s
                 .tabs
@@ -2114,6 +2127,11 @@ impl App {
             self.row_ys.clear();
             return;
         }
+        if self.tests_visible() {
+            self.row_ys.clear();
+            self.draw_tests(r, l);
+            return;
+        }
         if self.logs_visible() {
             self.row_ys.clear();
             self.draw_logs(r, l);
@@ -2215,6 +2233,7 @@ impl App {
         self.row_ys = ys;
         self.frame = Some(f);
         self.draw_logs_pill(r, l);
+        self.draw_tests_pill(r, l);
     }
 
     /// Row y positions: every row after a finished command's last line is pushed
@@ -3527,6 +3546,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Debug(ev) => self.on_debug(ev),
             UserEvent::Message(m) => self.toast(m),
             UserEvent::Logs(b) => self.on_logs(b),
+            UserEvent::Tests(b) => self.on_tests(b),
             UserEvent::Subagents(s) => {
                 self.subagents = s;
                 if let Some(w) = &self.window {
@@ -3558,6 +3578,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.pr_tick(false);
             self.update_tick();
             self.logs_tick();
+            self.tests_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
                 self.redraw();
@@ -3585,6 +3606,9 @@ impl ApplicationHandler<UserEvent> for App {
             next = next.min(t);
         }
         if let Some(t) = self.watch_tick() {
+            next = next.min(t);
+        }
+        if let Some(t) = self.tests_timer() {
             next = next.min(t);
         }
         el.set_control_flow(ControlFlow::WaitUntil(next));
@@ -3668,6 +3692,9 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 } else if self.editor_focused() && !modal && self.editor_key(&event) {
+                    return;
+                }
+                if !modal && self.tests_key(&event) {
                     return;
                 }
                 if !modal && self.logs_key(&event) {
@@ -3797,6 +3824,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 // Hover in the logs view, and the "Logs" pill over a running command.
+                if self.tests_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
+                    self.redraw();
+                }
                 if self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1))
                     || self.active_tab().and_then(|t| self.blocks.get(&t)).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none())
                 {
@@ -4040,6 +4070,16 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if self.tests_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 0 {
+                        self.focus_editor = false;
+                        if let Some(h @ Hit::Test(_)) = self.sidebar_hit(x, y) {
+                            self.click_hit(h);
+                        }
+                        self.redraw();
+                    }
+                    return;
+                }
                 if self.logs_area().is_some_and(|a| a.contains(x, y)) {
                     if pressed && bcode == 0 {
                         self.focus_editor = false;
@@ -4151,6 +4191,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    return;
+                }
+                if self.tests_scroll(x, y, n) {
                     return;
                 }
                 if self.logs_scroll(x, y, n) {
