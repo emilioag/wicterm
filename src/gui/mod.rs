@@ -29,6 +29,7 @@ mod gotodef;
 mod usages;
 mod configcomplete;
 mod run;
+mod rundeps;
 mod docker;
 mod rundialog;
 mod filemenu;
@@ -522,6 +523,8 @@ struct App {
     /// Usages listed in the other sessions (each session keeps its own).
     usages_stash: HashMap<proto::SessionId, usages::Usages>,
     run: run::Run,
+    /// Dependencies of the run configurations, each in its own tab.
+    deps: rundeps::Deps,
     /// The current project's index (index.rs).
     index: Option<index::Handle>,
     run_dialog: Option<rundialog::Dialog>,
@@ -647,6 +650,7 @@ impl App {
             usages: usages::Usages::default(),
             usages_stash: HashMap::new(),
             run: run::Run::default(),
+            deps: rundeps::Deps::default(),
             index: None,
             run_dialog: None,
             debug: debug::Debug::default(),
@@ -683,6 +687,11 @@ impl App {
     fn toast(&mut self, s: impl Into<String>) {
         self.status = Some((s.into(), Instant::now()));
         self.redraw();
+    }
+
+    /// The tab's last shell command (not a REPL cell run inside one).
+    pub(super) fn shell_block(&self, tab: TabId) -> Option<&BlockInfo> {
+        self.blocks.get(&tab)?.iter().rev().find(|b| b.parent.is_none())
     }
 
     fn active_tab(&self) -> Option<TabId> {
@@ -1254,7 +1263,7 @@ impl App {
         if f.edit.is_none() {
             // No editor state: only guess when no command is running.
             let tab = self.active_tab()?;
-            let running = self.blocks.get(&tab).and_then(|b| b.last()).is_some_and(|b| b.duration_ms.is_none());
+            let running = self.shell_block(tab).is_some_and(|b| b.duration_ms.is_none());
             if running {
                 return None;
             }
@@ -1439,7 +1448,8 @@ impl App {
                 let Some(text) = ev.text.as_ref().filter(|t| t.chars().all(|c| !c.is_control())) else {
                     return false;
                 };
-                if alt && self.cfg.window.option_as_alt || self.editable_selection().is_none() {
+                let meta = alt && self.cfg.window.option_as_alt && !input::option_types_symbol(ev, m);
+                if meta || self.editable_selection().is_none() {
                     return false;
                 }
                 let text = text.to_string();
@@ -2354,8 +2364,11 @@ impl App {
             b
         };
 
-        // Left: traffic lights (AppKit), then the sidebar toggle.
-        let tog = button(r, (78.0 * s).round(), ic.sidebar(), Hit::Action("toggle_sidebar"), &mut hits);
+        // Left: traffic lights (AppKit), then the sidebar toggle. In full
+        // screen AppKit hides the lights: the toggle goes to the left edge.
+        let full = self.window.as_ref().is_some_and(|w| macwin::is_fullscreen(w));
+        let tog_x = if full { (10.0 * s).round() } else { (78.0 * s).round() };
+        let tog = button(r, tog_x, ic.sidebar(), Hit::Action("toggle_sidebar"), &mut hits);
         let mut x = tog.x + tog.w + gap * 2.0;
 
         // Right: settings, then a search field that opens the palette.
@@ -2577,7 +2590,17 @@ impl App {
             let icon_x = tx + cw * 1.8;
             let label_x = icon_x + cw * 2.2;
             let label_cells = ((tx + tw - label_x) / cw).floor().max(1.0) as usize;
-            for (i, tab) in g.tabs.iter().enumerate() {
+            // Child tabs (a run's dependencies) go right under their parent.
+            let ids: std::collections::HashSet<TabId> = g.tabs.iter().map(|t| t.id).collect();
+            let is_top = |t: &proto::TabInfo| t.parent.is_none_or(|p| !ids.contains(&p));
+            let mut ordered: Vec<(&proto::TabInfo, Option<bool>)> = Vec::new();
+            for t in g.tabs.iter().filter(|t| is_top(t)) {
+                ordered.push((t, None));
+                let kids: Vec<&proto::TabInfo> = g.tabs.iter().filter(|c| !is_top(c) && c.parent == Some(t.id)).collect();
+                let n = kids.len();
+                ordered.extend(kids.into_iter().enumerate().map(|(k, c)| (c, Some(k + 1 == n))));
+            }
+            for (i, (tab, child)) in ordered.into_iter().enumerate() {
                 if y + row_h > tabs_bottom + 0.5 {
                     let more = g.tabs.len() - i;
                     r.text(label_x, text_y(y), &format!("+{more} more"), muted, false, label_cells);
@@ -2598,6 +2621,15 @@ impl App {
                     r.rrect(rect.x, rect.y, rect.w, rect.h, radius, hover_bg);
                 }
                 let ty = text_y(y);
+                // A child: "├"/"└" where the icon goes, icon and label after it.
+                let (icon_x, label_x, label_cells) = match child {
+                    Some(last) => {
+                        r.text(icon_x, ty, if last { "└" } else { "├" }, with_alpha(muted, 0.6), false, 1);
+                        let lx = label_x + cw * 2.2;
+                        (label_x, lx, ((tx + tw - lx) / cw).floor().max(1.0) as usize)
+                    }
+                    None => (icon_x, label_x, label_cells),
+                };
                 let (glyph, gcolor) = ic.process(tab.process.as_deref());
                 let base = if active { sb_fg } else if current { mix(sb_fg, muted, 0.3) } else { mix(sb_fg, muted, 0.55) };
                 let mut icon_color = gcolor.map(parse_color).unwrap_or(if active { sb_fg } else { muted });
@@ -3255,7 +3287,10 @@ impl App {
         }
     }
 
-    /// Sidebar bottom panel: commands run in the active tab, newest first.
+    /// Sidebar bottom panel: the active tab's cells, newest first. Every
+    /// command the shell ran is a cell (number, start time, status,
+    /// duration); the cells a REPL ran inside one (IPython's `In [n]`) are
+    /// listed under it, indented.
     fn draw_history_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
         r.font(FontArea::Files);
         let th = &self.theme;
@@ -3264,13 +3299,10 @@ impl App {
         let x0 = sb.x + cw;
         let inner = ((sb.w - 2.0 * cw) / cw).floor().max(4.0) as usize;
         let (mx, my) = self.mouse;
-        let blocks: Vec<BlockInfo> = self
-            .active_tab()
-            .and_then(|t| self.blocks.get(&t))
-            .map(|v| v.iter().rev().cloned().collect())
-            .unwrap_or_default();
-        let used = r.text(x0, y, "HISTORY ", muted, true, inner);
-        let hint = format!("{} · ⌘R", blocks.len());
+        let all: Vec<BlockInfo> = self.active_tab().and_then(|t| self.blocks.get(&t)).cloned().unwrap_or_default();
+        let rows = cell_rows(&all);
+        let used = r.text(x0, y, "CELLS ", muted, true, inner);
+        let hint = format!("{} · ⌘R", rows.len());
         let hn = hint.chars().count();
         if used + hn < inner {
             r.text(x0 + (inner - hn) as f32 * cw, y, &hint, muted, false, hn);
@@ -3279,12 +3311,15 @@ impl App {
         let bottom = sb.h - ch * 0.5;
         self.files_rect = Rect { x: sb.x, y: top, w: sb.w, h: (bottom - top).max(0.0) };
         let visible = ((bottom - top) / ch).floor().max(0.0) as usize;
-        self.hist_scroll = self.hist_scroll.min(blocks.len().saturating_sub(visible));
-        if blocks.is_empty() {
-            let msg = if self.cfg.shell.integration { "(no commands yet)" } else { "(shell integration off)" };
+        self.hist_scroll = self.hist_scroll.min(rows.len().saturating_sub(visible));
+        if rows.is_empty() {
+            let msg = if self.cfg.shell.integration { "(no cells yet)" } else { "(shell integration off)" };
             r.text(x0, top, msg, muted, false, inner);
         }
-        for (i, b) in blocks.iter().skip(self.hist_scroll).take(visible).enumerate() {
+        // Width of the number column, so commands line up.
+        let num_w = rows.iter().map(|c| c.label.chars().count()).max().unwrap_or(0);
+        for (i, c) in rows.iter().skip(self.hist_scroll).take(visible).enumerate() {
+            let b = &all[c.index];
             let ry = top + i as f32 * ch;
             let rect = Rect { x: sb.x, y: ry, w: sb.w, h: ch };
             if rect.contains(mx, my) {
@@ -3296,11 +3331,33 @@ impl App {
                 (Some(_), Some(_)) => ("✗", self.theme.ansi[1]),
                 (Some(_), None) => ("·", muted),
             };
-            r.text(x0, ry, icon, color, true, 1);
+            let mut x = x0;
+            if c.nested {
+                r.text(x, ry, if c.last_child { "└" } else { "├" }, with_alpha(muted, 0.6), false, 1);
+                x += 2.0 * cw;
+            }
+            r.text(x, ry, icon, color, true, 1);
+            x += 2.0 * cw;
             let dur = b.duration_ms.map(fmt_duration).unwrap_or_else(|| "…".into());
             let dn = dur.chars().count();
-            let room = inner.saturating_sub(dn + 3);
-            r.text(x0 + 2.0 * cw, ry, &b.command, sb_fg, false, room);
+            let end_cells = inner.saturating_sub(dn + 1);
+            let mut col = ((x - x0) / cw).round() as usize;
+            // Start time: a nested cell's (seconds apart) only when there is room.
+            let time = logparse::fmt_time(b.started as i64);
+            let time = &time[..8];
+            if col + 9 + 8 < end_cells || (!c.nested && col + 9 + 4 < end_cells) {
+                r.text(x, ry, time, muted, false, 8);
+                x += 9.0 * cw;
+                col += 9;
+            }
+            if col + num_w + 2 < end_cells {
+                let label = format!("{:>w$}", c.label, w = num_w);
+                r.text(x, ry, &label, with_alpha(muted, 0.8), false, num_w);
+                x += (num_w + 1) as f32 * cw;
+                col += num_w + 1;
+            }
+            let room = end_cells.saturating_sub(col + 1);
+            r.text(x, ry, &cell_title(&b.command), sb_fg, false, room);
             r.text(x0 + (inner - dn) as f32 * cw, ry, &dur, muted, false, dn);
             self.hits.push((rect, Hit::Block(b.id)));
         }
@@ -3857,7 +3914,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 if self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1))
-                    || self.active_tab().and_then(|t| self.blocks.get(&t)).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none())
+                    || self.active_tab().and_then(|t| self.shell_block(t)).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none())
                 {
                     self.redraw();
                 }
@@ -4126,6 +4183,16 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                // The pills over the terminal ("≡ Logs", "✓ Tests") take the
+                // click before the text or the program under them.
+                if bcode == 0 && !self.selecting {
+                    if let Some(h @ Hit::Action("toggle_logs" | "toggle_tests")) = self.sidebar_hit(x, y) {
+                        if pressed {
+                            self.click_hit(h);
+                        }
+                        return;
+                    }
+                }
                 if !pressed && bcode == 0 && self.selecting {
                     self.selecting = false;
                     let single = self.term_click.is_some_and(|c| c.2 == 1);
@@ -4296,4 +4363,81 @@ fn menu_rows(r: &Renderer, l: &Layout, x: f32, y: f32, w: f32, items: &[(String,
             (rect, *a)
         })
         .collect()
+}
+
+/// One row of the cells panel.
+#[derive(Debug, PartialEq)]
+struct CellRow {
+    /// Index in the tab's blocks.
+    index: usize,
+    /// "[3]": the shell cell's number in the tab, or the REPL's own.
+    label: String,
+    nested: bool,
+    last_child: bool,
+}
+
+/// The cells panel's rows: shell commands newest first, each followed by the
+/// REPL cells run inside it, newest first.
+fn cell_rows(blocks: &[BlockInfo]) -> Vec<CellRow> {
+    let mut rows = Vec::new();
+    let tops: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].parent.is_none()).collect();
+    let known: std::collections::HashSet<BlockId> = blocks.iter().map(|b| b.id).collect();
+    for (n, &i) in tops.iter().enumerate().rev() {
+        rows.push(CellRow { index: i, label: format!("[{}]", n + 1), nested: false, last_child: false });
+        let kids: Vec<usize> = (i + 1..blocks.len()).filter(|&k| blocks[k].parent == Some(blocks[i].id)).collect();
+        for (j, &k) in kids.iter().enumerate().rev() {
+            let label = blocks[k].cell.map(|c| format!("[{c}]")).unwrap_or_default();
+            rows.push(CellRow { index: k, label, nested: true, last_child: j == 0 });
+        }
+    }
+    // Cells whose command has scrolled out of the kept blocks.
+    let orphans: Vec<usize> = (0..blocks.len())
+        .filter(|&k| blocks[k].parent.is_some_and(|p| !known.contains(&p)))
+        .collect();
+    for (j, &k) in orphans.iter().enumerate().rev() {
+        let label = blocks[k].cell.map(|c| format!("[{c}]")).unwrap_or_default();
+        rows.push(CellRow { index: k, label, nested: true, last_child: j == 0 });
+    }
+    rows
+}
+
+/// A cell's command on one line: its first line, and how many follow.
+fn cell_title(cmd: &str) -> String {
+    let mut lines = cmd.lines().map(str::trim_end).filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or("").to_string();
+    match lines.count() {
+        0 => first,
+        n => format!("{first}  ⏎{}", n + 1),
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    fn b(id: BlockId, cmd: &str, parent: Option<BlockId>, cell: Option<u32>) -> BlockInfo {
+        BlockInfo { id, command: cmd.into(), cwd: None, started: 0, duration_ms: None, exit: None, parent, source: None, cell }
+    }
+
+    #[test]
+    fn repl_cells_go_under_their_command() {
+        let blocks = vec![b(1, "ls", None, None), b(2, "ipython", None, None), b(3, "x = 1", Some(2), Some(1)), b(4, "x", Some(2), Some(2)), b(5, "git st", None, None)];
+        let rows: Vec<(usize, String, bool, bool)> = cell_rows(&blocks).into_iter().map(|r| (r.index, r.label, r.nested, r.last_child)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                (4, "[3]".into(), false, false),
+                (1, "[2]".into(), false, false),
+                (3, "[2]".into(), true, false),
+                (2, "[1]".into(), true, true),
+                (0, "[1]".into(), false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn multiline_cell_title() {
+        assert_eq!(cell_title("def f():\n    return 1\n\nf()"), "def f():  ⏎3");
+        assert_eq!(cell_title("ls -la"), "ls -la");
+    }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub type SessionId = u64;
 pub type TabId = u64;
@@ -23,6 +23,12 @@ pub struct BlockInfo {
     pub duration_ms: Option<u64>,
     /// None while running.
     pub exit: Option<i32>,
+    /// The block this one ran inside: a REPL cell's `ipython` command.
+    pub parent: Option<BlockId>,
+    /// The program that marked it, when not the shell ("ipython").
+    pub source: Option<String>,
+    /// The REPL's own cell number (IPython's `In [n]`).
+    pub cell: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,6 +66,8 @@ pub enum ClientMsg {
     CloseTab { tab: TabId },
     SelectTab { tab: TabId },
     MoveTab { tab: TabId, to: usize },
+    /// List `tab` under `parent` in the sidebar (None: top level again).
+    SetTabParent { tab: TabId, parent: Option<TabId> },
     Input { tab: TabId, data: Vec<u8> },
     /// Grid size in cells for every tab of the attached session.
     Resize { cols: u16, rows: u16, cell_w: u16, cell_h: u16 },
@@ -141,6 +149,8 @@ pub struct TabInfo {
     pub process: Option<String>,
     pub exited: bool,
     pub bell: bool,
+    /// The tab this one is listed under (a run's dependency).
+    pub parent: Option<TabId>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

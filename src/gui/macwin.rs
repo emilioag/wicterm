@@ -52,3 +52,24 @@ pub fn place_traffic_lights(window: &Window, bar_h: f64, x: f64) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn place_traffic_lights(_window: &Window, _bar_h: f64, _x: f64) {}
+
+/// The window is in native full screen (the green button / ⌃⌘F): AppKit
+/// hides the traffic lights there.
+#[cfg(target_os = "macos")]
+pub fn is_fullscreen(window: &Window) -> bool {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if objc2::MainThreadMarker::new().is_none() {
+        return window.fullscreen().is_some();
+    }
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return false };
+    let Some(view) = (unsafe { Retained::<NSView>::retain(h.ns_view.as_ptr().cast()) }) else { return false };
+    view.window().is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_fullscreen(window: &Window) -> bool {
+    window.fullscreen().is_some()
+}

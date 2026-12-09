@@ -84,10 +84,45 @@ cwd = "backend"              # relativo a la raíz del proyecto
 env = { DEBUG = "1" }
 python = true                # ejecutar dentro del entorno de Python elegido
 environment = "uv"           # opcional: entorno de esta configuración
+depends_on = ["DB"]          # opcional: configuraciones que arrancan antes
 ```
 
 Guardar una configuración en una carpeta que no es proyecto la convierte en
 uno.
+
+## Dependencias entre configuraciones
+
+Como en PyCharm, una configuración puede depender de otras: el API de la base
+de datos, el worker del API y de Redis… Al darle ▶ arrancan antes sus
+dependencias (y las de estas), cada una en su propia terminal, que aparece en
+el sidebar **debajo de la pestaña del run**, como los subagentes:
+
+```toml
+[[run]]
+name = "DB"
+command = "docker compose up db"
+python = false
+ready = "port:5432"          # el siguiente espera a que el puerto acepte conexiones
+
+[[run]]
+name = "API"
+command = "uvicorn app.main:app --reload"
+depends_on = ["DB"]
+```
+
+- Arrancan en orden: primero lo que no depende de nada. Por defecto, cada una
+  sin esperar a la anterior. Con `ready = "port:5432"`, la siguiente espera a
+  que ese puerto de localhost acepte conexiones (como mucho 2 minutos);
+  con `ready = "5s"`, a que pasen 5 segundos.
+- **▶ otra vez** (rerun) reinicia solo la configuración: las dependencias que
+  siguen corriendo se quedan como están; las que han terminado se arrancan de
+  nuevo.
+- **■** las para todas (Ctrl-C) y cierra sus terminales cuando han terminado,
+  igual que la del run. Cerrar la pestaña del run también las para.
+- Una dependencia puede ser cualquier configuración por su nombre, también una
+  detectada. En el diálogo son los campos *Depends on* (nombres separados por
+  comas) y *Ready when*; un nombre que no existe o un ciclo (A → B → A) se
+  avisa al guardar.
 
 ## Docker
 

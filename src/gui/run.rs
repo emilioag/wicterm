@@ -69,6 +69,13 @@ pub struct RunConfig {
     pub detail: String,
     /// Python environment of this configuration (None = the project's).
     pub environment: Option<String>,
+    /// Configurations (by name) started first, each in a terminal listed
+    /// under this run's, and left running on rerun; ■ stops them all.
+    pub depends_on: Vec<String>,
+    /// When this configuration, run as a dependency, is ready for the next
+    /// one to start: "port:5432" (accepts connections on localhost), "5s"
+    /// (after that long). None: straight away.
+    pub ready: Option<String>,
 }
 
 /// How an environment is entered before the command.
@@ -193,6 +200,9 @@ struct TomlConfig {
     env: std::collections::BTreeMap<String, String>,
     python: Option<bool>,
     environment: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    ready: Option<String>,
 }
 
 /// Selections per project, remembered between runs (runtime dir / run.json).
@@ -320,6 +330,8 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                     python: true,
                     detail: "Django".into(),
                     environment: None,
+                    depends_on: Vec::new(),
+                    ready: None,
                 });
             }
             PyKind::Apps(apps) => {
@@ -341,6 +353,8 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                         python: true,
                         detail: format!("{label} · {target}"),
                         environment: None,
+                        depends_on: Vec::new(),
+                        ready: None,
                     });
                 }
             }
@@ -359,6 +373,8 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
             kind: Kind::Python,
             python: true,
             environment: None,
+            depends_on: Vec::new(),
+            ready: None,
         });
     }
     configs
@@ -521,6 +537,8 @@ fn package_scripts(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
             python: false,
             detail: format!("{runner} script"),
             environment: None,
+            depends_on: Vec::new(),
+            ready: None,
         });
     }
 }
@@ -541,6 +559,8 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
             environment: c.environment.filter(|e| !e.is_empty()),
             name: c.name,
             command: c.command,
+            depends_on: c.depends_on.into_iter().filter(|d| !d.trim().is_empty()).collect(),
+            ready: c.ready.filter(|r| !r.trim().is_empty()),
         })
         .collect();
     (t.environment, configs)
@@ -587,6 +607,8 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 python: false,
                 detail: String::new(),
                 environment: None,
+                depends_on: Vec::new(),
+                ready: None,
             });
         }
     }
@@ -612,6 +634,8 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 python: false,
                 detail: "Docker Compose".into(),
                 environment: None,
+                depends_on: Vec::new(),
+                ready: None,
             });
         }
     }
@@ -626,6 +650,8 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
             python: false,
             detail: String::new(),
             environment: None,
+            depends_on: Vec::new(),
+            ready: None,
         });
     }
 
@@ -786,6 +812,8 @@ fn current_file_config(path: &Path) -> Option<RunConfig> {
         python,
         detail: "Current File".into(),
         environment: None,
+        depends_on: Vec::new(),
+        ready: None,
     })
 }
 
@@ -995,13 +1023,13 @@ impl App {
     /// The run tab, if it is still open and still ours: idle at its shell, or
     /// running what ▶ typed there. A tab the user has since started something
     /// else in (claude, vim…) is left alone: ▶ opens a new one, ■ doesn't touch it.
-    fn run_tab_alive(&self) -> Option<TabId> {
+    pub(super) fn run_tab_alive(&self) -> Option<TabId> {
         let t = self.run.tab?;
         let tab = self.session.as_ref()?.tabs.iter().find(|x| x.id == t && !x.exited)?;
         if super::watch::agent_of(tab.process.as_deref(), &tab.title).is_some() {
             return None;
         }
-        let running = self.blocks.get(&t).and_then(|b| b.last()).filter(|b| b.exit.is_none());
+        let running = self.shell_block(t).filter(|b| b.exit.is_none());
         match running {
             Some(b) => {
                 let (cmd, typed) = (b.command.trim(), self.run.typed.as_deref().unwrap_or("").trim());
@@ -1019,7 +1047,7 @@ impl App {
     /// Something is running in the run tab.
     pub(super) fn run_running(&self) -> bool {
         let Some(t) = self.run_tab_alive() else { return false };
-        let block = self.blocks.get(&t).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none());
+        let block = self.shell_block(t).is_some_and(|b| b.exit.is_none());
         let proc_ = self
             .session
             .as_ref()
@@ -1046,9 +1074,17 @@ impl App {
         self.run_line(&c, line, "Run");
     }
 
-    /// Type `line` in the run tab (stopping what runs there first), or in a
-    /// new tab if there is none. `what` names it in the toast ("Run", "Debug").
+    /// Run `c` as `line`: after its dependencies (rundeps), if it has any.
+    /// `what` names it in the toast ("Run", "Debug").
     pub(super) fn run_line(&mut self, c: &RunConfig, line: String, what: &str) {
+        if !self.deps_start(c, &line, what) {
+            self.run_line_now(c, line, what);
+        }
+    }
+
+    /// Type `line` in the run tab (stopping what runs there first), or in a
+    /// new tab if there is none.
+    pub(super) fn run_line_now(&mut self, c: &RunConfig, line: String, what: &str) {
         // ▶ right after ■: keep the tab, it runs again.
         self.run.closing = None;
         if self.terminal_hidden && !self.files.is_empty() {
@@ -1079,6 +1115,7 @@ impl App {
         if debugging {
             self.debug_disconnect(true);
         }
+        let deps = self.deps_stop();
         match self.run_tab_alive() {
             Some(tab) => {
                 // Ctrl-C lets the program shut down cleanly (docker compose
@@ -1087,13 +1124,14 @@ impl App {
                 self.run.pending = None;
                 self.run.closing = Some((tab, Instant::now() + STOP_GRACE));
             }
-            None if debugging => {}
+            None if debugging || deps => {}
             None => self.toast("nothing is running"),
         }
     }
 
     /// A new tab showed up: if a run asked for it, it is the run tab.
     pub(super) fn run_session_update(&mut self) {
+        self.deps_session_update();
         let Some(p) = &mut self.run.pending else { return };
         if p.tab.is_some() {
             return;
@@ -1108,7 +1146,10 @@ impl App {
 
     /// Type the waiting command when its time comes. Returns when to look again.
     pub(super) fn run_tick(&mut self) -> Option<Instant> {
-        let closing = self.run_close_tick();
+        let closing = match (self.run_close_tick(), self.deps_tick()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let Some(p) = self.run.pending.as_ref() else { return closing };
         if Instant::now() < p.at {
             return Some(p.at);
@@ -1303,7 +1344,7 @@ impl App {
         let hover_bg = with_alpha(fg, 0.07);
         let ic = self.icons(r);
         let icon_w = if ic.nerd() { cw * 1.5 } else { cw };
-        let running = self.run_running();
+        let running = self.run_running() || self.deps_starting() || !self.deps.running.is_empty();
         let has = self.run_selected().is_some();
 
         // ■ stop (red while something runs).

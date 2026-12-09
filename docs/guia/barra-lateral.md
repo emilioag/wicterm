@@ -31,7 +31,7 @@ El engranaje de la derecha abre la configuración.
 | Outline | ++cmd+alt+o++ | símbolos del archivo abierto ([Editor](editor.md#outline)) |
 | Usages | — | usos del último símbolo buscado ([Editor](editor.md#buscar-usos)) |
 | Debug | ++cmd+alt+d++ | depurador ([Depurador](depurador.md)) |
-| History | ++cmd+y++ | comandos de la pestaña ([Terminal](terminal.md#historico-de-comandos)) |
+| Cells | ++cmd+y++ | celdas de la pestaña: comandos con su hora, y las celdas de IPython ([Terminal](terminal.md#historico-de-comandos)) |
 | Git | ++cmd+alt+g++ | cambios y log ([Git](git.md)) |
 | Review | ++cmd+alt+r++ | revisión de PR ([Git](git.md#revision-de-pr)) |
 

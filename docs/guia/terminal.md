@@ -37,9 +37,18 @@ Con la *shell integration* (zsh, bash y fish; se inyecta automáticamente,
 
 ## Histórico de comandos
 
-- El panel **HISTORY** del sidebar (++cmd+y++) lista los comandos de la pestaña
-  con su estado y duración. Un clic salta al bloque; doble clic lo reescribe
-  en el prompt.
+- El panel **CELLS** del sidebar (++cmd+y++) lista las celdas de la pestaña, de
+  la más nueva a la más vieja: cada comando que lanzas es una celda, con su
+  número (`[3]`), la hora a la que empezó, su estado y su duración. Un clic
+  salta a la celda en el terminal; doble clic la reescribe en el prompt.
+- **IPython**: las celdas de un `ipython` (`In [n]`) aparecen debajo del
+  comando que lo lanzó, con el mismo número que en IPython. Wicterm mantiene
+  para ello `~/.ipython/profile_default/startup/99-wicterm.py` (o el de
+  `$IPYTHONDIR`), que fuera de wicterm y en los kernels de Jupyter no hace
+  nada. Se instala solo si ya has usado IPython alguna vez (existe
+  `~/.ipython`); `[shell] ipython = false` lo desactiva. Funciona con cualquier
+  forma de lanzarlo: `ipython`, `uv run ipython`, `python -m IPython`,
+  `manage.py shell`…
 - ++cmd+r++ abre un buscador **global**, persistente en disco (`history.jsonl`)
   y compartido por todas las sesiones, con cwd, sesión, duración y código de
   salida. Enter inserta el comando.
@@ -73,6 +82,8 @@ como en el shell.
   un atlas; emoji a color y fallback automático a Nerd Fonts.
 - Selección con ratón, copiar/pegar con *bracketed paste*, reporte de ratón SGR
   para vim/htop, IME (acentos y teclas muertas), ++option++ como Alt
-  (`[window] option_as_alt`), scrollback, campana visual.
+  (`[window] option_as_alt`; los símbolos que ++option++ escribe en tu teclado,
+  como la `@` de ++option+2++ en español o `# [ ] { } \ | ~`, se escriben
+  igualmente), scrollback, campana visual.
 - ++cmd+k++ limpia el scrollback; ++shift+page-up++ / ++shift+page-down++ lo
   desplazan.

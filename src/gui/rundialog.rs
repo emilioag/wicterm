@@ -11,7 +11,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 /// Text fields of a configuration, in Tab order.
-const FIELDS: [&str; 4] = ["Name", "Command", "Working directory", "Environment variables"];
+const FIELDS: [&str; 6] = ["Name", "Command", "Working directory", "Environment variables", "Depends on", "Ready when"];
 /// Text fields of a Docker environment, in Tab order.
 const DFIELDS: [&str; 5] = ["Name", "File", "Services", "Container folder", "Build context"];
 const DHINTS: [&str; 5] = [
@@ -44,7 +44,7 @@ pub enum DlgHit {
 }
 
 pub struct Entry {
-    fields: [TextField; 4],
+    fields: [TextField; 6],
     /// Run inside a Python environment.
     python: bool,
     /// That environment (None = the project's).
@@ -169,6 +169,10 @@ struct OutConfig {
     python: Option<bool>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     env: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: Option<String>,
 }
 
 /// "A=1; B=two words" → pairs (also accepts newlines or spaces between simple pairs).
@@ -200,6 +204,8 @@ fn entry_from(root: &Path, c: &RunConfig) -> Entry {
             TextField::new(&c.command),
             TextField::new(&rel_dir(root, &c.cwd)),
             TextField::new(&format_env(&c.env)),
+            TextField::new(&c.depends_on.join(", ")),
+            TextField::new(c.ready.as_deref().unwrap_or("")),
         ],
         python: c.python,
         environment: c.environment.clone(),
@@ -417,6 +423,8 @@ impl App {
                         TextField::new(""),
                         TextField::new(""),
                         TextField::new(""),
+                        TextField::new(""),
+                        TextField::new(""),
                     ],
                     python: true,
                     environment: None,
@@ -510,6 +518,13 @@ impl App {
                     return false;
                 }
             };
+            let ready = e.text(5);
+            if !ready.is_empty() && super::rundeps::parse_ready(&ready).is_none() {
+                d.sel = Some(i);
+                d.focus = Some(5);
+                d.error = Some(format!("“{ready}”: write port:5432 or a time like 5s"));
+                return false;
+            }
             let cwd = e.text(2);
             out.push(OutConfig {
                 name,
@@ -518,7 +533,23 @@ impl App {
                 environment: e.environment.clone().filter(|_| e.python),
                 python: (!e.python).then_some(false),
                 env: env.into_iter().collect(),
+                depends_on: e.text(4).split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                ready: (!ready.is_empty()).then_some(ready),
             });
+        }
+        // Dependencies name configurations: these or detected ones, and not in a cycle.
+        let configs: Vec<(String, Vec<String>)> = out
+            .iter()
+            .map(|c| (c.name.clone(), c.depends_on.clone()))
+            .chain(d.templates.iter().map(|t| (t.name.clone(), Vec::new())))
+            .collect();
+        for (i, c) in out.iter().enumerate() {
+            if let Err(msg) = super::rundeps::dependency_order(&c.name, &configs) {
+                d.sel = Some(i);
+                d.focus = Some(4);
+                d.error = Some(msg);
+                return false;
+            }
         }
         let mut docker = Vec::new();
         for (i, e) in d.docker.iter().enumerate() {
@@ -597,7 +628,7 @@ impl App {
         hits.push((Rect { x: 0.0, y: 0.0, w: win_w, h: win_h }, Hit::RunDlg(DlgHit::Inside)));
         let w = (cw * 104.0).min(win_w - 4.0 * cw).max(cw * 60.0);
         let row = (ch * 1.9).round();
-        let h = (row * 13.0).min(win_h - l.top - 2.0 * ch).max(row * 9.0);
+        let h = (row * 15.5).min(win_h - l.top - 2.0 * ch).max(row * 9.0);
         let x = ((win_w - w) / 2.0).round();
         let y = (l.top + (win_h - l.top - h) / 3.0).round().max(l.top + ch);
         let radius = (10.0 * s).round();
@@ -711,7 +742,14 @@ impl App {
         let field_h = (ch * 1.55).round();
         let mut fy = top + row * 0.5;
         if let Some(e) = d.sel.and_then(|i| d.entries.get(i)) {
-            let hints = ["", "e.g. uvicorn app.main:app --reload", "relative to the project (empty = root)", "KEY=value; OTHER=value"];
+            let hints = [
+                "",
+                "e.g. uvicorn app.main:app --reload",
+                "relative to the project (empty = root)",
+                "KEY=value; OTHER=value",
+                "configurations started first: DB, Redis",
+                "as a dependency: port:5432 or 5s (empty = at once)",
+            ];
             for (k, label) in FIELDS.iter().enumerate() {
                 let ty = fy + (field_h - ch) / 2.0;
                 r.text(fx, ty, label, muted, false, 22);
@@ -883,6 +921,8 @@ impl App {
             python: e.python,
             detail: String::new(),
             environment: e.environment.clone(),
+            depends_on: Vec::new(),
+            ready: None,
         };
         let env = c
             .environment
@@ -920,6 +960,8 @@ mod tests {
                 environment: Some("uv".into()),
                 python: None,
                 env: [("PORT".to_string(), "8000".to_string())].into_iter().collect(),
+                depends_on: vec!["DB".into()],
+                ready: Some("port:8000".into()),
             }],
         };
         let path = root.join(".wicterm/run.toml");
@@ -936,6 +978,7 @@ mod tests {
         assert_eq!((c.name.as_str(), c.cwd.clone(), c.environment.as_deref()), ("api", root.join("backend"), Some("uv")));
         assert_eq!(c.env, vec![("PORT".to_string(), "8000".to_string())]);
         assert!(c.python);
+        assert_eq!((c.depends_on.clone(), c.ready.as_deref()), (vec!["DB".to_string()], Some("port:8000")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

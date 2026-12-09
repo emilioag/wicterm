@@ -27,6 +27,8 @@ line_height = 1.25
 width = 1200
 height = 760
 padding = 6.0
+# Option as Alt/Meta (ESC + key, for ⌥B/⌥F in the shell). Symbols Option
+# types on your layout (⌥2 = @ in Spanish, # [ ] { } \ | ~) are still typed.
 option_as_alt = true
 # Dock icon: "<mountain>-<style>". Mountains: mulhacen, teide, aneto, cervino.
 # Styles: alba (dawn colours), noche (night, green terminal ridge), minimo
@@ -39,7 +41,7 @@ visible = true
 position = "left"      # "left" | "right"
 width = 30             # in cells; drag the sidebar edge to resize (double-click it: back to this)
 show_files = true      # bottom panel below the tabs
-panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its commands) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results) | "debug" (debugger)
+panel = "files"        # "files" (tree of the active tab's cwd) | "history" (its cells: commands, and IPython cells inside them) | "git" | "review" (PR review) | "outline" (symbols of the open file) | "usages" (find usages results) | "debug" (debugger)
 # Panel buttons and their order; leave one out to hide its button.
 panels = ["files", "outline", "usages", "debug", "history", "git", "review"]
 show_hidden = false
@@ -53,6 +55,10 @@ args = ["-l"]
 # env = { EDITOR = "nvim" }
 # Command blocks and history need shell integration (zsh, bash, fish).
 integration = true
+# IPython cells (In [n]) listed under their `ipython` command in the cells
+# panel: wicterm keeps ~/.ipython/profile_default/startup/99-wicterm.py
+# (it does nothing outside wicterm). false = stop updating it (delete it too).
+ipython = true
 
 [terminal]
 scrollback = 10000

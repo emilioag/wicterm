@@ -63,6 +63,29 @@ pub fn chord(ev: &KeyEvent, mods: ModifiersState) -> Option<String> {
     Some(s)
 }
 
+/// Option typed a symbol of the keyboard layout (`@` is ⌥2 in Spanish,
+/// ⌥L in German; `#`, `[`, `{`, `\`, `|`, `~` likewise): it is text, not
+/// Meta. An ASCII character other than the key's own one is that; what ⌥
+/// gives on a US layout (∫, ƒ, ™…) isn't, so ⌥B / ⌥F stay Meta there.
+pub fn option_symbol(text: Option<&str>, base: Option<&str>) -> bool {
+    let Some(t) = text else { return false };
+    let mut cs = t.chars();
+    let (Some(c), None) = (cs.next(), cs.next()) else { return false };
+    c.is_ascii_graphic() && base.is_none_or(|b| !b.eq_ignore_ascii_case(t))
+}
+
+/// `option_symbol` for a key event.
+pub fn option_types_symbol(ev: &KeyEvent, mods: ModifiersState) -> bool {
+    if !mods.alt_key() || mods.control_key() || mods.super_key() {
+        return false;
+    }
+    let base = match ev.key_without_modifiers() {
+        Key::Character(s) => Some(s.to_string()),
+        _ => None,
+    };
+    option_symbol(ev.text.as_deref(), base.as_deref())
+}
+
 fn modifier_param(mods: ModifiersState) -> u8 {
     1 + mods.shift_key() as u8 + 2 * mods.alt_key() as u8 + 4 * mods.control_key() as u8
 }
@@ -130,7 +153,7 @@ pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, modes: KeyModes, option_as
             Some(format!("\x1b[{n}~").into_bytes())
         }
     };
-    let alt = option_as_alt && mods.alt_key();
+    let alt = option_as_alt && mods.alt_key() && !option_types_symbol(ev, mods);
 
     if let Key::Named(named) = &ev.logical_key {
         let r = match named {
@@ -226,6 +249,20 @@ pub fn key_bytes(ev: &KeyEvent, mods: ModifiersState, modes: KeyModes, option_as
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_symbols_are_text() {
+        // Spanish ⌥2 = @, ⌥º = \\, German ⌥L = @, ⌥5 = [.
+        assert!(option_symbol(Some("@"), Some("2")));
+        assert!(option_symbol(Some("\\"), Some("º")));
+        assert!(option_symbol(Some("@"), Some("l")));
+        assert!(option_symbol(Some("["), Some("5")));
+        // US layout: ⌥B = ∫, ⌥F = ƒ stay Meta; so does a key giving itself.
+        assert!(!option_symbol(Some("∫"), Some("b")));
+        assert!(!option_symbol(Some("ƒ"), Some("f")));
+        assert!(!option_symbol(Some("b"), Some("b")));
+        assert!(!option_symbol(None, Some("n")));
+    }
 
     #[test]
     fn shift_enter() {

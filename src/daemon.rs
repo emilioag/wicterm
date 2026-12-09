@@ -41,7 +41,7 @@ enum PaneEvent {
     ResetTitle,
     Bell,
     PtyWrite(String),
-    BlockStart { id: BlockId, command: String },
+    BlockStart { id: BlockId, command: String, parent: Option<BlockId>, source: Option<String>, cell: Option<u32> },
     BlockEnd { id: BlockId, exit: Option<i32> },
     Exit,
 }
@@ -151,6 +151,9 @@ struct Tab {
     edit: wpty::EditState,
     /// Output lines for the logs view.
     logs: crate::logbuf::Shared,
+    /// The tab it belongs to (a run configuration's dependency, listed under
+    /// the run that started it).
+    parent: Option<TabId>,
 }
 
 impl Drop for Tab {
@@ -174,6 +177,7 @@ impl Tab {
             process: self.process.clone(),
             exited: false,
             bell: self.bell,
+            parent: self.parent,
         }
     }
 }
@@ -416,11 +420,15 @@ fn handle_pane(st: &mut State, tab: TabId, ev: PaneEvent) {
             }
         }
         PaneEvent::PtyWrite(s) => st.sessions[si].tabs[ti].write(s.as_bytes()),
-        PaneEvent::BlockStart { id, command } => {
+        PaneEvent::BlockStart { id, command, parent, source, cell } => {
             let t = &mut st.sessions[si].tabs[ti];
-            // The shell's own cwd is exact at preexec time.
-            let cwd = proc_cwd(t.pid).or_else(|| t.cwd.clone());
-            t.blocks.push(BlockInfo { id, command, cwd, started: now_ms(), duration_ms: None, exit: None });
+            // The shell's own cwd is exact at preexec time (a REPL cell runs
+            // where its REPL was started).
+            let cwd = match parent.and_then(|p| t.blocks.iter().rev().find(|b| b.id == p)) {
+                Some(p) => p.cwd.clone(),
+                None => proc_cwd(t.pid).or_else(|| t.cwd.clone()),
+            };
+            t.blocks.push(BlockInfo { id, command, cwd, started: now_ms(), duration_ms: None, exit: None, parent, source, cell });
             if t.blocks.len() > 1000 {
                 t.blocks.remove(0);
             }
@@ -432,6 +440,12 @@ fn handle_pane(st: &mut State, tab: TabId, ev: PaneEvent) {
             if let Some(b) = t.blocks.iter_mut().rev().find(|b| b.id == id) {
                 b.exit = exit;
                 b.duration_ms = Some(now_ms().saturating_sub(b.started));
+                // The shell history (⌘R reruns in the shell) keeps shell
+                // commands only, not REPL cells.
+                if b.parent.is_some() {
+                    broadcast_blocks(st, si, ti);
+                    return;
+                }
                 let entry = HistoryEntry {
                     ts: b.started,
                     session,
@@ -452,6 +466,9 @@ fn remove_tab(st: &mut State, si: usize, ti: usize) {
     let s = &mut st.sessions[si];
     let tab = s.tabs.remove(ti);
     let sid = s.id;
+    for t in s.tabs.iter_mut().filter(|t| t.parent == Some(tab.id)) {
+        t.parent = None;
+    }
     if s.active == Some(tab.id) {
         let idx = ti.min(s.tabs.len().saturating_sub(1));
         s.active = s.tabs.get(idx).map(|t| t.id);
@@ -591,6 +608,18 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                 s.tabs[ti].bell = false;
                 let sid = s.id;
                 broadcast_session(st, sid);
+            }
+        }
+        ClientMsg::SetTabParent { tab, parent } => {
+            if let Some((si, ti)) = find_tab(st, tab) {
+                let s = &mut st.sessions[si];
+                // Only a tab of the same session, and one level deep.
+                let ok = parent.is_none_or(|p| p != tab && s.tabs.iter().any(|t| t.id == p && t.parent.is_none()));
+                if ok && s.tabs[ti].parent != parent {
+                    s.tabs[ti].parent = parent;
+                    let sid = s.id;
+                    broadcast_session(st, sid);
+                }
             }
         }
         ClientMsg::MoveTab { tab, to } => {
@@ -844,6 +873,9 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
     let mut args = cfg.shell.args.clone();
     if cfg.shell.integration {
         inject_integration(&program, &mut args, &mut env);
+        if cfg.shell.ipython {
+            install_ipython(&env);
+        }
     }
     let cwd = cwd.filter(|p| p.is_dir()).or_else(dirs::home_dir);
     let opts = tty::Options {
@@ -888,7 +920,9 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         move |ev| {
             let ev = match ev {
                 ReaderEvent::Wakeup => PaneEvent::Wakeup,
-                ReaderEvent::BlockStart { id, command } => PaneEvent::BlockStart { id, command },
+                ReaderEvent::BlockStart { id, command, parent, source, cell } => {
+                    PaneEvent::BlockStart { id, command, parent, source, cell }
+                }
                 ReaderEvent::BlockEnd { id, exit } => PaneEvent::BlockEnd { id, exit },
                 ReaderEvent::Exit => PaneEvent::Exit,
             };
@@ -918,6 +952,7 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         bell: false,
         edit,
         logs,
+        parent: None,
     })
 }
 
@@ -1356,6 +1391,29 @@ const ZSHENV: &str = include_str!("shell/zshenv");
 const ZSH: &str = include_str!("shell/wicterm.zsh");
 const BASH: &str = include_str!("shell/wicterm.bash");
 const FISH: &str = include_str!("shell/fish/wicterm.fish");
+const IPYTHON: &str = include_str!("shell/wicterm_ipython.py");
+
+/// Keep IPython's startup file for cells up to date, in the IPython folder
+/// of the shell about to start (`$IPYTHONDIR`, else ~/.ipython). Only where
+/// IPython has run before (its folder exists): nothing is created for people
+/// who don't use it.
+fn install_ipython(env: &HashMap<String, String>) {
+    let base = env
+        .get("IPYTHONDIR")
+        .cloned()
+        .or_else(|| std::env::var("IPYTHONDIR").ok())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ipython")));
+    let Some(base) = base.filter(|b| b.is_dir()) else { return };
+    let path = base.join("profile_default/startup/99-wicterm.py");
+    if std::fs::read_to_string(&path).is_ok_and(|s| s == IPYTHON) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    if let Err(e) = std::fs::write(&path, IPYTHON) {
+        log::warn!("ipython cells: {}: {e}", path.display());
+    }
+}
 
 /// Write the integration scripts under the runtime dir (once per daemon).
 fn shell_dir() -> &'static PathBuf {

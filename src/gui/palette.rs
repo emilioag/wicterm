@@ -69,7 +69,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Go: Go Back", "go_back"),
     ("View: Toggle Sidebar", "toggle_sidebar"),
     ("View: Show Files", "toggle_files"),
-    ("View: Show Command History", "toggle_history"),
+    ("View: Show Cells (Command History)", "toggle_history"),
     ("View: Show Git", "toggle_git"),
     ("View: Show PR Review", "toggle_review"),
     ("View: Show Outline", "toggle_outline"),

@@ -1367,7 +1367,7 @@ impl App {
         let Some(v) = self.tests.views.get(&tab) else { return false };
         match v.run() {
             Some(r) => !self.run_finished(tab, r),
-            None => self.blocks.get(&tab).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none()),
+            None => self.shell_block(tab).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none()),
         }
     }
 
@@ -1407,7 +1407,7 @@ impl App {
 
     /// Type `line` in `tab`, after Ctrl-C if something runs there.
     fn tests_type_in(&mut self, tab: TabId, line: String) {
-        let busy = self.blocks.get(&tab).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none());
+        let busy = self.shell_block(tab).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none());
         if busy {
             self.send(ClientMsg::Input { tab, data: b"\x03".to_vec() });
             self.tests.pending = Some(Pending { line, tab: Some(tab), known: Vec::new(), at: Instant::now() + RERUN_DELAY });
@@ -1474,6 +1474,8 @@ impl App {
             python,
             detail: "Tests".into(),
             environment: None,
+            depends_on: Vec::new(),
+            ready: None,
         };
         let editor_focused = self.editor_focused();
         if let Some((path, text, line)) = file.filter(|f| editor_focused && f.0.starts_with(&cwd) && is_test_file(&f.0)) {
@@ -1862,9 +1864,7 @@ impl App {
         };
         // A newer command is starting (its runner not recognised yet).
         let starting = self
-            .blocks
-            .get(&tab)
-            .and_then(|b| b.last())
+            .shell_block(tab)
             .filter(|b| b.exit.is_none() && b.duration_ms.is_none())
             .filter(|b| ri.is_none_or(|i| v.runs[i].block != Some(b.id)))
             .map(|b| b.command.clone());
@@ -2413,7 +2413,7 @@ impl App {
     /// "✓ Tests ⇧⌘T" over the terminal when its last command ran tests.
     pub(super) fn draw_tests_pill(&mut self, r: &mut Renderer, l: &Layout) {
         let Some(tab) = self.active_tab() else { return };
-        let Some(b) = self.blocks.get(&tab).and_then(|b| b.last()) else { return };
+        let Some(b) = self.shell_block(tab) else { return };
         let cmd = format!(" {} ", b.command);
         let tests = [" pytest", "py.test", "unittest", "manage.py test", "cargo test", "go test", " jest", "vitest", "npm test", "yarn test", "pnpm test", "npm run test"].iter().any(|k| cmd.contains(k));
         let alt = self.frame.as_ref().is_some_and(|f| f.mode & mode::ALT_SCREEN != 0);

@@ -158,7 +158,8 @@ pub struct WindowConfig {
     pub height: u32,
     /// Padding around the terminal grid, in logical pixels.
     pub padding: f32,
-    /// Treat Option as Alt/Meta (sends ESC-prefixed sequences).
+    /// Treat Option as Alt/Meta (sends ESC-prefixed sequences), except when
+    /// it types an ASCII symbol of the layout (⌥2 = @ in Spanish).
     pub option_as_alt: bool,
     /// Dock icon: "<mountain>-<style>", mountains mulhacen, teide, aneto,
     /// cervino; styles alba, noche, minimo (`wicterm icon` lists them).
@@ -195,6 +196,8 @@ pub enum SidebarPosition {
 #[serde(rename_all = "lowercase")]
 pub enum SidebarPanel {
     Files,
+    /// The active tab's cells (commands, and REPL cells inside them).
+    #[serde(alias = "cells")]
     History,
     Git,
     /// Pull request review: branch / PR diffs with AI explanations.
@@ -228,7 +231,7 @@ pub struct SidebarConfig {
     pub width: u16,
     /// Show the bottom panel (file tree or command history) below the tab list.
     pub show_files: bool,
-    /// Which bottom panel to show: "files", "outline", "history", "git", "review", "usages" or "debug".
+    /// Which bottom panel to show: "files", "outline", "history" (cells), "git", "review", "usages" or "debug".
     pub panel: SidebarPanel,
     /// The panel buttons, in this order (a panel left out has no button; its
     /// shortcut still shows it).
@@ -253,6 +256,9 @@ pub struct ShellConfig {
     pub env: HashMap<String, String>,
     /// Inject shell integration (command blocks + history) into zsh/bash/fish.
     pub integration: bool,
+    /// IPython cells as cells too: keeps a startup file in IPython's profile
+    /// (`~/.ipython/profile_default/startup/99-wicterm.py`) that marks them.
+    pub ipython: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,7 +432,7 @@ impl Default for SidebarConfig {
 impl Default for ShellConfig {
     fn default() -> Self {
         // Login shell, like Terminal.app, so PATH is right when launched from Finder.
-        Self { program: None, args: vec!["-l".into()], env: HashMap::new(), integration: true }
+        Self { program: None, args: vec!["-l".into()], env: HashMap::new(), integration: true, ipython: true }
     }
 }
 

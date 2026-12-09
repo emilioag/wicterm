@@ -91,7 +91,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("folder_open", ["\u{f07c}", "\u{f0770}", "\u{eaf7}", "\u{f0dcf}"]), // md-folder_open, cod-folder_opened, md-folder_open_outline
     ("panel_files", ["\u{f0c5}", "\u{f0222}", "\u{eaf0}", "\u{f1032}"]), // md-file_multiple, cod-files, md-file_multiple_outline
     ("panel_outline", ["\u{f03a}", "\u{f0279}", "\u{eb86}", "\u{f0279}"]), // md-format_list_bulleted, cod-list_tree, md-format_list_bulleted
-    ("panel_history", ["\u{f1da}", "\u{f02da}", "\u{ea82}", "\u{f02da}"]), // md-history, cod-history, md-history
+    ("panel_history", ["\u{f00b}", "\u{f082e}", "\u{ebaf}", "\u{f0e9f}"]), // fa-th_list, md-notebook, cod-notebook, md-notebook_outline
     ("panel_git", ["\u{e725}", "\u{f062c}", "\u{ea68}", "\u{f062c}"]), // md-source_branch, cod-source_control, md-source_branch
     ("panel_review", ["\u{f407}", "\u{f04c2}", "\u{ea64}", "\u{f04c2}"]), // md-source_pull, cod-git_pull_request, md-source_pull
     ("panel_usages", ["\u{eb36}", "\u{f01a4}", "\u{eb36}", "\u{f01a3}"]), // md-crosshairs_gps, cod-references, md-crosshairs
@@ -158,7 +158,7 @@ impl Icons {
     }
 
     pub fn panel_history(&self) -> &'static str {
-        self.g("panel_history", "↺")
+        self.g("panel_history", "▦")
     }
 
     pub fn panel_git(&self) -> &'static str {

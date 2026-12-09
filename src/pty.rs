@@ -46,8 +46,12 @@ pub fn decode_mark(c: char) -> Option<(bool, u16)> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OscMark {
     PromptStart,
-    CommandStart(String),
-    CommandEnd(Option<i32>),
+    /// A command (or a REPL cell) started. `src` names a program nested in
+    /// the shell's command that marks its own cells ("ipython"), `cell` its
+    /// cell number.
+    CommandStart { cmd: String, src: Option<String>, cell: Option<u32> },
+    /// The command finished; `src` as in CommandStart.
+    CommandEnd { exit: Option<i32>, src: Option<String> },
     /// Line editor state: cursor index and buffer length (wicterm extension `133;X;c=N;l=M`).
     Edit(u32, u32),
 }
@@ -135,13 +139,23 @@ fn parse(buf: &[u8]) -> Option<OscMark> {
     match kind {
         "A" => Some(OscMark::PromptStart),
         "C" => {
-            let cmd = params
-                .split_once("cmdline=")
-                .map(|(_, c)| c.trim().to_string())
-                .unwrap_or_default();
-            Some(OscMark::CommandStart(cmd))
+            // Keys before the command line: `src=`, `cell=`. The command
+            // line comes last, as `cmdline=` (raw, may hold `;`) or
+            // `cmdline_url=` (percent-encoded, may hold newlines).
+            let (src, cell) = keys(params.split(';').take_while(|kv| !kv.starts_with("cmdline")));
+            let cmd = if let Some((_, c)) = params.split_once("cmdline_url=") {
+                percent_decode(c.split(';').next().unwrap_or("")).trim_end().to_string()
+            } else {
+                params.split_once("cmdline=").map(|(_, c)| c.trim().to_string()).unwrap_or_default()
+            };
+            Some(OscMark::CommandStart { cmd, src, cell })
         }
-        "D" => Some(OscMark::CommandEnd(params.split(';').next().and_then(|c| c.trim().parse().ok()))),
+        "D" => {
+            let mut it = params.split(';');
+            let exit = it.next().and_then(|c| c.trim().parse().ok());
+            let (src, _) = keys(it);
+            Some(OscMark::CommandEnd { exit, src })
+        }
         "X" => {
             let mut c = None;
             let mut l = None;
@@ -158,10 +172,44 @@ fn parse(buf: &[u8]) -> Option<OscMark> {
     }
 }
 
+/// `src=` and `cell=` among `key=value` parameters.
+fn keys<'a>(kvs: impl Iterator<Item = &'a str>) -> (Option<String>, Option<u32>) {
+    let (mut src, mut cell) = (None, None);
+    for kv in kvs {
+        match kv.split_once('=') {
+            Some(("src", v)) if !v.trim().is_empty() => src = Some(v.trim().to_string()),
+            Some(("cell", v)) => cell = v.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    (src, cell)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        // Bytes, not str slices: what follows a `%` may be any UTF-8.
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// What the reader reports back to the daemon.
 pub enum ReaderEvent {
     Wakeup,
-    BlockStart { id: u64, command: String },
+    /// `parent`: the block it runs inside (a REPL cell inside `ipython`).
+    BlockStart { id: u64, command: String, parent: Option<u64>, source: Option<String>, cell: Option<u32> },
     BlockEnd { id: u64, exit: Option<i32> },
     Exit,
 }
@@ -209,7 +257,9 @@ where
             let mut parser: Processor = Processor::new();
             let mut scanner = Scanner::default();
             let mut buf = vec![0u8; 64 * 1024];
-            let mut current: Option<u64> = None;
+            // Blocks running, innermost last: the shell's command and the
+            // cells a REPL inside it marks (with their `src`).
+            let mut open: Vec<(u64, Option<String>)> = Vec::new();
             'outer: loop {
                 // Wait for data (or for a synchronized-update timeout).
                 let timeout_ms = parser
@@ -246,30 +296,42 @@ where
                     let mut logs = logs.lock().unwrap_or_else(|e| e.into_inner());
                     for (end, mark) in marks {
                         parser.advance(&mut *term, &data[start..end]);
-                        logs.feed(&data[start..end], current);
+                        logs.feed(&data[start..end], open.last().map(|b| b.0));
                         start = end;
                         match mark {
                             OscMark::PromptStart => edit.store(NO_EDIT, Ordering::Relaxed),
                             OscMark::Edit(c, l) => edit.store((c as u64) << 32 | l as u64, Ordering::Relaxed),
-                            OscMark::CommandStart(command) => {
+                            OscMark::CommandStart { cmd, src, cell } => {
                                 edit.store(NO_EDIT, Ordering::Relaxed);
+                                // A new start from the same source ends what it left open.
+                                for (id, _) in close_to(&mut open, src.as_deref()) {
+                                    place_mark(&mut term, end_mark(id));
+                                    notify(ReaderEvent::BlockEnd { id, exit: None });
+                                }
                                 let id = next_block();
                                 place_mark(&mut term, cmd_mark(id));
                                 logs.boundary();
-                                current = Some(id);
-                                notify(ReaderEvent::BlockStart { id, command });
+                                let parent = open.last().map(|b| b.0);
+                                notify(ReaderEvent::BlockStart { id, command: cmd, parent, source: src.clone(), cell });
+                                open.push((id, src));
                             }
-                            OscMark::CommandEnd(exit) => {
-                                if let Some(id) = current.take() {
+                            OscMark::CommandEnd { exit, src } => {
+                                let closed = close_to(&mut open, src.as_deref());
+                                let n = closed.len();
+                                for (k, (id, _)) in closed.into_iter().enumerate() {
                                     place_mark(&mut term, end_mark(id));
+                                    // Inner blocks left open (a REPL that died
+                                    // mid-cell) end without a status.
+                                    notify(ReaderEvent::BlockEnd { id, exit: if k + 1 == n { exit } else { None } });
+                                }
+                                if n > 0 {
                                     logs.boundary();
-                                    notify(ReaderEvent::BlockEnd { id, exit });
                                 }
                             }
                         }
                     }
                     parser.advance(&mut *term, &data[start..]);
-                    logs.feed(&data[start..], current);
+                    logs.feed(&data[start..], open.last().map(|b| b.0));
                     drop(logs);
                     drop(term);
                     total += n;
@@ -284,6 +346,15 @@ where
             notify(ReaderEvent::Exit);
         })
         .expect("spawn pty reader");
+}
+
+/// Pop the blocks down to and including the innermost one from `src` (None:
+/// the shell), innermost first. Nothing from `src` open: nothing is popped.
+fn close_to(open: &mut Vec<(u64, Option<String>)>, src: Option<&str>) -> Vec<(u64, Option<String>)> {
+    match open.iter().rposition(|b| b.1.as_deref() == src) {
+        Some(i) => open.drain(i..).rev().collect(),
+        None => Vec::new(),
+    }
 }
 
 /// Write everything to a non-blocking PTY master.
@@ -322,10 +393,10 @@ mod tests {
         let b = b"line=ls -la\x1b\\files";
         let ma = s.feed(a);
         assert_eq!(ma.len(), 2);
-        assert_eq!(ma[0].1, OscMark::CommandEnd(Some(1)));
+        assert_eq!(ma[0].1, OscMark::CommandEnd { exit: Some(1), src: None });
         assert_eq!(ma[1].1, OscMark::PromptStart);
         let mb = s.feed(b);
-        assert_eq!(mb, vec![(b.len() - 5, OscMark::CommandStart("ls -la".into()))]);
+        assert_eq!(mb, vec![(b.len() - 5, OscMark::CommandStart { cmd: "ls -la".into(), src: None, cell: None })]);
     }
 
     #[test]
@@ -348,5 +419,26 @@ mod tests {
         assert_eq!(decode_mark(cmd_mark(70000)), Some((false, (70000 & 0xFFFF) as u16)));
         assert_eq!(decode_mark(end_mark(3)), Some((true, 3)));
         assert_eq!(decode_mark('a'), None);
+    }
+
+    #[test]
+    fn parses_repl_cells() {
+        let mut s = Scanner::default();
+        let m = s.feed(b"\x1b]133;C;src=ipython;cell=3;cmdline_url=x%20%3D%201%0Aprint(x)\x07\x1b]133;D;0;src=ipython\x07");
+        assert_eq!(m[0].1, OscMark::CommandStart { cmd: "x = 1\nprint(x)".into(), src: Some("ipython".into()), cell: Some(3) });
+        assert_eq!(m[1].1, OscMark::CommandEnd { exit: Some(0), src: Some("ipython".into()) });
+        // A raw command line keeps its `;`.
+        let m = s.feed(b"\x1b]133;C;cmdline=a; b=1\x07");
+        assert_eq!(m[0].1, OscMark::CommandStart { cmd: "a; b=1".into(), src: None, cell: None });
+        assert_eq!(percent_decode("%e2%9c%93 ok %zz %ñ%"), "✓ ok %zz %ñ%");
+    }
+
+    #[test]
+    fn shell_end_closes_cells_left_open() {
+        let mut open = vec![(1, None), (2, Some("ipython".to_string()))];
+        assert!(close_to(&mut open, Some("other")).is_empty());
+        let closed: Vec<u64> = close_to(&mut open, None).into_iter().map(|b| b.0).collect();
+        assert_eq!(closed, vec![2, 1]);
+        assert!(open.is_empty());
     }
 }

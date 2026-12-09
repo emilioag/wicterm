@@ -1422,7 +1422,7 @@ impl App {
     /// "≡ Logs ⇧⌘L" over the terminal while a command runs in it.
     pub(super) fn draw_logs_pill(&mut self, r: &mut Renderer, l: &Layout) {
         let Some(tab) = self.active_tab() else { return };
-        let running = self.blocks.get(&tab).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none());
+        let running = self.shell_block(tab).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none());
         let alt = self.frame.as_ref().is_some_and(|f| f.mode & mode::ALT_SCREEN != 0);
         let (mx, my) = self.mouse;
         let over = l.term.contains(mx, my) && my >= l.grid_y;
