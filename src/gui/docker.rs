@@ -227,43 +227,34 @@ pub struct Spec {
 }
 
 /// Docker files the project has: compose files and plain `Dockerfile`s,
-/// up to 3 folders down, from the project index or the disk.
+/// up to 3 folders down.
 pub fn find_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let depth = |p: &Path| p.strip_prefix(root).map(|r| r.components().count()).unwrap_or(usize::MAX);
-    let mut all: Vec<PathBuf> = match super::index::lookup(root) {
-        Some(ix) => ix
-            .files_under(root)
-            .into_iter()
-            .map(|f| root.join(f))
-            .filter(|p| depth(p) <= 4)
-            .filter(|p| is_compose(p) && compose_file(p.parent().unwrap_or(root)).as_deref() == Some(p.as_path()) || p.file_name().is_some_and(|n| n == "Dockerfile"))
-            .collect(),
-        None => {
-            let mut out = Vec::new();
-            let mut stack = vec![(root.to_path_buf(), 0usize)];
-            while let Some((dir, d)) = stack.pop() {
-                if let Some(c) = compose_file(&dir) {
-                    out.push(c);
-                }
-                if dir.join("Dockerfile").is_file() {
-                    out.push(dir.join("Dockerfile"));
-                }
-                if d >= 3 {
-                    continue;
-                }
-                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let skip = name.starts_with('.')
-                        || matches!(name.as_str(), "node_modules" | "target" | "venv" | "env" | "__pycache__" | "dist" | "build" | "site-packages");
-                    if !skip && e.file_type().is_ok_and(|t| t.is_dir()) {
-                        stack.push((e.path(), d + 1));
-                    }
-                }
-            }
-            out
+    // Always from the disk, folders only, a few levels down: cheap, and the
+    // same answer whether or not the project index is ready (the index may
+    // leave folders out: [files] exclude, its file limit).
+    let mut all = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, d)) = stack.pop() {
+        if let Some(c) = compose_file(&dir) {
+            all.push(c);
         }
-    };
+        if dir.join("Dockerfile").is_file() {
+            all.push(dir.join("Dockerfile"));
+        }
+        if d >= 3 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let skip = name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "venv" | "env" | "__pycache__" | "dist" | "build" | "site-packages");
+            if !skip && e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((e.path(), d + 1));
+            }
+        }
+    }
     // The root's first, then by depth and path.
     all.sort_by_key(|p| (depth(p), p.clone()));
     all.into_iter().partition(|p| is_compose(p))

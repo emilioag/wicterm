@@ -149,6 +149,10 @@ pub struct Run {
     py_busy: bool,
     /// Scan again when the one going finishes (asked for meanwhile).
     py_again: bool,
+    /// What the user chose (configuration id, environment name). While it is
+    /// missing (a scan in progress, a Docker file not found yet) a default is
+    /// shown; when it shows up again it is selected again.
+    want: (Option<String>, Option<String>),
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -829,6 +833,7 @@ impl App {
             if changed {
                 let saved = root.as_ref().and_then(|r| load_saved().projects.get(&r.display().to_string()).cloned());
                 let (c, e) = saved.unwrap_or_default();
+                self.run.want = (c.clone(), e.clone());
                 self.run.config = c;
                 self.run.env = e;
             }
@@ -890,6 +895,13 @@ impl App {
         if let Some(c) = self.files.get(self.active_file).filter(|f| f.untitled == 0).and_then(|f| current_file_config(&f.path)) {
             let at = self.run.configs.iter().position(|c| !c.id.starts_with("user:")).unwrap_or(self.run.configs.len());
             self.run.configs.insert(at, c);
+        }
+        // The user's choice, as soon as it is there (again).
+        if let Some(w) = self.run.want.0.clone().filter(|w| self.run.configs.iter().any(|c| &c.id == w)) {
+            self.run.config = Some(w);
+        }
+        if let Some(w) = self.run.want.1.clone().filter(|w| self.run.envs.iter().any(|e| &e.name == w)) {
+            self.run.env = Some(w);
         }
         // Default selections.
         if self.run.config.as_ref().is_none_or(|id| !self.run.configs.iter().any(|c| &c.id == id)) {
@@ -962,6 +974,7 @@ impl App {
     pub(super) fn run_select(&mut self, id: &str) {
         if self.run.configs.iter().any(|c| c.id == id) {
             self.run.config = Some(id.to_string());
+            self.run.want.0 = Some(id.to_string());
             self.run_save_selection();
         }
     }
@@ -1148,12 +1161,14 @@ impl App {
             Pick::Config(i) => {
                 if let Some(c) = self.run.configs.get(i as usize) {
                     self.run.config = Some(c.id.clone());
+                    self.run.want.0 = Some(c.id.clone());
                 }
                 self.run_save_selection();
             }
             Pick::Env(i) => {
                 if let Some(e) = self.run.envs.get(i as usize) {
                     self.run.env = Some(e.name.clone());
+                    self.run.want.1 = Some(e.name.clone());
                 }
                 self.run_save_selection();
             }

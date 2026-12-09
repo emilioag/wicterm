@@ -286,8 +286,9 @@ enum Msg {
 
 /// What the writer tells the app.
 pub enum Note {
-    /// The first full pass of this run is done: (files, seconds).
-    Ready(usize, f32),
+    /// The first full pass of this run is done: files, seconds, and whether
+    /// the project has more files than the index keeps.
+    Ready { files: usize, secs: f32, full: bool },
     /// Files changed; `run` if any matters to the run menu (Python files,
     /// compose files, Dockerfiles, package.json: it looks again).
     Changed { run: bool },
@@ -394,8 +395,9 @@ impl Writer {
         match self.full_pass() {
             Ok(_) => {
                 let (files, _) = self.index.counts();
-                log::info!("index {}: {files} files in {:.1}s", self.root.display(), t.elapsed().as_secs_f32());
-                notify(Note::Ready(files, t.elapsed().as_secs_f32()));
+                let full = files >= MAX_FILES;
+                log::info!("index {}: {files} files in {:.1}s{}", self.root.display(), t.elapsed().as_secs_f32(), if full { " (limit reached)" } else { "" });
+                notify(Note::Ready { files, secs: t.elapsed().as_secs_f32(), full });
             }
             Err(e) => log::warn!("index {}: {e}", self.root.display()),
         }
@@ -461,9 +463,10 @@ impl Writer {
     }
 
     /// Every file of the project now, walking the disk: (relative path, metadata).
+    /// Breadth first: when the limit is reached, what is left out is the deepest.
     fn walk(&self, from: &Path, out: &mut Vec<(String, std::fs::Metadata)>) {
-        let mut stack = vec![from.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        let mut queue = std::collections::VecDeque::from([from.to_path_buf()]);
+        while let Some(dir) = queue.pop_front() {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
                 let p = e.path();
@@ -474,7 +477,7 @@ impl Writer {
                 }
                 if ft.is_dir() {
                     if !skip_dir(&name, &p) {
-                        stack.push(p);
+                        queue.push_back(p);
                     }
                 } else if ft.is_file() {
                     let (Some(rel), Ok(meta)) = (self.rel(&p), e.metadata()) else { continue };
@@ -683,10 +686,14 @@ impl App {
             return;
         }
         match note {
-            Note::Ready(files, secs) => {
+            Note::Ready { files, secs, full } => {
                 self.run_rescan();
-                // Only worth telling when it took a while (the first time, a big project).
-                if secs > 3.0 {
+                if full {
+                    self.toast(format!(
+                        "project index: more than {files} files, the deepest are left out (add big folders to [files] exclude)"
+                    ));
+                } else if secs > 3.0 {
+                    // Only worth telling when it took a while (the first time, a big project).
                     self.toast(format!("project indexed: {files} files in {secs:.0} s"));
                 }
             }
@@ -730,7 +737,7 @@ mod tests {
         let ready = Arc::new(AtomicBool::new(false));
         let r2 = ready.clone();
         let h = Handle::start(&root, ex, move |n| {
-            if matches!(n, Note::Ready(..)) {
+            if matches!(n, Note::Ready { .. }) {
                 r2.store(true, Ordering::SeqCst);
             }
         })
