@@ -37,6 +37,13 @@ al lado en el menú.
 Fuera de un proyecto solo aparece **Current File**. Con `detect = false`, solo
 las configuraciones de `.wicterm/run.toml` y *Current File*.
 
+La búsqueda de archivos de Python se hace en segundo plano y se guarda en
+`.wicterm/cache/index.json` (fuera de git: la carpeta lleva su propio
+`.gitignore`). El menú y *Edit Configurations…* se abren al instante con lo que
+dice el índice, y la búsqueda solo vuelve a leer los archivos que cambiaron
+desde la última vez. Las carpetas de `[files] exclude` no se recorren: es la
+forma de dejar fuera carpetas de datos grandes.
+
 ## Entorno de Python
 
 En el mismo menú se elige el entorno en el que corren las configuraciones de

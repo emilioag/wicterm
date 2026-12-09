@@ -135,6 +135,16 @@ pub struct Run {
     /// (project, environment) last told to the language server.
     applied: Option<(Option<PathBuf>, Option<String>)>,
     scanned: Option<Instant>,
+    /// Hand-written configurations and the detected ones but Python's.
+    user: Vec<RunConfig>,
+    other: Vec<RunConfig>,
+    /// Python configurations of `py_root`, from the index until the
+    /// background scan (`py_busy`) brings them up to date.
+    py: Vec<RunConfig>,
+    py_root: Option<PathBuf>,
+    py_busy: bool,
+    /// Scan again when the one going finishes (asked for meanwhile).
+    py_again: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -197,8 +207,9 @@ fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).display().to_string()
 }
 
-/// Python files under `root` (depth-limited, skipping venvs and the like).
-fn python_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+/// Python files under `root` (depth-limited, skipping venvs, the like and
+/// what `[files] exclude` hides), with their modification time (ns) and size.
+fn python_files(root: &Path, max_depth: usize, exclude: &super::project::Exclude) -> Vec<(PathBuf, u64, u64)> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -209,12 +220,21 @@ fn python_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
+            if exclude.hides(&p, &name, ft.is_dir()) {
+                continue;
+            }
             if ft.is_dir() {
                 if depth < max_depth && !skip_dir(&name) && !is_venv(&p) {
                     stack.push((p, depth + 1));
                 }
             } else if name.ends_with(".py") {
-                out.push(p);
+                let Ok(meta) = e.metadata() else { continue };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                out.push((p, mtime, meta.len()));
                 if out.len() >= MAX_SCAN {
                     return out;
                 }
@@ -223,6 +243,178 @@ fn python_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// What a Python file offers to run (kept in the project index).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum PyKind {
+    Plain,
+    Django,
+    /// Web apps: (attribute, "FastAPI" | "Flask", is a factory).
+    Apps(Vec<(String, String, bool)>),
+    Script,
+}
+
+fn classify(name: &str, text: &str) -> PyKind {
+    if name == "manage.py" && text.contains("DJANGO_SETTINGS_MODULE") {
+        return PyKind::Django;
+    }
+    let apps = web_apps(text);
+    if !apps.is_empty() {
+        return PyKind::Apps(apps.into_iter().map(|(v, l, f)| (v, l.to_string(), f)).collect());
+    }
+    if text.contains("if __name__ == \"__main__\"") || text.contains("if __name__ == '__main__'") {
+        return PyKind::Script;
+    }
+    PyKind::Plain
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct IndexEntry {
+    mtime: u64,
+    size: u64,
+    kind: PyKind,
+}
+
+/// The project's Python files and what each offers, so that looking at the
+/// project again reads only the files that changed (.wicterm/cache/index.json).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PyIndex {
+    version: u32,
+    /// Path relative to the project → entry.
+    files: std::collections::BTreeMap<String, IndexEntry>,
+}
+
+const INDEX_VERSION: u32 = 1;
+
+fn index_path(root: &Path) -> PathBuf {
+    root.join(".wicterm/cache/index.json")
+}
+
+fn load_index(root: &Path) -> PyIndex {
+    std::fs::read(index_path(root))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PyIndex>(&b).ok())
+        .filter(|i| i.version == INDEX_VERSION)
+        .unwrap_or_default()
+}
+
+/// Write the index (only inside a wicterm project), keeping it out of git.
+fn save_index(root: &Path, idx: &PyIndex) {
+    if !root.join(".wicterm").is_dir() {
+        return;
+    }
+    let path = index_path(root);
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(&ignore, "*\n");
+    }
+    let Ok(json) = serde_json::to_vec(idx) else { return };
+    let tmp = path.with_extension("json.wicterm-tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Configurations the indexed Python files offer (no file is read).
+fn python_configs(root: &Path, idx: &PyIndex) -> Vec<RunConfig> {
+    let mut configs = Vec::new();
+    let mut scripts = Vec::new();
+    for (rel_path, e) in &idx.files {
+        let f = root.join(rel_path);
+        match &e.kind {
+            PyKind::Plain => {}
+            PyKind::Script => scripts.push(f),
+            PyKind::Django => {
+                let dir = f.parent().unwrap_or(root).to_path_buf();
+                configs.push(RunConfig {
+                    id: format!("django:{}", rel(root, &f)),
+                    name: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "django".into()),
+                    command: "python manage.py runserver".into(),
+                    cwd: dir.clone(),
+                    env: Vec::new(),
+                    kind: Kind::Python,
+                    python: true,
+                    detail: "Django".into(),
+                    environment: None,
+                });
+            }
+            PyKind::Apps(apps) => {
+                for (target, label, factory) in apps {
+                    let (cwd, module) = module_of(root, &f);
+                    let target = format!("{module}:{target}");
+                    let command = match (label.as_str(), factory) {
+                        ("FastAPI", false) => format!("python -m uvicorn {target} --reload"),
+                        ("FastAPI", true) => format!("python -m uvicorn {target} --factory --reload"),
+                        _ => format!("python -m flask --app {target} run --debug"),
+                    };
+                    configs.push(RunConfig {
+                        id: format!("{label}:{}:{target}", rel(root, &f)),
+                        name: short_name(root, &f),
+                        command,
+                        cwd,
+                        env: Vec::new(),
+                        kind: Kind::Python,
+                        python: true,
+                        detail: format!("{label} · {target}"),
+                        environment: None,
+                    });
+                }
+            }
+        }
+    }
+    for f in scripts.into_iter().take(12) {
+        let dir = f.parent().unwrap_or(root).to_path_buf();
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        configs.push(RunConfig {
+            id: format!("script:{}", rel(root, &f)),
+            name: name.clone(),
+            command: format!("python {}", shell_quote(Path::new(&name))),
+            detail: format!("script · {}", rel(root, &f)),
+            cwd: dir,
+            env: Vec::new(),
+            kind: Kind::Python,
+            python: true,
+            environment: None,
+        });
+    }
+    configs
+}
+
+/// Python configurations as last indexed: instant, maybe out of date.
+fn cached_python(root: &Path) -> Vec<RunConfig> {
+    python_configs(root, &load_index(root))
+}
+
+/// Look at the project's Python files, reading only those new or changed
+/// since the index was written, and bring the index up to date.
+fn scan_python(root: &Path, shallow: bool, exclude: &super::project::Exclude) -> Vec<RunConfig> {
+    let old = load_index(root);
+    let mut idx = PyIndex { version: INDEX_VERSION, files: Default::default() };
+    let mut changed = false;
+    for (f, mtime, size) in python_files(root, if shallow { 1 } else { 4 }, exclude) {
+        let key = rel(root, &f);
+        if let Some(e) = old.files.get(&key).filter(|e| e.mtime == mtime && e.size == size) {
+            idx.files.insert(key, e.clone());
+            continue;
+        }
+        changed = true;
+        let kind = if size > 512 * 1024 {
+            PyKind::Plain
+        } else {
+            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            std::fs::read_to_string(&f).map_or(PyKind::Plain, |t| classify(&name, &t))
+        };
+        idx.files.insert(key, IndexEntry { mtime, size, kind });
+    }
+    if changed || idx.files.len() != old.files.len() || old.version != INDEX_VERSION {
+        save_index(root, &idx);
+    }
+    python_configs(root, &idx)
 }
 
 /// Where Python must run from to import `file` as a module, and that module:
@@ -383,84 +575,15 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
     (t.environment, configs)
 }
 
-/// Everything runnable found in the project (without Current File); with
-/// `auto` false only the hand-written configurations.
-fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
-    let mut configs = Vec::new();
-
+/// What is runnable in the project, but for Python files (scan_python) and
+/// Current File: the hand-written configurations, the rest that is detected
+/// (with `auto`), the environments and run.toml's environment.
+fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunConfig>, Vec<PyEnv>, Option<String>) {
     // Hand-written configurations come first.
-    let (env, user) = load_user(root);
-    let toml_env = env;
-    configs.extend(user);
+    let (toml_env, user) = load_user(root);
+    let mut configs = Vec::new();
     if !auto {
-        return (configs, python_envs(root), toml_env);
-    }
-
-    // Python: web apps, Django, scripts.
-    let py = python_files(root, if shallow { 1 } else { 4 });
-    let mut scripts = Vec::new();
-    for f in &py {
-        let Ok(meta) = f.metadata() else { continue };
-        if meta.len() > 512 * 1024 {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(f) else { continue };
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if name == "manage.py" && text.contains("DJANGO_SETTINGS_MODULE") {
-            let dir = f.parent().unwrap_or(root).to_path_buf();
-            configs.push(RunConfig {
-                id: format!("django:{}", rel(root, f)),
-                name: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "django".into()),
-                command: "python manage.py runserver".into(),
-                cwd: dir.clone(),
-                env: Vec::new(),
-                kind: Kind::Python,
-                python: true,
-                detail: "Django".into(),
-                environment: None,
-            });
-            continue;
-        }
-        let mut found_app = false;
-        for (target, label, factory) in web_apps(&text) {
-            let (cwd, module) = module_of(root, f);
-            let target = format!("{module}:{target}");
-            let command = match (label, factory) {
-                ("FastAPI", false) => format!("python -m uvicorn {target} --reload"),
-                ("FastAPI", true) => format!("python -m uvicorn {target} --factory --reload"),
-                _ => format!("python -m flask --app {target} run --debug"),
-            };
-            configs.push(RunConfig {
-                id: format!("{label}:{}:{target}", rel(root, f)),
-                name: short_name(root, f),
-                command,
-                cwd,
-                env: Vec::new(),
-                kind: Kind::Python,
-                python: true,
-                detail: format!("{label} · {target}"),
-                environment: None,
-            });
-            found_app = true;
-        }
-        if !found_app && (text.contains("if __name__ == \"__main__\"") || text.contains("if __name__ == '__main__'")) {
-            scripts.push(f.clone());
-        }
-    }
-    for f in scripts.into_iter().take(12) {
-        let dir = f.parent().unwrap_or(root).to_path_buf();
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        configs.push(RunConfig {
-            id: format!("script:{}", rel(root, &f)),
-            name: name.clone(),
-            command: format!("python {}", shell_quote(Path::new(&name))),
-            detail: format!("script · {}", rel(root, &f)),
-            cwd: dir,
-            env: Vec::new(),
-            kind: Kind::Python,
-            python: true,
-            environment: None,
-        });
+        return (user, configs, python_envs(root), toml_env);
     }
 
     // Node scripts, at the root and one level down (frontend/, web/…).
@@ -523,7 +646,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<PyEnv>
         });
     }
 
-    (configs, python_envs(root), toml_env)
+    (user, configs, python_envs(root), toml_env)
 }
 
 /// Python environments: venvs in the project, uv / poetry / pipenv, conda envs.
@@ -700,14 +823,31 @@ impl App {
         if changed || force || self.run.scanned.is_none() {
             if let Some(root) = &root {
                 let shallow = Some(root.as_path()) == dirs::home_dir().as_deref() || root == Path::new("/");
-                let (configs, envs, toml_env) = detect(root, shallow, self.cfg.run.detect);
-                self.run.configs = configs;
+                let auto = self.cfg.run.detect;
+                let (user, other, envs, toml_env) = detect(root, shallow, auto);
+                self.run.user = user;
+                self.run.other = other;
                 self.run.envs = envs;
                 self.run.toml_env = toml_env;
+                if !auto {
+                    self.run.py.clear();
+                    self.run.py_root = None;
+                } else {
+                    // What the index says now; the scan corrects it in the background.
+                    if self.run.py_root.as_ref() != Some(root) {
+                        self.run.py = cached_python(root);
+                        self.run.py_root = Some(root.clone());
+                    }
+                    self.run_scan_python(root.clone(), shallow);
+                }
             } else {
-                self.run.configs.clear();
+                self.run.user.clear();
+                self.run.other.clear();
+                self.run.py.clear();
+                self.run.py_root = None;
                 self.run.envs.clear();
             }
+            self.run_compose();
             if changed {
                 let saved = root.as_ref().and_then(|r| load_saved().projects.get(&r.display().to_string()).cloned());
                 let (c, e) = saved.unwrap_or_default();
@@ -717,6 +857,56 @@ impl App {
             self.run.root = root;
             self.run.scanned = Some(Instant::now());
         }
+        self.run_finish();
+    }
+
+    /// All configurations, in menu order: hand-written, Python, the rest.
+    fn run_compose(&mut self) {
+        let r = &mut self.run;
+        r.configs = r.user.iter().chain(&r.py).chain(&r.other).cloned().collect();
+    }
+
+    /// Look at the project's Python files on a background thread.
+    fn run_scan_python(&mut self, root: PathBuf, shallow: bool) {
+        if self.run.py_busy {
+            self.run.py_again = true;
+            return;
+        }
+        self.run.py_busy = true;
+        self.run.py_again = false;
+        let exclude = super::project::Exclude::new(&root, &self.cfg.files.exclude);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let configs = scan_python(&root, shallow, &exclude);
+            let _ = proxy.send_event(UserEvent::RunScan(Box::new((root, configs))));
+        });
+    }
+
+    /// The background scan finished.
+    pub(super) fn on_run_scan(&mut self, root: PathBuf, configs: Vec<RunConfig>) {
+        self.run.py_busy = false;
+        if self.run.py_again {
+            if let Some(r) = self.run.root.clone() {
+                self.run_scan_python(r, false);
+            }
+        }
+        if self.run.root.as_ref() != Some(&root) || !self.cfg.run.detect {
+            return;
+        }
+        self.run.py = configs;
+        self.run.py_root = Some(root);
+        self.run_compose();
+        self.run_finish();
+        // An open dialog offers the detected ones as templates.
+        let templates: Vec<RunConfig> = self.run.configs.iter().filter(|c| !c.id.starts_with("user:")).cloned().collect();
+        if let Some(d) = &mut self.run_dialog {
+            d.templates = templates;
+        }
+        self.redraw();
+    }
+
+    /// Current File, default selections, the language server's interpreter.
+    fn run_finish(&mut self) {
         // Current File goes first among the detected ones.
         self.run.configs.retain(|c| c.id != "current");
         if let Some(c) = self.files.get(self.active_file).filter(|f| f.untitled == 0).and_then(|f| current_file_config(&f.path)) {
@@ -1152,6 +1342,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn index_reads_only_what_changed() {
+        let root = std::env::temp_dir().join(format!("wicterm-run-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".wicterm")).unwrap();
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join("b.py"), "if __name__ == '__main__':\n    pass\n").unwrap();
+        let ex = super::super::project::Exclude::default();
+        let names = |c: &[RunConfig]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&scan_python(&root, false, &ex)), ["b.py"]);
+        assert_eq!(std::fs::read_to_string(root.join(".wicterm/cache/.gitignore")).unwrap(), "*\n");
+        assert_eq!(names(&cached_python(&root)), ["b.py"]);
+        // An entry whose mtime and size still match is trusted, not read again.
+        let mut idx = load_index(&root);
+        idx.files.get_mut("a.py").unwrap().kind = PyKind::Script;
+        save_index(&root, &idx);
+        assert_eq!(names(&scan_python(&root, false, &ex)), ["a.py", "b.py"]);
+        // A changed file is read again; a removed one leaves the index.
+        std::fs::write(root.join("a.py"), "x = 22\n").unwrap();
+        std::fs::remove_file(root.join("b.py")).unwrap();
+        assert!(scan_python(&root, false, &ex).is_empty());
+        assert_eq!(load_index(&root).files.len(), 1);
+        // Excluded folders are not looked at.
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/c.py"), "if __name__ == '__main__':\n    pass\n").unwrap();
+        let ex = super::super::project::Exclude::new(&root, &["data".into()]);
+        assert!(scan_python(&root, false, &ex).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn finds_fastapi_and_venv() {
         let root = std::env::temp_dir().join(format!("wicterm-run-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1162,7 +1382,8 @@ mod tests {
         std::fs::write(root.join("backend/app/__init__.py"), "").unwrap();
         std::fs::write(root.join("backend/app/main.py"), "from fastapi import FastAPI\n\napp: FastAPI = FastAPI(title='x')\n").unwrap();
         std::fs::write(root.join("tool.py"), "def main(): pass\nif __name__ == \"__main__\":\n    main()\n").unwrap();
-        let (configs, envs, _) = detect(&root, false, true);
+        let (_, _, envs, _) = detect(&root, false, true);
+        let configs = scan_python(&root, false, &super::super::project::Exclude::default());
         let api = configs.iter().find(|c| c.detail.starts_with("FastAPI")).expect("fastapi found");
         assert_eq!(api.name, "app");
         assert_eq!(api.command, "python -m uvicorn app.main:app --reload");

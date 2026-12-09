@@ -46,7 +46,7 @@ pub struct Dialog {
     /// Field with the caret (None: no field).
     focus: Option<u8>,
     /// Detected configurations, offered by "+".
-    templates: Vec<RunConfig>,
+    pub(super) templates: Vec<RunConfig>,
     envs: Vec<PyEnv>,
     /// Project default environment written in run.toml.
     default_env: Option<String>,

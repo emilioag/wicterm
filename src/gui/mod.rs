@@ -89,6 +89,8 @@ pub enum UserEvent {
     Logs(logs::Batch),
     /// Output lines for a tests view (testview.rs).
     Tests(logs::Batch),
+    /// The run menu's scan of the project's Python files (run.rs).
+    RunScan(Box<(PathBuf, Vec<run::RunConfig>)>),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -3547,6 +3549,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Message(m) => self.toast(m),
             UserEvent::Logs(b) => self.on_logs(b),
             UserEvent::Tests(b) => self.on_tests(b),
+            UserEvent::RunScan(b) => {
+                let (root, configs) = *b;
+                self.on_run_scan(root, configs);
+            }
             UserEvent::Subagents(s) => {
                 self.subagents = s;
                 if let Some(w) = &self.window {
