@@ -49,6 +49,11 @@ Con la *shell integration* (zsh, bash y fish; se inyecta automáticamente,
   `~/.ipython`); `[shell] ipython = false` lo desactiva. Funciona con cualquier
   forma de lanzarlo: `ipython`, `uv run ipython`, `python -m IPython`,
   `manage.py shell`…
+- Donde ese fichero no llega (IPython dentro de Docker, por ssh), wicterm
+  reconoce las celdas en pantalla por el prompt `In [n]:`: cuando aparece el
+  siguiente número, la celda anterior ha terminado (con su código, la hora a
+  la que pulsaste Enter y error si hubo un traceback). Así no se ve la celda
+  mientras corre, solo cuando acaba.
 - ++cmd+r++ abre un buscador **global**, persistente en disco (`history.jsonl`)
   y compartido por todas las sesiones, con cwd, sesión, duración y código de
   salida. Enter inserta el comando.

@@ -41,7 +41,14 @@ enum PaneEvent {
     ResetTitle,
     Bell,
     PtyWrite(String),
-    BlockStart { id: BlockId, command: String, parent: Option<BlockId>, source: Option<String>, cell: Option<u32> },
+    BlockStart {
+        id: BlockId,
+        command: String,
+        parent: Option<BlockId>,
+        source: Option<String>,
+        cell: Option<u32>,
+        started: Option<u64>,
+    },
     BlockEnd { id: BlockId, exit: Option<i32> },
     Exit,
 }
@@ -154,6 +161,8 @@ struct Tab {
     /// The tab it belongs to (a run configuration's dependency, listed under
     /// the run that started it).
     parent: Option<TabId>,
+    /// When Enter was last typed (see `pty::LastEnter`).
+    last_enter: wpty::LastEnter,
 }
 
 impl Drop for Tab {
@@ -420,7 +429,7 @@ fn handle_pane(st: &mut State, tab: TabId, ev: PaneEvent) {
             }
         }
         PaneEvent::PtyWrite(s) => st.sessions[si].tabs[ti].write(s.as_bytes()),
-        PaneEvent::BlockStart { id, command, parent, source, cell } => {
+        PaneEvent::BlockStart { id, command, parent, source, cell, started } => {
             let t = &mut st.sessions[si].tabs[ti];
             // The shell's own cwd is exact at preexec time (a REPL cell runs
             // where its REPL was started).
@@ -428,7 +437,8 @@ fn handle_pane(st: &mut State, tab: TabId, ev: PaneEvent) {
                 Some(p) => p.cwd.clone(),
                 None => proc_cwd(t.pid).or_else(|| t.cwd.clone()),
             };
-            t.blocks.push(BlockInfo { id, command, cwd, started: now_ms(), duration_ms: None, exit: None, parent, source, cell });
+            let started = started.filter(|&s| s <= now_ms()).unwrap_or_else(now_ms);
+            t.blocks.push(BlockInfo { id, command, cwd, started, duration_ms: None, exit: None, parent, source, cell });
             if t.blocks.len() > 1000 {
                 t.blocks.remove(0);
             }
@@ -644,6 +654,9 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                         term.scroll_display(Scroll::Bottom);
                         t.dirty = true;
                     }
+                }
+                if data.contains(&b'\r') {
+                    t.last_enter.store(now_ms(), Ordering::Relaxed);
                 }
                 t.write(&data);
             }
@@ -912,16 +925,18 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
     let tx = st.hub_tx.clone();
     let edit: wpty::EditState = Arc::new(std::sync::atomic::AtomicU64::new(wpty::NO_EDIT));
     let logs = crate::logbuf::LogBuf::shared();
+    let last_enter: wpty::LastEnter = Arc::new(AtomicU64::new(0));
     wpty::spawn_reader(
         reader,
         term.clone(),
         edit.clone(),
+        last_enter.clone(),
         logs.clone(),
         move |ev| {
             let ev = match ev {
                 ReaderEvent::Wakeup => PaneEvent::Wakeup,
-                ReaderEvent::BlockStart { id, command, parent, source, cell } => {
-                    PaneEvent::BlockStart { id, command, parent, source, cell }
+                ReaderEvent::BlockStart { id, command, parent, source, cell, started } => {
+                    PaneEvent::BlockStart { id, command, parent, source, cell, started }
                 }
                 ReaderEvent::BlockEnd { id, exit } => PaneEvent::BlockEnd { id, exit },
                 ReaderEvent::Exit => PaneEvent::Exit,
@@ -953,6 +968,7 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         edit,
         logs,
         parent: None,
+        last_enter,
     })
 }
 

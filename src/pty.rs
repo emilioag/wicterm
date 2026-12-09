@@ -209,7 +209,8 @@ fn percent_decode(s: &str) -> String {
 pub enum ReaderEvent {
     Wakeup,
     /// `parent`: the block it runs inside (a REPL cell inside `ipython`).
-    BlockStart { id: u64, command: String, parent: Option<u64>, source: Option<String>, cell: Option<u32> },
+    /// `started`: when it started (Unix ms), if before now (a cell seen once done).
+    BlockStart { id: u64, command: String, parent: Option<u64>, source: Option<String>, cell: Option<u32>, started: Option<u64> },
     BlockEnd { id: u64, exit: Option<i32> },
     Exit,
 }
@@ -227,9 +228,142 @@ fn place_mark<T: EventListener>(term: &mut Term<T>, mark: char) {
     term.grid_mut()[Line(line)][Column(col)].push_zerowidth(mark);
 }
 
+/// Place `mark` on grid line `line` (negative: scrollback).
+fn place_mark_at<T: EventListener>(term: &mut Term<T>, line: i32, mark: char) {
+    let history = term.grid().history_size() as i32;
+    if line < -history || line >= term.screen_lines() as i32 {
+        return;
+    }
+    let col = term.columns() - 1;
+    term.grid_mut()[Line(line)][Column(col)].push_zerowidth(mark);
+}
+
+/// Text of grid line `l` and whether it wraps onto the next one.
+fn row_text<T>(term: &Term<T>, l: i32) -> (String, bool) {
+    use alacritty_terminal::term::cell::Flags;
+    let row = &term.grid()[Line(l)];
+    let cols = term.columns();
+    let mut s = String::new();
+    for c in 0..cols {
+        let cell = &row[Column(c)];
+        if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            s.push(cell.c);
+        }
+    }
+    let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+    if !wrapped {
+        s.truncate(s.trim_end().len());
+    }
+    (s, wrapped)
+}
+
+/// Logical lines (wrapped rows joined) from grid line `from` to `to`
+/// inclusive, with the grid line each starts on.
+fn logical_lines<T>(term: &Term<T>, from: i32, to: i32) -> Vec<(i32, String)> {
+    let mut out: Vec<(i32, String)> = Vec::new();
+    let mut joining = false;
+    for l in from..=to {
+        let (t, wrapped) = row_text(term, l);
+        match out.last_mut() {
+            Some(last) if joining => last.1.push_str(&t),
+            _ => out.push((l, t)),
+        }
+        joining = wrapped;
+    }
+    out
+}
+
+/// `In [12]: ` at the start of a line: the cell number and the code after it.
+pub fn ipython_prompt(line: &str) -> Option<(u32, &str)> {
+    let rest = line.strip_prefix("In [")?;
+    let (n, code) = rest.split_once("]: ").or_else(|| rest.strip_suffix("]:").map(|n| (n, "")))?;
+    Some((n.parse().ok()?, code))
+}
+
+/// `   ...: ` continuation line of an IPython cell: the code after it.
+fn ipython_more(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    t.strip_prefix("...: ").or_else(|| (t == "...:").then_some(""))
+}
+
+/// Output of a cell that ended in an exception (`Traceback`, `ZeroDivisionError: …`).
+fn ipython_error(output: &[String]) -> bool {
+    output.iter().any(|l| {
+        let t = l.trim();
+        t.contains("Traceback (most recent call last)") || t == "KeyboardInterrupt" || {
+            let name = t.split([':', ' ']).next().unwrap_or("");
+            (name.ends_with("Error") || name.ends_with("Exception"))
+                && name.len() > 5
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                && (t.len() == name.len() || t[name.len()..].starts_with(':'))
+        }
+    })
+}
+
+/// IPython cells seen on screen, for an IPython that doesn't mark them
+/// itself (inside Docker, over ssh, without wicterm's startup file): when
+/// the prompt's number changes, the previous cell is over.
+#[derive(Default)]
+struct ReplWatch {
+    /// The shell command the prompt showed up in, and its number.
+    prompt: Option<(u64, u32)>,
+    /// A shell command whose REPL marks its own cells (no guessing there).
+    marked: Option<u64>,
+}
+
+/// A cell found on screen: number, code, grid lines of its prompt and of
+/// the line above the next prompt, and whether it raised.
+#[derive(Debug, PartialEq)]
+struct SeenCell {
+    n: u32,
+    code: String,
+    first: i32,
+    last: i32,
+    failed: bool,
+}
+
+/// Cell `n`, whose prompt is somewhere above grid line `cursor` (the next prompt).
+fn seen_cell<T>(term: &Term<T>, n: u32, cursor: i32) -> Option<SeenCell> {
+    let top = -(term.grid().history_size() as i32);
+    // The prompt of cell n: the nearest line above that starts with it.
+    let mut start = None;
+    let mut l = cursor - 1;
+    while l >= top.max(cursor - 5000) {
+        let (t, _) = row_text(term, l);
+        if ipython_prompt(&t).is_some_and(|(k, _)| k == n) {
+            start = Some(l);
+            break;
+        }
+        l -= 1;
+    }
+    let start = start?;
+    let lines = logical_lines(term, start, cursor - 1);
+    let (_, code0) = ipython_prompt(&lines[0].1)?;
+    let mut code = vec![code0.to_string()];
+    let mut k = 1;
+    while let Some(more) = lines.get(k).and_then(|(_, t)| ipython_more(t)) {
+        code.push(more.to_string());
+        k += 1;
+    }
+    let code = code.join("\n").trim_end().to_string();
+    if code.trim().is_empty() {
+        return None;
+    }
+    // Its output runs up to the next prompt (the same number again after an
+    // empty Enter or Ctrl-C at the prompt, or the one at the cursor).
+    let end = lines[k..].iter().position(|(_, t)| ipython_prompt(t).is_some()).map(|i| k + i).unwrap_or(lines.len());
+    let output: Vec<String> = lines[k..end].iter().map(|(_, t)| t.clone()).collect();
+    let last = lines.get(end).map(|(l, _)| l - 1).unwrap_or(cursor - 1);
+    Some(SeenCell { n, code, first: start, last, failed: ipython_error(&output) })
+}
+
 /// Packed line-editor state shared with the snapshotter: `cursor << 32 | len`, NO_EDIT = none.
 pub type EditState = Arc<std::sync::atomic::AtomicU64>;
 pub const NO_EDIT: u64 = u64::MAX;
+
+/// When Enter was last typed in the tab (Unix ms): when a cell seen on
+/// screen started.
+pub type LastEnter = Arc<std::sync::atomic::AtomicU64>;
 
 pub fn decode_edit(v: u64) -> Option<(u32, u32)> {
     if v == NO_EDIT { None } else { Some(((v >> 32) as u32, v as u32)) }
@@ -240,6 +374,7 @@ pub fn spawn_reader<T, F, N>(
     file: File,
     term: Arc<FairMutex<Term<T>>>,
     edit: EditState,
+    last_enter: LastEnter,
     logs: crate::logbuf::Shared,
     mut notify: F,
     next_block: N,
@@ -260,6 +395,7 @@ where
             // Blocks running, innermost last: the shell's command and the
             // cells a REPL inside it marks (with their `src`).
             let mut open: Vec<(u64, Option<String>)> = Vec::new();
+            let mut repl = ReplWatch::default();
             'outer: loop {
                 // Wait for data (or for a synchronized-update timeout).
                 let timeout_ms = parser
@@ -312,7 +448,10 @@ where
                                 place_mark(&mut term, cmd_mark(id));
                                 logs.boundary();
                                 let parent = open.last().map(|b| b.0);
-                                notify(ReaderEvent::BlockStart { id, command: cmd, parent, source: src.clone(), cell });
+                                if src.is_some() {
+                                    repl.marked = open.iter().rev().find(|b| b.1.is_none()).map(|b| b.0);
+                                }
+                                notify(ReaderEvent::BlockStart { id, command: cmd, parent, source: src.clone(), cell, started: None });
                                 open.push((id, src));
                             }
                             OscMark::CommandEnd { exit, src } => {
@@ -332,6 +471,7 @@ where
                     }
                     parser.advance(&mut *term, &data[start..]);
                     logs.feed(&data[start..], open.last().map(|b| b.0));
+                    watch_repl(&mut repl, &mut term, &open, &last_enter, &next_block, &mut notify);
                     drop(logs);
                     drop(term);
                     total += n;
@@ -346,6 +486,45 @@ where
             notify(ReaderEvent::Exit);
         })
         .expect("spawn pty reader");
+}
+
+/// Look at the cursor line for an IPython prompt: a new number ends the
+/// previous cell, reported as a block inside the shell's command.
+fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
+    repl: &mut ReplWatch,
+    term: &mut Term<T>,
+    open: &[(u64, Option<String>)],
+    last_enter: &LastEnter,
+    next_block: &N,
+    notify: &mut F,
+) {
+    // Only inside a command the shell runs, and not one whose REPL marks cells.
+    let Some(&(shell_cmd, _)) = open.iter().rev().find(|b| b.1.is_none()) else {
+        repl.prompt = None;
+        return;
+    };
+    if repl.marked == Some(shell_cmd) || open.last().is_some_and(|b| b.1.is_some()) {
+        return;
+    }
+    let cursor = term.grid().cursor.point.line.0;
+    let (line, _) = row_text(term, cursor);
+    let Some((n, _)) = ipython_prompt(&line) else { return };
+    let prev = repl.prompt.replace((shell_cmd, n));
+    let Some((_, k)) = prev.filter(|&(cmd, k)| cmd == shell_cmd && k != n) else { return };
+    let Some(cell) = seen_cell(term, k, cursor) else { return };
+    let id = next_block();
+    place_mark_at(term, cell.first, cmd_mark(id));
+    place_mark_at(term, cell.last, end_mark(id));
+    let enter = last_enter.load(Ordering::Relaxed);
+    notify(ReaderEvent::BlockStart {
+        id,
+        command: cell.code,
+        parent: Some(shell_cmd),
+        source: Some("ipython".into()),
+        cell: Some(cell.n),
+        started: (enter > 0).then_some(enter),
+    });
+    notify(ReaderEvent::BlockEnd { id, exit: Some(cell.failed as i32) });
 }
 
 /// Pop the blocks down to and including the innermost one from `src` (None:
@@ -440,5 +619,31 @@ mod tests {
         let closed: Vec<u64> = close_to(&mut open, None).into_iter().map(|b| b.0).collect();
         assert_eq!(closed, vec![2, 1]);
         assert!(open.is_empty());
+    }
+
+    #[test]
+    fn ipython_screen_parsing() {
+        assert_eq!(ipython_prompt("In [12]: x = 1"), Some((12, "x = 1")));
+        assert_eq!(ipython_prompt("In [3]:"), Some((3, "")));
+        assert_eq!(ipython_prompt("Out[3]: 4"), None);
+        assert_eq!(ipython_more("   ...:     return 1"), Some("    return 1"));
+        assert!(ipython_error(&["ZeroDivisionError: division by zero".into()]));
+        assert!(ipython_error(&["Cell In[2], line 1".into(), "SyntaxError: invalid syntax".into()]));
+        assert!(ipython_error(&["ValueError".into()]));
+        assert!(!ipython_error(&["Out[3]: 'no Error here'".into(), "42".into()]));
+    }
+
+    #[test]
+    fn finds_cells_on_screen() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, test::TermSize};
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 20), VoidListener);
+        let mut p: Processor = Processor::new();
+        p.advance(&mut term, b"In [1]: def f():\r\n   ...:     return 1/0\r\n   ...: \r\n\r\nIn [2]: f()\r\n----\r\nZeroDivisionError: division by zero\r\n\r\nIn [3]: ");
+        let cursor = term.grid().cursor.point.line.0;
+        let c = seen_cell(&term, 2, cursor).unwrap();
+        assert_eq!((c.n, c.code.as_str(), c.failed), (2, "f()", true));
+        let c = seen_cell(&term, 1, cursor).unwrap();
+        assert_eq!((c.code.as_str(), c.failed), ("def f():\n    return 1/0", false));
     }
 }
