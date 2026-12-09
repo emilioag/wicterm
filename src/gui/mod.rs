@@ -305,6 +305,9 @@ struct Overlay {
     rename: Option<TextField>,
 }
 
+/// A terminal selection: anchor and head, each (column, scrollback line).
+type Sel = ((u16, i64), (u16, i64));
+
 /// Global command-history search (⌘R).
 struct HistOverlay {
     query: TextField,
@@ -454,12 +457,16 @@ struct App {
     mouse: (f32, f32),
     mouse_buttons: u8,
     selecting: bool,
-    selection: Option<((u16, u16), (u16, u16))>,
+    /// Terminal selection: (column, line from the top of the scrollback), so
+    /// it stays put while the view scrolls and can be larger than the screen.
+    selection: Option<Sel>,
+    /// Last scroll made by dragging a selection past the terminal's edge.
+    sel_autoscroll: Option<Instant>,
     last_click: Option<(Instant, Hit)>,
     /// Where we just moved the shell's cursor to (until a frame confirms it).
     expected_cursor: Option<(usize, Instant)>,
     /// Keyboard selection: (anchor, head, selection it produced).
-    kbd_sel: Option<(usize, usize, Option<((u16, u16), (u16, u16))>)>,
+    kbd_sel: Option<(usize, usize, Option<Sel>)>,
     /// Multi-click tracking in the terminal: (time, cell, count).
     term_click: Option<(Instant, (u16, u16), u8)>,
     press_cell: Option<(u16, u16)>,
@@ -602,6 +609,7 @@ impl App {
             mouse_buttons: 0,
             selecting: false,
             selection: None,
+            sel_autoscroll: None,
             last_click: None,
             expected_cursor: None,
             kbd_sel: None,
@@ -1207,6 +1215,13 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
+        // Larger than the view: the daemon has the scrollback.
+        if self.selection.is_some() && !self.sel_in_view() {
+            if let (Some(tab), Some((start, end))) = (self.active_tab(), self.sel_abs_range()) {
+                self.send(ClientMsg::SelectionText { tab, start, end });
+            }
+            return;
+        }
         let Some(text) = self.selection_text() else { return };
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
             Ok(()) => self.toast("copied"),
@@ -1327,7 +1342,8 @@ impl App {
 
     fn set_selection_lin(&mut self, s: usize, e: usize) {
         let Some(f) = self.frame.as_ref() else { return };
-        self.selection = (s < e).then(|| (edit::pos(f, s), edit::pos(f, edit::prev(f, e).max(s))));
+        let sel = (s < e).then(|| (edit::pos(f, s), edit::pos(f, edit::prev(f, e).max(s))));
+        self.selection = sel.map(|(a, b)| (self.to_abs(a), self.to_abs(b)));
         self.redraw();
     }
 
@@ -1424,8 +1440,10 @@ impl App {
                                 self.kbd_sel = None;
                             }
                             None => {
+                                // Everything: the scrollback and the screen.
                                 if let Some(f) = &self.frame {
-                                    self.selection = Some(((0, 0), (f.cols - 1, f.rows - 1)));
+                                    let bottom = self.sel_base() + f.rows as i64 - 1;
+                                    self.selection = Some(((0, 0), (f.cols - 1, bottom)));
                                     self.redraw();
                                 }
                             }
@@ -1462,10 +1480,76 @@ impl App {
 
     // -------------------------------------------------------------- selection
 
-    fn sel_range(&self) -> Option<((u16, u16), (u16, u16))> {
+    /// Scrollback line of the view's first row.
+    fn sel_base(&self) -> i64 {
+        self.frame.as_ref().map(|f| f.history as i64 - f.display_offset as i64).unwrap_or(0)
+    }
+
+    /// A cell of the view in scrollback coordinates.
+    fn to_abs(&self, c: (u16, u16)) -> (u16, i64) {
+        (c.0, self.sel_base() + c.1 as i64)
+    }
+
+    /// The selection, start first, in scrollback coordinates.
+    fn sel_abs_range(&self) -> Option<Sel> {
         let (a, b) = self.selection?;
-        let key = |p: (u16, u16)| (p.1, p.0);
+        let key = |p: (u16, i64)| (p.1, p.0);
         Some(if key(a) <= key(b) { (a, b) } else { (b, a) })
+    }
+
+    /// The part of the selection in view, in view cells (None: none of it).
+    fn sel_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (s, e) = self.sel_abs_range()?;
+        let f = self.frame.as_ref()?;
+        let base = self.sel_base();
+        let (rows, cols) = (f.rows as i64, f.cols);
+        let (sr, er) = (s.1 - base, e.1 - base);
+        if er < 0 || sr >= rows {
+            return None;
+        }
+        let s = if sr < 0 { (0, 0) } else { (s.0, sr as u16) };
+        let e = if er >= rows { (cols - 1, (rows - 1) as u16) } else { (e.0, er as u16) };
+        Some((s, e))
+    }
+
+    /// The view cell a selection being dragged reaches: the pointer's, or
+    /// the nearest on the terminal's edge when it is outside.
+    fn sel_cell_at(&self, (x, y): (f32, f32)) -> Option<(u16, u16)> {
+        let l = self.layout()?;
+        let (cw, ch) = self.r.as_ref()?.cell(FontArea::Terminal);
+        let right = l.grid_x + l.cols as f32 * cw - 1.0;
+        let bottom = l.grid_y + l.rows as f32 * ch - 1.0;
+        let x = x.clamp(l.grid_x, right.max(l.grid_x)).min(l.term.x + l.term.w - 1.0);
+        let y = y.clamp(l.grid_y, bottom.max(l.grid_y)).min(l.term.y + l.term.h - 1.0);
+        self.cell_at(x, y)
+    }
+
+    /// Dragging a selection above or below the terminal scrolls it (a line
+    /// per move, at most every 40 ms), so it can grow past the screen.
+    fn selection_autoscroll(&mut self) {
+        let (Some(l), Some(tab), Some(f)) = (self.layout(), self.active_tab(), self.frame.as_ref()) else { return };
+        if f.mode & mode::ALT_SCREEN != 0 || self.sel_autoscroll.is_some_and(|t| t.elapsed() < Duration::from_millis(40)) {
+            return;
+        }
+        let ch = self.r.as_ref().map(|r| r.cell(FontArea::Terminal).1).unwrap_or(16.0);
+        let y = self.mouse.1;
+        let bottom = l.grid_y + f.rows as f32 * ch;
+        let delta = if y < l.grid_y && f.display_offset < f.history {
+            1
+        } else if y > bottom && f.display_offset > 0 {
+            -1
+        } else {
+            return;
+        };
+        self.sel_autoscroll = Some(Instant::now());
+        self.send(ClientMsg::Scroll { tab, delta });
+    }
+
+    /// The whole selection is in view.
+    fn sel_in_view(&self) -> bool {
+        let (Some((s, e)), Some(f)) = (self.sel_abs_range(), self.frame.as_ref()) else { return false };
+        let base = self.sel_base();
+        s.1 >= base && e.1 < base + f.rows as i64
     }
 
     fn is_selected(&self, range: Option<((u16, u16), (u16, u16))>, col: u16, row: u16) -> bool {
@@ -1550,14 +1634,15 @@ impl App {
                     // Shift+click extends the selection (or selects from the cursor).
                     let anchor = match self.selection {
                         Some((a, _)) => Some(a),
-                        None => self.prompt_frame().map(|f| f.cursor),
+                        None => self.prompt_frame().map(|f| self.to_abs(f.cursor)),
                     };
                     if let Some(a) = anchor {
-                        self.selection = Some((a, cell));
+                        self.selection = Some((a, self.to_abs(cell)));
                         return;
                     }
                 }
-                self.selection = Some((cell, cell));
+                let c = self.to_abs(cell);
+                self.selection = Some((c, c));
             }
         }
     }
@@ -1916,15 +2001,23 @@ impl App {
             }
             ServerMsg::Frame(f) => {
                 if Some(f.tab) == self.active_tab() {
-                    if let Some(old) = &self.frame {
-                        if old.tab != f.tab || old.display_offset != f.display_offset {
-                            self.selection = None;
-                        }
+                    // The selection is in scrollback lines: scrolling keeps it.
+                    if self.frame.as_ref().is_some_and(|old| old.tab != f.tab) {
+                        self.selection = None;
                     }
+                    let scrolled = self.frame.as_ref().is_some_and(|old| old.display_offset != f.display_offset);
                     if self.expected_cursor.is_some_and(|(want, _)| edit::cursor(&f) == want) {
                         self.expected_cursor = None;
                     }
                     self.frame = Some(f);
+                    // Dragging a selection with the wheel turning: it follows
+                    // the text now under the pointer.
+                    if scrolled
+                        && self.selecting
+                        && let (Some(c), Some((a, _))) = (self.sel_cell_at(self.mouse), self.selection)
+                    {
+                        self.selection = Some((a, self.to_abs(c)));
+                    }
                     if let (Some(w), Some(l), Some(fr)) = (&self.window, self.layout(), &self.frame) {
                         let r = self.r.as_ref().unwrap();
                         let (cw, ch) = r.cell(FontArea::Terminal);
@@ -1959,7 +2052,7 @@ impl App {
             ServerMsg::Clipboard(text) => {
                 let n = text.lines().count();
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-                    Ok(()) => self.toast(format!("copied output ({n} line{})", if n == 1 { "" } else { "s" })),
+                    Ok(()) => self.toast(format!("copied ({n} line{})", if n == 1 { "" } else { "s" })),
                     Err(e) => self.toast(format!("clipboard: {e}")),
                 }
             }
@@ -3856,10 +3949,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 if self.selecting {
-                    if let (Some(c), Some((a, _))) = (self.cell_at(self.mouse.0, self.mouse.1), self.selection) {
-                        self.selection = Some((a, c));
+                    if let (Some(c), Some((a, _))) = (self.sel_cell_at(self.mouse), self.selection) {
+                        self.selection = Some((a, self.to_abs(c)));
                         self.redraw();
                     }
+                    self.selection_autoscroll();
                 } else if self.mouse_buttons & 1 != 0
                     && self.mouse_mode() & (mode::MOUSE_DRAG | mode::MOUSE_MOTION) != 0
                 {
@@ -3957,6 +4051,17 @@ impl ApplicationHandler<UserEvent> for App {
                     self.mouse_buttons |= 1 << bcode;
                 } else {
                     self.mouse_buttons &= !(1 << bcode);
+                }
+                // A selection dragged out of the terminal ends wherever the
+                // button comes up (title bar, sidebar, editor…).
+                if !pressed
+                    && bcode == 0
+                    && self.selecting
+                    && !self.layout().is_some_and(|l| l.term.contains(x, y) && y >= l.grid_y)
+                {
+                    self.selecting = false;
+                    self.redraw();
+                    return;
                 }
                 if self.menu.is_some() {
                     if pressed && bcode == 0 {

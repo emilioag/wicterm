@@ -113,6 +113,8 @@ pub enum Pick {
     DlgAddDocker(u16),
     /// Dialog: Docker file n of the project picked for the File field.
     DlgFile(u16),
+    /// Dialog: toggle configuration n of the Depends on menu.
+    DlgDep(u16),
     /// Restart the editor's language server in the Docker environment.
     LspRestart,
 }
@@ -159,6 +161,10 @@ pub struct Run {
     /// The last command line typed in the run tab (to tell it from what the
     /// user ran there afterwards: a coding agent, an editor…).
     typed: Option<String>,
+    /// run.toml's `detect_configurations = false`: only its own configurations.
+    hide_detected: bool,
+    /// run.toml can't be read: why (told once per change).
+    pub toml_error: Option<String>,
     /// What the user chose (configuration id, environment name). While it is
     /// missing (a scan in progress, a Docker file not found yet) a default is
     /// shown; when it shows up again it is selected again.
@@ -175,6 +181,9 @@ struct RunToml {
     docker: Vec<super::docker::Spec>,
     /// Also look for compose files and Dockerfiles in the project (default true).
     detect_docker: Option<bool>,
+    /// Offer the configurations found in the project (and Current File) in
+    /// the run menu, besides these (default true). Environments are still found.
+    detect_configurations: Option<bool>,
 }
 
 /// Docker environments written in run.toml, and whether to look for more.
@@ -189,6 +198,28 @@ fn load_toml(root: &Path) -> RunToml {
         log::warn!("run.toml: {e}");
         RunToml::default()
     })
+}
+
+/// What is wrong with the project's run.toml, if it can't be read: "line 3:
+/// expected …". Nothing in it is used meanwhile, and the dialog won't write it.
+pub(super) fn toml_error(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(".wicterm/run.toml")).ok()?;
+    let e = toml::from_str::<RunToml>(&text).err()?;
+    let line = e.span().map(|s| text[..s.start.min(text.len())].lines().count().max(1));
+    let msg = e.message().trim().to_string();
+    Some(match line {
+        Some(n) => format!("line {n}: {msg}"),
+        None => msg,
+    })
+}
+
+/// run.toml asks for the detected configurations to be left out.
+pub(super) fn detected_hidden(root: &Path) -> bool {
+    hide_detected(root)
+}
+
+fn hide_detected(root: &Path) -> bool {
+    load_toml(root).detect_configurations == Some(false)
 }
 
 #[derive(serde::Deserialize)]
@@ -838,6 +869,12 @@ impl App {
                 let shallow = Some(root.as_path()) == dirs::home_dir().as_deref() || root == Path::new("/");
                 let auto = self.cfg.run.detect;
                 let (user, other, envs, toml_env) = detect(root, shallow, auto);
+                self.run.hide_detected = hide_detected(root);
+                let err = toml_error(root);
+                if err.is_some() && err != self.run.toml_error {
+                    self.toast(format!(".wicterm/run.toml can't be read, {}", err.as_deref().unwrap_or("")));
+                }
+                self.run.toml_error = err;
                 self.run.user = user;
                 self.run.other = other;
                 self.run.envs = envs;
@@ -877,7 +914,17 @@ impl App {
     /// All configurations, in menu order: hand-written, Python, the rest.
     fn run_compose(&mut self) {
         let r = &mut self.run;
-        r.configs = r.user.iter().chain(&r.py).chain(&r.other).cloned().collect();
+        r.configs = if r.hide_detected {
+            r.user.clone()
+        } else {
+            r.user.iter().chain(&r.py).chain(&r.other).cloned().collect()
+        };
+    }
+
+    /// The detected configurations (offered by the dialog's "+"), shown in
+    /// the menu or not.
+    pub(super) fn run_detected(&self) -> Vec<RunConfig> {
+        self.run.py.iter().chain(&self.run.other).cloned().collect()
     }
 
     /// Look at the project's Python files on a background thread.
@@ -912,7 +959,7 @@ impl App {
         self.run_compose();
         self.run_finish();
         // An open dialog offers the detected ones as templates.
-        let templates: Vec<RunConfig> = self.run.configs.iter().filter(|c| !c.id.starts_with("user:")).cloned().collect();
+        let templates = self.run_detected();
         if let Some(d) = &mut self.run_dialog {
             d.templates = templates;
         }
@@ -923,7 +970,8 @@ impl App {
     fn run_finish(&mut self) {
         // Current File goes first among the detected ones.
         self.run.configs.retain(|c| c.id != "current");
-        if let Some(c) = self.files.get(self.active_file).filter(|f| f.untitled == 0).and_then(|f| current_file_config(&f.path)) {
+        if !self.run.hide_detected
+            && let Some(c) = self.files.get(self.active_file).filter(|f| f.untitled == 0).and_then(|f| current_file_config(&f.path)) {
             let at = self.run.configs.iter().position(|c| !c.id.starts_with("user:")).unwrap_or(self.run.configs.len());
             self.run.configs.insert(at, c);
         }
@@ -1237,7 +1285,9 @@ impl App {
                 self.run_save_selection();
             }
             Pick::Edit => self.run_dialog_open(),
-            Pick::DlgAdd(_) | Pick::DlgEnv(_) | Pick::DlgAddDocker(_) | Pick::DlgFile(_) => self.run_dialog_pick(pick),
+            Pick::DlgAdd(_) | Pick::DlgEnv(_) | Pick::DlgAddDocker(_) | Pick::DlgFile(_) | Pick::DlgDep(_) => {
+                self.run_dialog_pick(pick)
+            }
             Pick::LspRestart => {
                 if let Some(root) = self.run.root.clone() {
                     // Library files copied out of the container may be stale.
@@ -1408,6 +1458,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependencies_example_loads() {
+        let root = std::env::temp_dir().join(format!("wicterm-deps-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".wicterm")).unwrap();
+        let example = "[[run]]\nname = \"Postgres\"\ncommand = \"docker compose up postgres\"\npython = false   # not Python\nready = \"port:5432\"\n\n[[run]]\nname = \"Django\"\ncommand = \"python manage.py runserver\"\nenvironment = \"Docker: django (docker/local.yml)\"\ndepends_on = [\"Postgres\", \"Redis\"]\n";
+        std::fs::write(root.join(".wicterm/run.toml"), format!("detect_configurations = false\n{example}")).unwrap();
+        let (_, configs) = load_user(&root);
+        assert_eq!(configs.len(), 2, "{configs:?}");
+        assert_eq!(configs[1].depends_on, vec!["Postgres".to_string(), "Redis".to_string()]);
+        assert!(hide_detected(&root) && toml_error(&root).is_none());
+        // Pasted with the Markdown fence: an error naming the line.
+        std::fs::write(root.join(".wicterm/run.toml"), format!("```toml\n{example}```\n")).unwrap();
+        assert!(toml_error(&root).is_some_and(|e| e.starts_with("line 1:")), "{:?}", toml_error(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn finds_fastapi_and_venv() {

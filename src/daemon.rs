@@ -741,6 +741,16 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                 }
             }
         }
+        ClientMsg::SelectionText { tab, start, end } => {
+            let Some((si, ti)) = find_tab(st, tab) else { return };
+            let text = selection_text(&st.sessions[si].tabs[ti].term.lock(), start, end);
+            let reply = if text.trim().is_empty() {
+                ServerMsg::Error("the selection is no longer in the scrollback".into())
+            } else {
+                ServerMsg::Clipboard(text)
+            };
+            send(st, cid, reply);
+        }
         ClientMsg::BlockOutput { tab, block } => {
             let Some((si, ti)) = find_tab(st, tab) else { return };
             let t = &st.sessions[si].tabs[ti];
@@ -1322,6 +1332,35 @@ fn line_text<T>(term: &Term<T>, l: i32) -> (String, bool) {
     (s, wrapped)
 }
 
+/// Text of a selection in scrollback coordinates (line 0 = the oldest line
+/// kept). A line that wraps onto the next is joined to it.
+fn selection_text<T>(term: &Term<T>, start: (u16, i64), end: (u16, i64)) -> String {
+    let history = term.grid().history_size() as i64;
+    let last = term.screen_lines() as i64 - 1;
+    let cols = term.columns();
+    let mut out = String::new();
+    for abs in start.1.max(0)..=end.1 {
+        let l = abs - history;
+        if l > last {
+            break;
+        }
+        let (text, wrapped) = line_text(term, l as i32);
+        let chars: Vec<char> = text.chars().collect();
+        let c0 = if abs == start.1 { start.0 as usize } else { 0 };
+        let c1 = if abs == end.1 { (end.0 as usize + 1).min(cols) } else { chars.len() };
+        let part: String = chars.get(c0.min(chars.len())..c1.min(chars.len())).map(|c| c.iter().collect()).unwrap_or_default();
+        if abs == end.1 || !wrapped {
+            out.push_str(part.trim_end());
+        } else {
+            out.push_str(&part);
+        }
+        if abs != end.1 && !wrapped {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The last `n` lines of text (scrollback + screen), without trailing blank lines.
 fn tail_text<T>(term: &Term<T>, n: usize) -> String {
     let top = -(term.grid().history_size() as i32);
@@ -1498,5 +1537,19 @@ mod mode_tests {
         assert_ne!(m & proto::mode::SGR_MOUSE, 0);
         p.advance(&mut term, b"\x1b[?1003l");
         assert_eq!(mode_bits(*term.mode()) & proto::mode::MOUSE_ANY, 0);
+    }
+
+    #[test]
+    fn selection_text_reaches_the_scrollback() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, test::TermSize};
+        let mut term = Term::new(Config::default(), &TermSize::new(10, 3), VoidListener);
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        // "0123456789abc" wraps onto a second row.
+        p.advance(&mut term, b"line one\r\nline two\r\n0123456789abc\r\nline four\r\nlast");
+        assert_eq!(term.grid().history_size(), 3);
+        // Line 0 is the oldest kept: from "one" to "four" (inclusive columns).
+        assert_eq!(selection_text(&term, (5, 0), (8, 4)), "one\nline two\n0123456789abc\nline four");
+        assert_eq!(selection_text(&term, (0, 5), (3, 5)), "last");
     }
 }

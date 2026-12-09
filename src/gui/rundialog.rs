@@ -30,6 +30,10 @@ pub enum DlgHit {
     Field(u8),
     /// The ▾ of the Docker File field: the project's Docker files.
     FileMenu,
+    /// The ▾ of the Depends on field: the other configurations, to tick.
+    DepsMenu,
+    /// "Detected configurations in the run menu".
+    DetectConfigs,
     /// "Detect Docker files in the project".
     Detect,
     Add,
@@ -100,6 +104,11 @@ pub struct Dialog {
     /// Selected Docker environment.
     dsel: Option<usize>,
     detect_docker: bool,
+    /// Offer the detected configurations in the run menu (run.toml's
+    /// `detect_configurations`).
+    detect_configs: bool,
+    /// What the Depends on menu offers, in its order.
+    dep_names: Vec<String>,
     /// Docker environments found in the project, offered by "+": (name, detail, entry).
     docker_templates: Vec<(String, String, Spec)>,
     /// The project's compose files and Dockerfiles (relative), for the File field.
@@ -117,8 +126,12 @@ pub struct Dialog {
 /// run.toml with the dialog's environment and configurations, keeping
 /// everything else written there by hand ([[docker]], detect_docker…).
 fn merged_toml(path: &Path, doc: &OutToml) -> Result<String, String> {
-    let mut table: toml::Table = std::fs::read_to_string(path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
-    for k in ["environment", "run", "docker", "detect_docker"] {
+    // A file that can't be read is never written over: what it says would be lost.
+    let mut table: toml::Table = match std::fs::read_to_string(path) {
+        Ok(t) => t.parse().map_err(|e: toml::de::Error| format!("run.toml can't be read ({}): fix it first", e.message().trim()))?,
+        Err(_) => toml::Table::new(),
+    };
+    for k in ["environment", "run", "docker", "detect_docker", "detect_configurations"] {
         table.remove(k);
     }
     let ours: toml::Table = toml::Table::try_from(doc).map_err(|e| e.to_string())?;
@@ -133,6 +146,9 @@ struct OutToml {
     /// Written only when off (on is the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     detect_docker: Option<bool>,
+    /// Written only when off (on is the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detect_configurations: Option<bool>,
     run: Vec<OutConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     docker: Vec<OutDocker>,
@@ -176,6 +192,11 @@ struct OutConfig {
 }
 
 /// "A=1; B=two words" → pairs (also accepts newlines or spaces between simple pairs).
+/// "DB, Redis" → names.
+fn dep_list(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
 fn parse_env(s: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
@@ -221,9 +242,16 @@ impl App {
             self.toast("cd to the project's folder first: the home folder can't be a project");
             return;
         };
+        // Opening it on a file it can't read would show nothing, and OK would
+        // write that over the file: open the file instead, to fix it.
+        if let Some(err) = run::toml_error(&root) {
+            self.toast(format!(".wicterm/run.toml can't be read, {err}: fix it here and open the dialog again"));
+            self.open_file(&root.join(".wicterm/run.toml"));
+            return;
+        }
         let (default_env, user) = run::load_user(&root);
         let mut entries: Vec<Entry> = user.iter().map(|c| entry_from(&root, c)).collect();
-        let templates: Vec<RunConfig> = self.run.configs.iter().filter(|c| !c.id.starts_with("user:")).cloned().collect();
+        let templates = self.run_detected();
         // Selected config is a detected one: offer it ready to edit, like IntelliJ's
         // "Save configuration" of a temporary one.
         let mut sel = (!entries.is_empty()).then_some(0);
@@ -238,6 +266,7 @@ impl App {
             }
         }
         let (specs, detect_docker) = run::docker_settings(&root);
+        let detect_configs = !run::detected_hidden(&root);
         let docker_templates = self
             .run
             .envs
@@ -257,6 +286,8 @@ impl App {
             docker: specs.iter().map(DockerEntry::from_spec).collect(),
             dsel: None,
             detect_docker,
+            detect_configs,
+            dep_names: Vec::new(),
             docker_templates,
             docker_files,
             focus: sel.map(|_| 0),
@@ -336,6 +367,33 @@ impl App {
             DlgHit::Field(f) => d.focus = Some(f),
             DlgHit::Inside => d.focus = None,
             DlgHit::Detect => d.detect_docker = !d.detect_docker,
+            DlgHit::DetectConfigs => d.detect_configs = !d.detect_configs,
+            DlgHit::DepsMenu => {
+                let Some(i) = d.sel else { return };
+                let me = d.entries[i].text(0);
+                let ticked: Vec<String> = dep_list(&d.entries[i].text(4));
+                let mut names: Vec<String> = d.entries.iter().map(|e| e.text(0)).filter(|n| !n.is_empty() && *n != me).collect();
+                for t in &d.templates {
+                    if !names.contains(&t.name) && t.name != me {
+                        names.push(t.name.clone());
+                    }
+                }
+                if names.is_empty() {
+                    d.error = Some("add the configurations it depends on first (+)".into());
+                    return;
+                }
+                let items = names
+                    .iter()
+                    .enumerate()
+                    .take(80)
+                    .map(|(k, n)| {
+                        let mark = if ticked.contains(n) { "☑" } else { "☐" };
+                        (format!("{mark} {n}"), MenuAction::Run(Pick::DlgDep(k as u16)))
+                    })
+                    .collect();
+                d.dep_names = names;
+                self.menu = Some(ContextMenu::new(anchor.0, anchor.1 + 4.0, items));
+            }
             DlgHit::FileMenu => {
                 if d.docker_files.is_empty() {
                     d.error = Some("no compose files or Dockerfiles found in the project".into());
@@ -454,6 +512,19 @@ impl App {
                 d.dsel = Some(d.docker.len() - 1);
                 d.focus = Some(if i == 0 { 1 } else { 0 });
             }
+            Pick::DlgDep(k) => {
+                let name = d.dep_names.get(k as usize).cloned();
+                if let (Some(n), Some(e)) = (name, d.sel.and_then(|s| d.entries.get_mut(s))) {
+                    let mut deps = dep_list(&e.fields[4].text());
+                    match deps.iter().position(|x| *x == n) {
+                        Some(i) => {
+                            deps.remove(i);
+                        }
+                        None => deps.push(n),
+                    }
+                    e.fields[4] = TextField::new(&deps.join(", "));
+                }
+            }
             Pick::DlgFile(i) => {
                 let file = d.docker_files.get(i as usize).cloned();
                 if let (Some(k), Some(f)) = (d.dsel, file) {
@@ -533,7 +604,7 @@ impl App {
                 environment: e.environment.clone().filter(|_| e.python),
                 python: (!e.python).then_some(false),
                 env: env.into_iter().collect(),
-                depends_on: e.text(4).split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                depends_on: dep_list(&e.text(4)),
                 ready: (!ready.is_empty()).then_some(ready),
             });
         }
@@ -575,6 +646,7 @@ impl App {
         let doc = OutToml {
             environment: d.default_env.clone(),
             detect_docker: (!d.detect_docker).then_some(false),
+            detect_configurations: (!d.detect_configs).then_some(false),
             run: out,
             docker,
         };
@@ -595,6 +667,12 @@ impl App {
             let _ = super::project::create(&root);
         }
         let _ = std::fs::create_dir_all(root.join(".wicterm"));
+        // The previous version, in case the dialog dropped something.
+        if let Ok(old) = std::fs::read_to_string(&path)
+            && old != text
+        {
+            let _ = std::fs::write(root.join(".wicterm/run.toml.bak"), old);
+        }
         if let Err(e) = std::fs::write(&path, text) {
             if let Some(d) = &mut self.run_dialog {
                 d.error = Some(format!("{}: {e}", path.display()));
@@ -663,7 +741,7 @@ impl App {
         let ic = self.icons(r);
         let lcols = ((lw - cw * 4.0) / cw).max(4.0) as usize;
         // The bottom row is the Docker detection switch.
-        let list_end = foot - item_h - cw * 0.5;
+        let list_end = foot - 2.0 * item_h - cw * 0.5;
         if d.entries.is_empty() {
             r.text(x + cw, iy + (item_h - ch) / 2.0, "No configurations.", muted, false, lcols + 2);
             r.text(x + cw, iy + item_h + (item_h - ch) / 2.0, "Click + to add one.", muted, false, lcols + 2);
@@ -732,6 +810,18 @@ impl App {
             r.text(rect.x + cw * 2.8, ty, "Detect Docker files", fg, false, lcols);
             hits.push((rect, Hit::RunDlg(DlgHit::Detect)));
         }
+        {
+            // Above it: whether the menu also lists what is found in the project.
+            let rect = Rect { x: x + cw * 0.4, y: foot - 2.0 * item_h - cw * 0.3, w: lw - cw * 0.8, h: item_h };
+            if rect.contains(mx, my) {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * s).round(), with_alpha(fg, 0.07));
+            }
+            let ty = rect.y + (item_h - ch) / 2.0;
+            let on = d.detect_configs;
+            r.text(rect.x + cw * 0.6, ty, if on { "☑" } else { "☐" }, if on { accent } else { muted }, false, 1);
+            r.text(rect.x + cw * 2.8, ty, "Detected configurations", fg, false, lcols);
+            hits.push((rect, Hit::RunDlg(DlgHit::DetectConfigs)));
+        }
 
         // Right: the selected configuration's fields.
         let fx = x + lw + pad;
@@ -747,7 +837,7 @@ impl App {
                 "e.g. uvicorn app.main:app --reload",
                 "relative to the project (empty = root)",
                 "KEY=value; OTHER=value",
-                "configurations started first: DB, Redis",
+                "▾ to pick the configurations started first",
                 "as a dependency: port:5432 or 5s (empty = at once)",
             ];
             for (k, label) in FIELDS.iter().enumerate() {
@@ -758,17 +848,28 @@ impl App {
                 r.rrect(b.x, b.y, b.w, b.h, (5.0 * s).round(), if focused { accent } else { mix(bg, fg, 0.16) });
                 r.rrect(b.x + s, b.y + s, b.w - 2.0 * s, b.h - 2.0 * s, (5.0 * s).round() - s, mix(bg, [0.0, 0.0, 0.0, 1.0], 0.2));
                 let tx = b.x + cw * 0.7;
+                // Depends on: a ▾ to tick configurations instead of typing names.
+                let deps = k == 4;
+                let cols = if deps { box_cols.saturating_sub(3) } else { box_cols };
                 if focused {
-                    e.fields[k].draw(r, tx, ty, box_cols, fg, accent, false);
+                    e.fields[k].draw(r, tx, ty, cols, fg, accent, false);
                 } else {
                     let t = e.fields[k].text();
                     if t.is_empty() {
-                        r.text(tx, ty, hints[k], with_alpha(muted, 0.6), false, box_cols);
+                        r.text(tx, ty, hints[k], with_alpha(muted, 0.6), false, cols);
                     } else {
-                        r.text(tx, ty, &t, fg, false, box_cols);
+                        r.text(tx, ty, &t, fg, false, cols);
                     }
                 }
                 hits.push((b, Hit::RunDlg(DlgHit::Field(k as u8))));
+                if deps {
+                    let bb = Rect { x: b.x + b.w - cw * 2.6, y: b.y, w: cw * 2.6, h: b.h };
+                    if bb.contains(mx, my) {
+                        r.rrect(bb.x, bb.y, bb.w, bb.h, (5.0 * s).round(), with_alpha(fg, 0.12));
+                    }
+                    r.text(bb.x + cw * 0.8, ty, "▾", fg, false, 1);
+                    hits.push((bb, Hit::RunDlg(DlgHit::DepsMenu)));
+                }
                 fy += field_h + ch * 0.6;
             }
             // Python environment: a drop-down.
@@ -952,6 +1053,7 @@ mod tests {
         let doc = OutToml {
             environment: Some(".venv".into()),
             detect_docker: Some(false),
+            detect_configurations: None,
             docker: vec![OutDocker::from(Spec { file: "ops/compose.dev.yml".into(), services: vec!["api".into()], ..Default::default() })],
             run: vec![OutConfig {
                 name: "api".into(),
@@ -979,6 +1081,17 @@ mod tests {
         assert_eq!(c.env, vec![("PORT".to_string(), "8000".to_string())]);
         assert!(c.python);
         assert_eq!((c.depends_on.clone(), c.ready.as_deref()), (vec!["DB".to_string()], Some("port:8000")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_toml_is_not_written_over() {
+        let root = std::env::temp_dir().join(format!("wicterm-rundlg-bad-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".wicterm")).unwrap();
+        let path = root.join(".wicterm/run.toml");
+        std::fs::write(&path, "```toml\n[[run]]\nname = \"x\"\n").unwrap();
+        let doc = OutToml { environment: None, detect_docker: None, detect_configurations: Some(false), run: vec![], docker: vec![] };
+        assert!(merged_toml(&path, &doc).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

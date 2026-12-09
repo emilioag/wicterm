@@ -300,13 +300,61 @@ fn ipython_error(output: &[String]) -> bool {
     })
 }
 
-/// IPython cells seen on screen, for an IPython that doesn't mark them
-/// itself (inside Docker, over ssh, without wicterm's startup file): when
-/// the prompt's number changes, the previous cell is over.
+/// `>>> ` at the start of a line (Python's own REPL, bpython, ptpython's
+/// classic prompt): the code after it.
+pub fn python_prompt(line: &str) -> Option<&str> {
+    line.strip_prefix(">>> ").or_else(|| (line == ">>>").then_some(""))
+}
+
+/// `... ` continuation line of the Python REPL: the code after it.
+fn python_more(line: &str) -> Option<&str> {
+    line.strip_prefix("... ").or_else(|| (line == "...").then_some(""))
+}
+
+/// The REPLs whose cells are recognised on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dialect {
+    /// `In [n]: ` / `   ...: ` (IPython, ptipython, jupyter console).
+    IPython,
+    /// `>>> ` / `... ` (python, manage.py shell(_plus) without IPython, bpython).
+    Python,
+}
+
+impl Dialect {
+    fn source(self) -> &'static str {
+        match self {
+            Dialect::IPython => "ipython",
+            Dialect::Python => "python",
+        }
+    }
+
+    /// The code after a prompt of this REPL (any cell's).
+    fn prompt(self, line: &str) -> Option<&str> {
+        match self {
+            Dialect::IPython => ipython_prompt(line).map(|p| p.1),
+            Dialect::Python => python_prompt(line),
+        }
+    }
+
+    fn more(self, line: &str) -> Option<&str> {
+        match self {
+            Dialect::IPython => ipython_more(line),
+            Dialect::Python => python_more(line),
+        }
+    }
+}
+
+/// Cells of a REPL that doesn't mark them itself (IPython inside Docker or
+/// over ssh, without wicterm's startup file; Python's own REPL), seen on
+/// screen: IPython's cell is over when the prompt's number changes;
+/// Python's when an empty `>>>` shows up again after something else.
 #[derive(Default)]
 struct ReplWatch {
-    /// The shell command the prompt showed up in, and its number.
+    /// The shell command the prompt showed up in, and IPython's number.
     prompt: Option<(u64, u32)>,
+    /// Python's REPL: the shell command, whether the cursor line was an
+    /// empty `>>>` when last looked at, and the cells counted so far.
+    python: Option<(u64, bool, u32)>,
     /// A shell command whose REPL marks its own cells (no guessing there).
     marked: Option<u64>,
 }
@@ -322,15 +370,20 @@ struct SeenCell {
     failed: bool,
 }
 
-/// Cell `n`, whose prompt is somewhere above grid line `cursor` (the next prompt).
-fn seen_cell<T>(term: &Term<T>, n: u32, cursor: i32) -> Option<SeenCell> {
+/// The last cell of `dialect` above grid line `cursor` (the next prompt),
+/// numbered `n`; for IPython the one whose prompt shows `n`.
+fn seen_cell<T>(term: &Term<T>, dialect: Dialect, n: u32, cursor: i32) -> Option<SeenCell> {
     let top = -(term.grid().history_size() as i32);
-    // The prompt of cell n: the nearest line above that starts with it.
+    let is_start = |t: &str| match dialect {
+        Dialect::IPython => ipython_prompt(t).is_some_and(|(k, _)| k == n),
+        Dialect::Python => python_prompt(t).is_some(),
+    };
+    // The cell's prompt: the nearest such line above.
     let mut start = None;
     let mut l = cursor - 1;
     while l >= top.max(cursor - 5000) {
         let (t, _) = row_text(term, l);
-        if ipython_prompt(&t).is_some_and(|(k, _)| k == n) {
+        if is_start(&t) {
             start = Some(l);
             break;
         }
@@ -338,10 +391,10 @@ fn seen_cell<T>(term: &Term<T>, n: u32, cursor: i32) -> Option<SeenCell> {
     }
     let start = start?;
     let lines = logical_lines(term, start, cursor - 1);
-    let (_, code0) = ipython_prompt(&lines[0].1)?;
+    let code0 = dialect.prompt(&lines[0].1)?;
     let mut code = vec![code0.to_string()];
     let mut k = 1;
-    while let Some(more) = lines.get(k).and_then(|(_, t)| ipython_more(t)) {
+    while let Some(more) = lines.get(k).and_then(|(_, t)| dialect.more(t)) {
         code.push(more.to_string());
         k += 1;
     }
@@ -351,7 +404,7 @@ fn seen_cell<T>(term: &Term<T>, n: u32, cursor: i32) -> Option<SeenCell> {
     }
     // Its output runs up to the next prompt (the same number again after an
     // empty Enter or Ctrl-C at the prompt, or the one at the cursor).
-    let end = lines[k..].iter().position(|(_, t)| ipython_prompt(t).is_some()).map(|i| k + i).unwrap_or(lines.len());
+    let end = lines[k..].iter().position(|(_, t)| dialect.prompt(t).is_some()).map(|i| k + i).unwrap_or(lines.len());
     let output: Vec<String> = lines[k..end].iter().map(|(_, t)| t.clone()).collect();
     let last = lines.get(end).map(|(l, _)| l - 1).unwrap_or(cursor - 1);
     Some(SeenCell { n, code, first: start, last, failed: ipython_error(&output) })
@@ -488,8 +541,8 @@ where
         .expect("spawn pty reader");
 }
 
-/// Look at the cursor line for an IPython prompt: a new number ends the
-/// previous cell, reported as a block inside the shell's command.
+/// Look at the cursor line for a REPL prompt: a cell that has just ended
+/// is reported as a block inside the shell's command.
 fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
     repl: &mut ReplWatch,
     term: &mut Term<T>,
@@ -501,6 +554,7 @@ fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
     // Only inside a command the shell runs, and not one whose REPL marks cells.
     let Some(&(shell_cmd, _)) = open.iter().rev().find(|b| b.1.is_none()) else {
         repl.prompt = None;
+        repl.python = None;
         return;
     };
     if repl.marked == Some(shell_cmd) || open.last().is_some_and(|b| b.1.is_some()) {
@@ -508,10 +562,24 @@ fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
     }
     let cursor = term.grid().cursor.point.line.0;
     let (line, _) = row_text(term, cursor);
-    let Some((n, _)) = ipython_prompt(&line) else { return };
-    let prev = repl.prompt.replace((shell_cmd, n));
-    let Some((_, k)) = prev.filter(|&(cmd, k)| cmd == shell_cmd && k != n) else { return };
-    let Some(cell) = seen_cell(term, k, cursor) else { return };
+    let ended = if let Some((n, _)) = ipython_prompt(&line) {
+        let prev = repl.prompt.replace((shell_cmd, n));
+        prev.filter(|&(cmd, k)| cmd == shell_cmd && k != n).map(|(_, k)| (Dialect::IPython, k))
+    } else {
+        // Python: an empty `>>>` after anything else (the cell's output, or
+        // a line typed at it) ends the cell above it.
+        let empty = line == ">>>";
+        let (cmd, was_empty, count) = repl.python.filter(|p| p.0 == shell_cmd).unwrap_or((shell_cmd, true, 0));
+        repl.python = Some((cmd, empty, count));
+        (empty && !was_empty).then_some((Dialect::Python, count + 1))
+    };
+    let Some((dialect, n)) = ended else { return };
+    let Some(cell) = seen_cell(term, dialect, n, cursor) else { return };
+    if dialect == Dialect::Python
+        && let Some(p) = &mut repl.python
+    {
+        p.2 = n;
+    }
     let id = next_block();
     place_mark_at(term, cell.first, cmd_mark(id));
     place_mark_at(term, cell.last, end_mark(id));
@@ -520,7 +588,7 @@ fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
         id,
         command: cell.code,
         parent: Some(shell_cmd),
-        source: Some("ipython".into()),
+        source: Some(dialect.source().into()),
         cell: Some(cell.n),
         started: (enter > 0).then_some(enter),
     });
@@ -641,9 +709,26 @@ mod tests {
         let mut p: Processor = Processor::new();
         p.advance(&mut term, b"In [1]: def f():\r\n   ...:     return 1/0\r\n   ...: \r\n\r\nIn [2]: f()\r\n----\r\nZeroDivisionError: division by zero\r\n\r\nIn [3]: ");
         let cursor = term.grid().cursor.point.line.0;
-        let c = seen_cell(&term, 2, cursor).unwrap();
+        let c = seen_cell(&term, Dialect::IPython, 2, cursor).unwrap();
         assert_eq!((c.n, c.code.as_str(), c.failed), (2, "f()", true));
-        let c = seen_cell(&term, 1, cursor).unwrap();
+        let c = seen_cell(&term, Dialect::IPython, 1, cursor).unwrap();
         assert_eq!((c.code.as_str(), c.failed), ("def f():\n    return 1/0", false));
+    }
+
+    #[test]
+    fn finds_python_repl_cells() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, test::TermSize};
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 20), VoidListener);
+        let mut p: Processor = Processor::new();
+        p.advance(&mut term, b">>> x = 41\r\n>>> for i in range(2):\r\n...     print(i)\r\n...\r\n0\r\n1\r\n>>> 1/0\r\nTraceback (most recent call last):\r\nZeroDivisionError: division by zero\r\n>>> ");
+        let cursor = term.grid().cursor.point.line.0;
+        let c = seen_cell(&term, Dialect::Python, 3, cursor).unwrap();
+        assert_eq!((c.code.as_str(), c.failed), ("1/0", true));
+        // The cell before: from its own prompt up to the next one.
+        let c = seen_cell(&term, Dialect::Python, 2, cursor - 3).unwrap();
+        assert_eq!((c.code.as_str(), c.failed), ("for i in range(2):\n    print(i)", false));
+        assert_eq!(python_prompt(">>>"), Some(""));
+        assert_eq!(python_prompt(">>>x"), None);
     }
 }

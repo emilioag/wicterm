@@ -94,6 +94,10 @@ pub enum ClientMsg {
     /// Output lines of a tab from sequence number `since` on, at most `max`
     /// (for the logs view). Reply: LogLines.
     LogLines { tab: TabId, since: u64, max: u32 },
+    /// Text from `start` to `end` (column, line counted from the top of the
+    /// scrollback), both included: a selection larger than the screen.
+    /// Reply: Clipboard.
+    SelectionText { tab: TabId, start: (u16, i64), end: (u16, i64) },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

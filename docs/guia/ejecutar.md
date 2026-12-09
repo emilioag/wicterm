@@ -120,9 +120,25 @@ depends_on = ["DB"]
 - **■** las para todas (Ctrl-C) y cierra sus terminales cuando han terminado,
   igual que la del run. Cerrar la pestaña del run también las para.
 - Una dependencia puede ser cualquier configuración por su nombre, también una
-  detectada. En el diálogo son los campos *Depends on* (nombres separados por
-  comas) y *Ready when*; un nombre que no existe o un ciclo (A → B → A) se
-  avisa al guardar.
+  detectada. En el diálogo son los campos *Depends on* (su **▾** abre la lista
+  de configuraciones para marcarlas) y *Ready when*; un nombre que no existe o
+  un ciclo (A → B → A) se avisa al guardar.
+
+### Solo tus configuraciones
+
+La casilla **Detected configurations** del diálogo (o `detect_configurations =
+false` en `run.toml`) quita del menú las configuraciones detectadas y *Current
+File*: quedan solo las tuyas. Los entornos (venvs, Docker…) se siguen
+detectando. Las detectadas siguen disponibles en el **+** del diálogo, para
+copiar una y retocarla.
+
+### Si run.toml tiene un error
+
+Si `run.toml` no es TOML válido (por ejemplo, al pegar también las líneas
+```` ``` ```` de un bloque de código), wicterm avisa con la línea del error y
+no usa nada de él hasta que lo arregles. *Edit Configurations…* abre entonces
+el fichero en el editor en vez del diálogo, para no escribir encima. Cada vez
+que el diálogo guarda, la versión anterior queda en `.wicterm/run.toml.bak`.
 
 ## Docker
 

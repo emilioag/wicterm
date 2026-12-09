@@ -54,6 +54,9 @@ Con la *shell integration* (zsh, bash y fish; se inyecta automáticamente,
   siguiente número, la celda anterior ha terminado (con su código, la hora a
   la que pulsaste Enter y error si hubo un traceback). Así no se ve la celda
   mientras corre, solo cuando acaba.
+- Lo mismo con la consola de Python (`>>>` / `...`): `python`,
+  `manage.py shell` o `shell_plus` sin IPython, bpython. Una celda termina
+  cuando vuelve a aparecer un `>>>` vacío; se numeran en orden.
 - ++cmd+r++ abre un buscador **global**, persistente en disco (`history.jsonl`)
   y compartido por todas las sesiones, con cwd, sesión, duración y código de
   salida. Enter inserta el comando.
