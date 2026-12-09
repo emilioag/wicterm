@@ -149,6 +149,8 @@ struct Tab {
     bell: bool,
     /// Line-editor state reported by the shell (see `pty::EditState`).
     edit: wpty::EditState,
+    /// Output lines for the logs view.
+    logs: crate::logbuf::Shared,
 }
 
 impl Drop for Tab {
@@ -718,6 +720,14 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
             let text = tail_text(&st.sessions[si].tabs[ti].term.lock(), lines.clamp(1, 5000) as usize);
             send(st, cid, ServerMsg::Clipboard(text));
         }
+        ClientMsg::LogLines { tab, since, max } => {
+            let Some((si, ti)) = find_tab(st, tab) else {
+                return send(st, cid, ServerMsg::Error("no such tab".into()));
+            };
+            let logs = st.sessions[si].tabs[ti].logs.clone();
+            let (first, lines) = logs.lock().unwrap_or_else(|e| e.into_inner()).since(since, max.clamp(1, 20_000) as usize);
+            send(st, cid, ServerMsg::LogLines { tab, first, lines });
+        }
         ClientMsg::TabBlocks { tab } => {
             let Some((si, ti)) = find_tab(st, tab) else {
                 return send(st, cid, ServerMsg::Error("no such tab".into()));
@@ -868,10 +878,12 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
     drop(proxy);
     let tx = st.hub_tx.clone();
     let edit: wpty::EditState = Arc::new(std::sync::atomic::AtomicU64::new(wpty::NO_EDIT));
+    let logs = crate::logbuf::LogBuf::shared();
     wpty::spawn_reader(
         reader,
         term.clone(),
         edit.clone(),
+        logs.clone(),
         move |ev| {
             let ev = match ev {
                 ReaderEvent::Wakeup => PaneEvent::Wakeup,
@@ -904,6 +916,7 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
         dirty: true,
         bell: false,
         edit,
+        logs,
     })
 }
 

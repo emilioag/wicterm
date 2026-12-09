@@ -13,6 +13,8 @@ mod editor;
 mod find;
 mod highlight;
 mod markdown;
+mod logparse;
+mod logs;
 mod lsp;
 mod workspace;
 mod glyphs;
@@ -81,6 +83,8 @@ pub enum UserEvent {
     Message(String),
     /// Subagents of the coding agents in the tabs (subagents.rs).
     Subagents(subagents::Subs),
+    /// Output lines for a logs view (logs.rs).
+    Logs(logs::Batch),
 }
 
 pub fn run(target: Target) -> anyhow::Result<()> {
@@ -204,6 +208,8 @@ enum Hit {
     MdDetails(u32),
     /// The markdown preview's scroll bar.
     MdScrollbar,
+    /// Something in the logs view.
+    Log(logs::LogHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -376,6 +382,8 @@ struct App {
     subagents: subagents::Subs,
     /// Subagents closed by hand.
     subagents_dismissed: std::collections::HashSet<String>,
+    /// Logs views of the tabs (⇧⌘L).
+    logs: HashMap<TabId, logs::LogView>,
     window: Option<Arc<Window>>,
     r: Option<Renderer>,
     writer: Option<BufWriter<UnixStream>>,
@@ -532,6 +540,7 @@ impl App {
             proxy,
             subagents: subagents::Subs::new(),
             subagents_dismissed: subagents::load_dismissed(),
+            logs: HashMap::new(),
             window: None,
             r: None,
             writer: None,
@@ -954,6 +963,7 @@ impl App {
             }
             "toggle_terminal" => self.toggle_terminal(),
             "toggle_markdown_preview" => self.toggle_md_preview(),
+            "toggle_logs" => self.toggle_logs(),
             "run" => self.run_start(),
             "run_stop" => self.run_stop(),
             "run_menu" => self.run_menu(),
@@ -1573,7 +1583,7 @@ impl App {
             CursorIcon::Text
         } else if let Some(h) = self.sidebar_hit(x, y) {
             match h {
-                Hit::Find(0 | 1) => CursorIcon::Text,
+                Hit::Find(0 | 1) | Hit::Log(logs::LogHit::Search) => CursorIcon::Text,
                 Hit::Divider => CursorIcon::RowResize,
                 Hit::MenuDismiss | Hit::FilesArea => CursorIcon::Default,
                 Hit::TreeEditField => CursorIcon::Text,
@@ -1676,6 +1686,7 @@ impl App {
             Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
             Hit::Git(h) => self.git_click(h, double),
             Hit::Pr(h) => self.pr_click(h),
+            Hit::Log(h) => self.logs_click(h),
             Hit::Update => self.start_update(),
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
@@ -1908,13 +1919,14 @@ impl App {
                 }
             }
             ServerMsg::Error(e) => self.toast(e),
-            ServerMsg::Hello { .. } | ServerMsg::Ok | ServerMsg::TabCreated(_) => {}
+            ServerMsg::Hello { .. } | ServerMsg::Ok | ServerMsg::TabCreated(_) | ServerMsg::LogLines { .. } => {}
         }
         self.redraw();
     }
 
     fn on_session_changed(&mut self) {
         self.project_update();
+        self.logs_tick();
         if let (Some(w), Some(s)) = (&self.window, &self.session) {
             let title = s
                 .tabs
@@ -2102,6 +2114,11 @@ impl App {
             self.row_ys.clear();
             return;
         }
+        if self.logs_visible() {
+            self.row_ys.clear();
+            self.draw_logs(r, l);
+            return;
+        }
         let Some(f) = self.frame.take() else { return };
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let sel = self.sel_range();
@@ -2197,6 +2214,7 @@ impl App {
         }
         self.row_ys = ys;
         self.frame = Some(f);
+        self.draw_logs_pill(r, l);
     }
 
     /// Row y positions: every row after a finished command's last line is pushed
@@ -2708,6 +2726,7 @@ impl App {
     /// The text field that has keyboard focus, if any.
     fn focused_field(&mut self) -> Option<&mut TextField> {
         let editor_focused = self.editor_focused();
+        let logs_tab = self.active_tab().filter(|_| self.overlay.is_none() && !editor_focused);
         if self.run_dialog.is_some() {
             return self.run_dialog_field();
         }
@@ -2738,6 +2757,11 @@ impl App {
                 }
             }
         }
+        if let Some(v) = logs_tab.and_then(|t| self.logs.get_mut(&t)) {
+            if v.open && v.search_focus {
+                return Some(&mut v.search);
+            }
+        }
         self.overlay.as_mut().and_then(|o| o.rename.as_mut())
     }
 
@@ -2752,6 +2776,7 @@ impl App {
             }
             self.quick_query_changed();
             self.find_changed();
+            self.logs_query_changed();
         }
         if out != Outcome::Ignored {
             self.redraw();
@@ -3501,6 +3526,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Usages(done) => self.on_usages_scan(done),
             UserEvent::Debug(ev) => self.on_debug(ev),
             UserEvent::Message(m) => self.toast(m),
+            UserEvent::Logs(b) => self.on_logs(b),
             UserEvent::Subagents(s) => {
                 self.subagents = s;
                 if let Some(w) = &self.window {
@@ -3531,6 +3557,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.git_tick(false);
             self.pr_tick(false);
             self.update_tick();
+            self.logs_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
                 self.redraw();
@@ -3641,6 +3668,9 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 } else if self.editor_focused() && !modal && self.editor_key(&event) {
+                    return;
+                }
+                if !modal && self.logs_key(&event) {
                     return;
                 }
                 if self.menu.is_some() {
@@ -3764,6 +3794,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 if self.pr_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
+                    self.redraw();
+                }
+                // Hover in the logs view, and the "Logs" pill over a running command.
+                if self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1))
+                    || self.active_tab().and_then(|t| self.blocks.get(&t)).and_then(|b| b.last()).is_some_and(|b| b.exit.is_none() && b.duration_ms.is_none())
+                {
                     self.redraw();
                 }
                 if let Some(d) = &mut self.drag {
@@ -4004,6 +4040,23 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if self.logs_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 0 {
+                        self.focus_editor = false;
+                        match self.sidebar_hit(x, y) {
+                            Some(h @ Hit::Log(_)) => self.click_hit(h),
+                            _ => {
+                                if let Some(t) = self.active_tab() {
+                                    if let Some(v) = self.logs.get_mut(&t) {
+                                        v.search_focus = false;
+                                    }
+                                }
+                                self.redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
                 if !pressed && bcode == 0 && self.selecting {
                     self.selecting = false;
                     let single = self.term_click.is_some_and(|c| c.2 == 1);
@@ -4098,6 +4151,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    return;
+                }
+                if self.logs_scroll(x, y, n) {
                     return;
                 }
                 let Some(tab) = self.active_tab() else { return };

@@ -79,6 +79,7 @@ nav:
       - Editor: guia/editor.md
       - Proyectos: guia/proyectos.md
       - Ejecutar: guia/ejecutar.md
+      - Vista de logs: guia/logs.md
       - Depurador de Python: guia/depurador.md
       - Git y revisión de PR: guia/git.md
       - Agentes de código: guia/agentes.md

@@ -9,6 +9,7 @@ mod icon;
 mod update;
 mod proto;
 mod pty;
+mod logbuf;
 
 use proto::{ClientMsg, ServerMsg};
 

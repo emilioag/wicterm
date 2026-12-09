@@ -192,6 +192,7 @@ pub fn spawn_reader<T, F, N>(
     file: File,
     term: Arc<FairMutex<Term<T>>>,
     edit: EditState,
+    logs: crate::logbuf::Shared,
     mut notify: F,
     next_block: N,
 )
@@ -242,8 +243,10 @@ where
                     let marks = scanner.feed(data);
                     let mut term = term.lock();
                     let mut start = 0;
+                    let mut logs = logs.lock().unwrap_or_else(|e| e.into_inner());
                     for (end, mark) in marks {
                         parser.advance(&mut *term, &data[start..end]);
+                        logs.feed(&data[start..end], current);
                         start = end;
                         match mark {
                             OscMark::PromptStart => edit.store(NO_EDIT, Ordering::Relaxed),
@@ -252,18 +255,22 @@ where
                                 edit.store(NO_EDIT, Ordering::Relaxed);
                                 let id = next_block();
                                 place_mark(&mut term, cmd_mark(id));
+                                logs.boundary();
                                 current = Some(id);
                                 notify(ReaderEvent::BlockStart { id, command });
                             }
                             OscMark::CommandEnd(exit) => {
                                 if let Some(id) = current.take() {
                                     place_mark(&mut term, end_mark(id));
+                                    logs.boundary();
                                     notify(ReaderEvent::BlockEnd { id, exit });
                                 }
                             }
                         }
                     }
                     parser.advance(&mut *term, &data[start..]);
+                    logs.feed(&data[start..], current);
+                    drop(logs);
                     drop(term);
                     total += n;
                     if total > 1 << 20 {

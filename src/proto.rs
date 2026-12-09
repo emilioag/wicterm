@@ -83,6 +83,9 @@ pub enum ClientMsg {
     TabBlocks { tab: TabId },
     /// New tab in a given session without switching to it. Reply: TabCreated.
     NewTabIn { session: SessionId, cwd: Option<PathBuf> },
+    /// Output lines of a tab from sequence number `since` on, at most `max`
+    /// (for the logs view). Reply: LogLines.
+    LogLines { tab: TabId, since: u64, max: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +107,19 @@ pub enum ServerMsg {
     Ok,
     Error(String),
     TabCreated(TabId),
+    /// Reply to LogLines. `first` is the oldest line the daemon still keeps.
+    LogLines { tab: TabId, first: u64, lines: Vec<LogLine> },
+}
+
+/// One line a tab's programs printed, escape sequences removed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogLine {
+    pub seq: u64,
+    /// Unix time in milliseconds when it arrived.
+    pub ts: u64,
+    /// The command that printed it (None: printed at the prompt).
+    pub block: Option<BlockId>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
