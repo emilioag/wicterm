@@ -27,6 +27,7 @@ actualizarse sin que los shells se enteren.
 | `src/gui/index.rs` | índice del proyecto en SQLite (`.wicterm/cache/index.db`): archivos, símbolos y texto completo, al día con FSEvents |
 | `src/gui/project.rs` | proyectos wicterm (`.wicterm/`) y archivos ocultos |
 | `src/gui/run.rs`, `rundialog.rs`, `docker.rs` | configuraciones de ejecución, entornos de Python, Docker |
+| `src/gui/dockerview.rs` | vista de Docker (⇧⌘D): contenedores por *stack*, imágenes, volúmenes y redes, vía el CLI `docker` |
 | `src/gui/debug.rs` | depurador: cliente DAP para debugpy, breakpoints, panel Debug |
 | `src/gui/git.rs`, `prreview.rs` | panel de Git y revisión de PR |
 | `src/mcp.rs`, `src/agents.rs`, `src/gui/agent.rs`, `src/gui/watch.rs` | servidor MCP, instalador en los agentes, revisión de diffs y vigilancia de los archivos que cambian |

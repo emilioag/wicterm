@@ -62,6 +62,7 @@ cada comando.
 | ++cmd+shift+v++ | vista previa de Markdown (como en GitHub) | `toggle_markdown_preview` |
 | ++cmd+shift+l++ | vista de logs de la pestaña de terminal | `toggle_logs` |
 | ++cmd+shift+t++ | tests de la pestaña de terminal | `toggle_tests` |
+| ++cmd+shift+d++ | vista de Docker (contenedores, imágenes, volúmenes, redes) | `toggle_docker` |
 | ++ctrl+shift+r++ | ejecutar los tests (el del cursor en un archivo de tests) | `run_tests` |
 | ++f12++ o ++cmd++ + clic | ir a la definición | `goto_definition` |
 | ++ctrl+minus++ | volver | `go_back` |

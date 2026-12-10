@@ -567,7 +567,7 @@ impl App {
         self.redraw();
     }
 
-    fn confirm(&mut self, title: &str, desc: &str, ok: &str) -> bool {
+    pub(super) fn confirm(&mut self, title: &str, desc: &str, ok: &str) -> bool {
         let mut d = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
             .set_title(title)

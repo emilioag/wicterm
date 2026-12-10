@@ -633,6 +633,7 @@ impl Config {
             ("cmd+shift+v", "toggle_markdown_preview"),
             ("cmd+shift+l", "toggle_logs"),
             ("cmd+shift+t", "toggle_tests"),
+            ("cmd+shift+d", "toggle_docker"),
             ("ctrl+shift+r", "run_tests"),
             ("cmd+shift+r", "run"),
             ("cmd+f2", "run_stop"),

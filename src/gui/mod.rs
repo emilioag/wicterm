@@ -17,6 +17,7 @@ mod logparse;
 mod logs;
 mod testparse;
 mod testview;
+mod dockerview;
 mod lsp;
 mod workspace;
 mod glyphs;
@@ -91,6 +92,8 @@ pub enum UserEvent {
     Logs(logs::Batch),
     /// Output lines for a tests view (testview.rs).
     Tests(logs::Batch),
+    /// Lists, stats and command results for the Docker view (dockerview.rs).
+    Docker(dockerview::DockerEvent),
     /// The run menu's scan of the project's Python files (run.rs).
     RunScan(Box<(PathBuf, Vec<run::RunConfig>)>),
     /// The project index changed (index.rs).
@@ -224,6 +227,8 @@ enum Hit {
     Log(logs::LogHit),
     /// Something in the tests view.
     Test(testview::TestHit),
+    /// Something in the Docker view.
+    Docker(dockerview::DockHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,6 +253,8 @@ enum MenuAction {
     Sub(u8),
     /// Logs view row menu: 0 copy the line(s), 1 copy the JSON.
     Logs(u8),
+    /// Docker view row menu: an action (index into the view's menu).
+    Docker(u8),
 }
 
 /// Right-click menu in the sidebar.
@@ -418,6 +425,8 @@ struct App {
     logs: HashMap<TabId, logs::LogView>,
     /// Tests views of the tabs (⇧⌘T) and the tests tab (⌃⇧R).
     tests: testview::Tests,
+    /// The Docker view (⇧⌘D).
+    dock: dockerview::DockerView,
     window: Option<Arc<Window>>,
     r: Option<Renderer>,
     writer: Option<BufWriter<UnixStream>>,
@@ -586,6 +595,7 @@ impl App {
             subagents_dismissed: subagents::load_dismissed(),
             logs: HashMap::new(),
             tests: testview::Tests::default(),
+            dock: dockerview::DockerView::default(),
             window: None,
             r: None,
             writer: None,
@@ -1026,6 +1036,7 @@ impl App {
             "toggle_markdown_preview" => self.toggle_md_preview(),
             "toggle_logs" => self.toggle_logs(),
             "toggle_tests" => self.toggle_tests(),
+            "toggle_docker" => self.toggle_docker(),
             "run_tests" => self.run_tests(),
             "run" => self.run_start(),
             "run_stop" => self.run_stop(),
@@ -1763,6 +1774,7 @@ impl App {
         } else if let Some(h) = self.sidebar_hit(x, y) {
             match h {
                 Hit::Find(0 | 1) | Hit::Log(logs::LogHit::Search) => CursorIcon::Text,
+                Hit::Docker(dockerview::DockHit::Filter | dockerview::DockHit::Cmd) => CursorIcon::Text,
                 Hit::Divider => CursorIcon::RowResize,
                 Hit::MenuDismiss | Hit::FilesArea => CursorIcon::Default,
                 Hit::TreeEditField => CursorIcon::Text,
@@ -1867,6 +1879,7 @@ impl App {
             Hit::Pr(h) => self.pr_click(h),
             Hit::Log(h) => self.logs_click(h),
             Hit::Test(h) => self.tests_click(h, double),
+            Hit::Docker(h) => self.docker_click(h),
             Hit::Update => self.start_update(),
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
@@ -1940,6 +1953,7 @@ impl App {
                     MenuAction::Header => {}
                     MenuAction::Run(p) => self.run_pick(p),
                     MenuAction::Logs(op) => self.logs_click(if op == 0 { logs::LogHit::CopyRaw } else { logs::LogHit::CopyJson }),
+                    MenuAction::Docker(i) => self.docker_menu_pick(i),
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -2304,6 +2318,11 @@ impl App {
             self.row_ys.clear();
             return;
         }
+        if self.dock.open {
+            self.row_ys.clear();
+            self.draw_docker(r, l);
+            return;
+        }
         if self.tests_visible() {
             self.row_ys.clear();
             self.draw_tests(r, l);
@@ -2543,6 +2562,15 @@ impl App {
                 r.rrect(bx, py, pill_h, pill_h, radius, with_alpha(fg, 0.1));
             }
             let b = button(r, bx, ic.terminal(), Hit::Action("toggle_terminal"), &mut hits);
+            right = b.x;
+        }
+        // The Docker view (lit while shown).
+        {
+            let bx = right - gap * 2.0 - pill_h;
+            if self.dock.open {
+                r.rrect(bx, py, pill_h, pill_h, radius, with_alpha(fg, 0.1));
+            }
+            let b = button(r, bx, ic.docker(), Hit::Action("toggle_docker"), &mut hits);
             right = b.x;
         }
         // Run configuration selector, ▶ and ■ (IntelliJ style).
@@ -2975,6 +3003,14 @@ impl App {
                 }
             }
         }
+        if self.dock.open && !editor_focused && self.overlay.is_none() {
+            if self.dock.filter_focus {
+                return Some(&mut self.dock.filter);
+            }
+            if self.dock.cmd_focus {
+                return Some(&mut self.dock.cmd);
+            }
+        }
         if let Some(v) = logs_tab.and_then(|t| self.logs.get_mut(&t)) {
             if v.open && v.search_focus {
                 return Some(&mut v.search);
@@ -2995,6 +3031,7 @@ impl App {
             self.quick_query_changed();
             self.find_changed();
             self.logs_query_changed();
+            self.docker_query_changed();
         }
         if out != Outcome::Ignored {
             self.redraw();
@@ -3771,6 +3808,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Message(m) => self.toast(m),
             UserEvent::Logs(b) => self.on_logs(b),
             UserEvent::Tests(b) => self.on_tests(b),
+            UserEvent::Docker(ev) => self.on_docker(ev),
             UserEvent::Index(root, n) => self.on_index(root, n),
             UserEvent::Symbols(q, hits) => self.on_symbols(q, hits),
             UserEvent::RunScan(b) => {
@@ -3809,6 +3847,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_tick();
             self.logs_tick();
             self.tests_tick();
+            self.docker_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
                 self.redraw();
@@ -3878,6 +3917,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.field_insert(&text) || self.overlay.is_some() {
                 } else if self.editor_focused() {
                     self.editor_insert(&text);
+                } else if self.docker_visible() {
+                    // Never type into the shell hidden behind the Docker view.
                 } else {
                     self.type_text(&text);
                 }
@@ -3922,6 +3963,9 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 } else if self.editor_focused() && !modal && self.editor_key(&event) {
+                    return;
+                }
+                if !modal && self.docker_key(&event) {
                     return;
                 }
                 if !modal && self.tests_key(&event) {
@@ -4056,6 +4100,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // Hover in the logs view, and the "Logs" pill over a running command.
                 if self.tests_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
+                    self.redraw();
+                }
+                if self.docker_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
                     self.redraw();
                 }
                 if self.mouse_buttons & 1 != 0 && self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1)) {
@@ -4319,6 +4366,26 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                if self.docker_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 2 {
+                        if let Some(Hit::Docker(dockerview::DockHit::Row(k))) = self.sidebar_hit(x, y) {
+                            self.docker_menu(k, x, y);
+                        }
+                        return;
+                    }
+                    if pressed && bcode == 0 {
+                        self.focus_editor = false;
+                        match self.sidebar_hit(x, y) {
+                            Some(h @ Hit::Docker(_)) => self.click_hit(h),
+                            _ => {
+                                self.dock.filter_focus = false;
+                                self.dock.cmd_focus = false;
+                            }
+                        }
+                        self.redraw();
+                    }
+                    return;
+                }
                 if self.tests_area().is_some_and(|a| a.contains(x, y)) {
                     if pressed && bcode == 0 {
                         self.focus_editor = false;
@@ -4469,6 +4536,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    return;
+                }
+                if self.docker_scroll(x, y, n) {
                     return;
                 }
                 if self.tests_scroll(x, y, n) {

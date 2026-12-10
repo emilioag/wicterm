@@ -81,6 +81,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Markdown: Toggle Preview", "toggle_markdown_preview"),
     ("Logs: Show / Hide Logs of the Terminal Tab", "toggle_logs"),
     ("Tests: Show / Hide Test Results of the Terminal Tab", "toggle_tests"),
+    ("Docker: Show / Hide Containers, Images, Volumes and Networks", "toggle_docker"),
     ("Tests: Run Tests (the One Under the Cursor in a Test File)", "run_tests"),
     ("Run: Run Selected Configuration", "run"),
     ("Run: Stop", "run_stop"),

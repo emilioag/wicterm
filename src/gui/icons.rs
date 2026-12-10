@@ -186,6 +186,11 @@ impl Icons {
         self.g("terminal", "⊟")
     }
 
+    /// The Docker view (title bar button).
+    pub fn docker(&self) -> &'static str {
+        self.g("docker", "◫")
+    }
+
     /// Show / hide the sidebar (title bar button).
     pub fn sidebar(&self) -> &'static str {
         self.g("sidebar", "\u{2261}")
