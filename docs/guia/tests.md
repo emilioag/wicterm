@@ -17,6 +17,40 @@ salida del test seleccionado.
 Las dos acciones están también en la paleta (*Tests: …*). Los tests que lanzas
 a mano en cualquier pestaña también se ven: la vista lee la salida del comando.
 
+## Una configuración de tests
+
+Una [configuración de run](ejecutar.md) cuyo comando lanza pytest es una
+configuración de tests. Con ▶ se ejecuta como las demás, en su pestaña y con
+su entorno (Docker incluido), sus `env_file` y sus dependencias, y esa pestaña
+abre la vista de tests. Así no hace falta un `make test`:
+
+```toml
+[[run]]
+name = "tests"
+command = "pytest --reuse-db"
+environment = "Docker: backend"
+env_file = [".envs/.local/.django", ".envs/.local/.postgres"]
+depends_on = ["postgres", "valkey"]
+
+[run.env]
+POSTGRES_HOST = "host.docker.internal"
+DATABASE_URL = "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}"
+```
+
+- Si el comando no lo lleva, se añade `-v` detrás de `pytest`: la vista
+  necesita una línea por test. Si el `addopts` del proyecto (`pytest.ini`,
+  `pyproject.toml`, `setup.cfg`, `tox.ini`) lleva `-q`, se añade un `v` más por
+  cada `q` (`-vv`), porque si no se anulan.
+- **Rerun**, **Rerun Failed** y el ▶ de una fila vuelven a ejecutar esa
+  configuración (con su entorno) en su pestaña, limitada a esos tests.
+- ++ctrl+shift+r++ también la usa: en un archivo de tests, solo el test bajo
+  el cursor.
+- 🐞 la depura y la vista de tests también se abre.
+- Las rutas del contenedor en los errores (`/app/apps/x.py:12`) abren el
+  archivo del proyecto.
+- Un pytest entre comillas (`sh -c '… pytest'`) no cuenta: ni el `-v` ni los
+  tests elegidos podrían ponerse detrás.
+
 ## Qué entiende
 
 | Runner | Cómo se lanza | Árbol |

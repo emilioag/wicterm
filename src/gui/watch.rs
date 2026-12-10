@@ -25,6 +25,39 @@ pub struct Watch {
     pub last_event: Instant,
     /// When no agent was seen running (stop watching a little later).
     pub idle_since: Option<Instant>,
+    /// Files opened only to show a change: closed again if they go away
+    /// (a test run that writes files and then deletes them).
+    pub opened: HashSet<PathBuf>,
+}
+
+/// Which of `paths` git ignores (caches, coverage, test output…): not shown
+/// as changes. None of them outside a git repository.
+fn git_ignored(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
+    use std::io::Write as _;
+    if paths.is_empty() || !root.join(".git").exists() {
+        return HashSet::new();
+    }
+    let Ok(mut child) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "--stdin", "-z"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return HashSet::new();
+    };
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_os_str().as_encoded_bytes());
+        input.push(0);
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&input);
+    }
+    let Ok(out) = child.wait_with_output() else { return HashSet::new() };
+    out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| PathBuf::from(String::from_utf8_lossy(b).into_owned())).collect()
 }
 
 /// Agent running in a tab, judged by its foreground program and title.
@@ -145,7 +178,7 @@ impl App {
         let proxy = self.proxy.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
-                if matches!(ev.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(_)) {
+                if matches!(ev.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)) {
                     for p in ev.paths {
                         let _ = proxy.send_event(UserEvent::FileChanged(p));
                     }
@@ -159,7 +192,7 @@ impl App {
         let (snap, r) = (snapshot.clone(), root.clone());
         std::thread::spawn(move || snapshot_tree(&r, &snap));
         log::info!("watching {} while {agent} runs", root.display());
-        Some(Watch { root, agent, _watcher: watcher, snapshot, pending: HashSet::new(), last_event: Instant::now(), idle_since: None })
+        Some(Watch { root, agent, _watcher: watcher, snapshot, pending: HashSet::new(), last_event: Instant::now(), idle_since: None, opened: HashSet::new() })
     }
 
     pub(super) fn on_file_changed(&mut self, p: PathBuf) {
@@ -194,7 +227,22 @@ impl App {
         let paths: Vec<PathBuf> = w.pending.drain().collect();
         let agent = w.agent.clone();
         let snapshot = w.snapshot.clone();
-        for p in paths {
+        let root = w.root.clone();
+        // Gone: drop the change shown for it, and its tab if it was opened for it.
+        let (gone, present): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| !p.exists());
+        for p in gone {
+            snapshot.lock().unwrap().remove(&p);
+            self.reviews.retain(|r| !(r.path == p && r.applied && r.source == super::agent::Source::Agent));
+            let opened = self.watch.as_mut().is_some_and(|w| w.opened.remove(&p));
+            if let Some(i) = self.files.iter().position(|f| f.path == p).filter(|&i| opened && !self.files[i].dirty) {
+                self.close_file(i);
+            }
+        }
+        let ignored = git_ignored(&root, &present);
+        for p in present {
+            if ignored.contains(&p) {
+                continue;
+            }
             let Some(new) = read_text(&p) else { continue };
             let old = snapshot.lock().unwrap().get(&p).cloned();
             if old.as_deref() == Some(new.as_str()) {
@@ -229,8 +277,14 @@ impl App {
         }
         let keep_focus = self.focus_editor;
         let had_files = !self.files.is_empty();
+        let was_open = self.files.iter().any(|f| f.path == path);
         if !self.open_file(&path) {
             return;
+        }
+        if !was_open {
+            if let Some(w) = &mut self.watch {
+                w.opened.insert(path.clone());
+            }
         }
         self.focus_editor = keep_focus && had_files;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -256,6 +310,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gitignored_changes_are_not_shown() {
+        let root = std::env::temp_dir().join(format!("wicterm-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("media/test")).unwrap();
+        let ok = std::process::Command::new("git").arg("init").arg("-q").arg(&root).status().is_ok_and(|s| s.success());
+        if !ok {
+            return; // no git here
+        }
+        std::fs::write(root.join(".gitignore"), "media/\n*.log\n").unwrap();
+        let (a, b, c) = (root.join("media/test/upload.txt"), root.join("run.log"), root.join("app.py"));
+        for f in [&a, &b, &c] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let ignored = git_ignored(&root, &[a.clone(), b.clone(), c.clone()]);
+        assert!(ignored.contains(&a) && ignored.contains(&b) && !ignored.contains(&c), "{ignored:?}");
+        assert!(git_ignored(&std::env::temp_dir(), &[c]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn native_claude_code_is_an_agent() {

@@ -958,6 +958,9 @@ fn pytest_result(t: &str) -> Option<(String, Status, Option<String>)> {
         let id = id.trim();
         return id.contains("::").then(|| (id.to_string(), status, None));
     }
+    if let Some(r) = sugar_result(s) {
+        return Some(r);
+    }
     // Drop the progress at the end.
     if s.ends_with("%]") {
         s = s[..s.rfind('[')?].trim_end();
@@ -972,6 +975,33 @@ fn pytest_result(t: &str) -> Option<(String, Status, Option<String>)> {
     let more = more.trim();
     let msg = more.strip_prefix('(').and_then(|m| m.strip_suffix(')')).map(str::to_string).or_else(|| (!more.is_empty()).then(|| more.to_string()));
     Some((first.to_string(), status, msg))
+}
+
+/// A result line of pytest-sugar with -v: "tests/a.py::Class.test_x ✓  10% ▉".
+/// Its `Class.test` is pytest's `Class::test`.
+fn sugar_result(t: &str) -> Option<(String, Status, Option<String>)> {
+    let first = t.split_whitespace().next()?;
+    let (file, name) = first.split_once("::")?;
+    let rest = t[t.find(first)? + first.len()..].trim_start();
+    let mark = rest.chars().next()?;
+    let status = match mark {
+        '✓' | '✔' | 'X' => Status::Passed,
+        '⨯' | '✗' | '✕' | '✘' => Status::Failed,
+        // xfail, skipped.
+        'x' | 's' => Status::Skipped,
+        _ => return None,
+    };
+    // After the mark: nothing, or the progress ("10% ▉▉").
+    let after = rest[mark.len_utf8()..].trim_start();
+    if !(after.is_empty() || after.split_whitespace().next().is_some_and(|w| w.ends_with('%'))) {
+        return None;
+    }
+    // Dots outside the parameters separate class and function.
+    let (base, params) = match name.find('[') {
+        Some(b) => name.split_at(b),
+        None => (name, ""),
+    };
+    Some((format!("{file}::{}{params}", base.replace('.', "::")), status, None))
 }
 
 /// Tree levels of a pytest node id: file, classes, function, then the
@@ -1503,6 +1533,14 @@ ERROR tests/test_math.py::test_err - RuntimeError: boom
 
     #[test]
     fn pytest_plain() {
+        // pytest-sugar's lines.
+        assert_eq!(
+            sugar_result("apps/api/tests/test_d.py::ShipmentFormTest.test_ok ✓                10% ▉"),
+            Some(("apps/api/tests/test_d.py::ShipmentFormTest::test_ok".into(), Status::Passed, None))
+        );
+        assert_eq!(sugar_result("tests/a.py::test_x[1.5] ⨯  20% ██").map(|r| (r.0, r.1)), Some(("tests/a.py::test_x[1.5]".into(), Status::Failed)));
+        assert_eq!(sugar_result("tests/a.py::test_y s").map(|r| r.1), Some(Status::Skipped));
+        assert_eq!(sugar_result("tests/a.py::test_y PASSED [ 50%]"), None);
         // No -v: names come from the failures and the summary.
         let r = run(r#"============================= test session starts ==============================
 collected 3 items

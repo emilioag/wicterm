@@ -94,6 +94,67 @@ pub struct Dep {
     owner: String,
 }
 
+/// Containers running with this `docker ps` filter (`name=^db$`, `publish=5432`).
+fn docker_ps(filter: &str) -> Vec<String> {
+    let out = std::process::Command::new("docker")
+        .env("PATH", super::lsp::login_path())
+        .args(["ps", "--filter", filter, "--format", "{{.Names}}"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `--name X` of a `docker run` command.
+fn container_name(cmd: &str) -> Option<String> {
+    if !cmd.contains("docker run") {
+        return None;
+    }
+    let ws: Vec<&str> = cmd.split_whitespace().collect();
+    ws.iter().enumerate().find_map(|(i, w)| match w.strip_prefix("--name=") {
+        Some(n) => Some(n.to_string()),
+        None if *w == "--name" => ws.get(i + 1).map(|n| n.to_string()),
+        None => None,
+    })
+}
+
+fn port_open(p: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], p)), Duration::from_millis(150)).is_ok()
+}
+
+/// A dependency that runs already (its container, or something on its
+/// port): what to type instead of starting it again, and what to tell.
+/// Its container's logs are followed; ■ stops following, not the container.
+fn already_running(name: &str, cmd: &str, ready: Option<Ready>) -> Option<(String, String)> {
+    let port = match ready {
+        Some(Ready::Port(p)) => Some(p),
+        _ => None,
+    };
+    let named = container_name(cmd).filter(|n| docker_ps(&format!("name=^{n}$")).iter().any(|x| x == n));
+    let open = port.is_some_and(port_open);
+    if named.is_none() && !open {
+        return None;
+    }
+    let container = named.or_else(|| port.and_then(|p| docker_ps(&format!("publish={p}")).into_iter().next()));
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    Some(match container {
+        Some(c) => (
+            format!("echo {} && docker logs -f --tail 50 {}", q(&format!("{name} is running already (container {c}): following its logs")), q(&c)),
+            format!("{name} is running already ({c}): showing its logs"),
+        ),
+        None => {
+            let p = port.unwrap_or_default();
+            (
+                format!("echo {}", q(&format!("{name}: port {p} is in use already; using what runs there"))),
+                format!("{name}: port {p} in use already, using it"),
+            )
+        }
+    })
+}
+
 /// Starting the dependencies of a run, then the run.
 struct Chain {
     main: RunConfig,
@@ -117,6 +178,9 @@ enum Step {
 #[derive(Default)]
 pub struct Deps {
     pub running: Vec<Dep>,
+    /// Dependencies whose command has ended (it failed, or only said that
+    /// it was up already): their tab stays, to be read, until ■ closes it.
+    ended: Vec<Dep>,
     chain: Option<Chain>,
     /// Stopped dependency tabs to close once their command has exited (or at the deadline).
     closing: Vec<(TabId, Instant)>,
@@ -158,13 +222,13 @@ impl App {
                 return true;
             }
         };
-        // Forget dependencies whose tab is gone or whose command has ended.
+        // Dependencies whose command has ended are started again; their old
+        // tab is closed with the rest on ■.
         let alive: Vec<bool> = self.deps.running.iter().map(|d| self.dep_busy(d.tab)).collect();
-        let mut k = 0;
-        self.deps.running.retain(|_| {
-            k += 1;
-            alive[k - 1]
-        });
+        let (up, ended): (Vec<(Dep, bool)>, Vec<(Dep, bool)>) =
+            std::mem::take(&mut self.deps.running).into_iter().zip(alive).partition(|(_, a)| *a);
+        self.deps.running = up.into_iter().map(|(d, _)| d).collect();
+        self.deps.ended.extend(ended.into_iter().map(|(d, _)| d));
         let queue: VecDeque<String> =
             order.into_iter().filter(|n| !self.deps.running.iter().any(|d| &d.name == n)).collect();
         if !queue.is_empty() {
@@ -190,6 +254,14 @@ impl App {
         }
         let (stop, keep): (Vec<Dep>, Vec<Dep>) = std::mem::take(&mut self.deps.running).into_iter().partition(|d| mine(&d.owner));
         self.deps.running = keep;
+        let (ended, keep): (Vec<Dep>, Vec<Dep>) = std::mem::take(&mut self.deps.ended).into_iter().partition(|d| mine(&d.owner));
+        self.deps.ended = keep;
+        for d in ended {
+            if self.tab_exists(d.tab) {
+                had = true;
+                self.deps.closing.push((d.tab, Instant::now()));
+            }
+        }
         for d in stop {
             had = true;
             if self.tab_exists(d.tab) {
@@ -222,6 +294,7 @@ impl App {
             .deps
             .running
             .iter()
+            .chain(&self.deps.ended)
             .filter(|d| d.parent.is_some_and(|p| !self.tab_exists(p)))
             .filter(|d| self.deps.chain.as_ref().is_none_or(|c| c.main.id != d.owner))
             .map(|d| d.owner.clone())
@@ -231,6 +304,7 @@ impl App {
             self.deps_stop(Some(&o));
         }
         self.deps.running.retain(|d| self.session.as_ref().is_some_and(|s| s.tabs.iter().any(|t| t.id == d.tab)));
+        self.deps.ended.retain(|d| self.session.as_ref().is_some_and(|s| s.tabs.iter().any(|t| t.id == d.tab)));
     }
 
     /// Move the chain on as far as it goes now. Returns when to look again.
@@ -256,8 +330,14 @@ impl App {
                         continue;
                     }
                     let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
-                    let line = command_line(&c, env);
+                    let mut line = command_line(&c, env);
                     let ready = c.ready.as_deref().and_then(parse_ready);
+                    // Up already (a container left from before, another stack):
+                    // show it instead of failing with "port is already allocated".
+                    if let Some((instead, msg)) = already_running(&name, &c.command, ready) {
+                        line = instead;
+                        self.toast(msg);
+                    }
                     let known = self.session.as_ref().map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default();
                     self.send(ClientMsg::NewTab { cwd: Some(c.cwd.clone()) });
                     let ch = self.deps.chain.as_mut()?;
@@ -392,6 +472,13 @@ mod tests {
         let c = cfgs(&[("A", &["B"]), ("B", &["C"]), ("C", &["A"]), ("D", &["Nope"])]);
         assert_eq!(dependency_order("A", &c).unwrap_err(), "dependency cycle: A → B → C → A");
         assert_eq!(dependency_order("D", &c).unwrap_err(), "no configuration named “Nope” (needed by “D”)");
+    }
+
+    #[test]
+    fn container_names() {
+        assert_eq!(container_name("docker run --rm --name wic-postgres -p 5432:5432 postgres:18").as_deref(), Some("wic-postgres"));
+        assert_eq!(container_name("docker run --name=db redis").as_deref(), Some("db"));
+        assert_eq!(container_name("docker compose up db"), None);
     }
 
     #[test]

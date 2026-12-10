@@ -80,7 +80,10 @@ pub fn run() -> anyhow::Result<()> {
 const INSTRUCTIONS: &str = "wicterm is the terminal and editor the user is working in. \
 Use the editor_* tools to see what the user has open or selected and to propose file changes for review \
 (editor_propose_edit shows a diff the user accepts or rejects). Use the terminal_* tools to read other \
-terminal tabs, inspect recent commands and their output, and run commands in a separate tab the user can see.";
+terminal tabs, inspect recent commands and their output, and run commands in a separate tab the user can see. \
+Use the run_* tools to run the project's wicterm run configurations (.wicterm/run.toml: commands with their \
+environment, Docker included, env files and dependencies) the way the user's ▶ and 🐞 buttons do, instead of \
+retyping their commands.";
 
 fn agent_name(client: &str) -> String {
     let c = client.to_lowercase();
@@ -165,6 +168,38 @@ fn tools() -> Value {
             }, "required": ["command"]}
         },
         {
+            "name": "run_list",
+            "description": "The project's wicterm run configurations (.wicterm/run.toml and detected ones): name, command, environment (venv, uv, Docker…), dependencies, and whether each is running and in which tab. Also the Python environments.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "run_start",
+            "description": "Run a configuration by name as the user's ▶ does: in its own tab, inside its environment (Docker included), with its env files, after starting its dependencies. If it is already running it is restarted. debug: true starts it under the debugger (🐞, Python only) with the user's breakpoints. Returns at once; read the output with run_output.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "Configuration name from run_list."},
+                "debug": {"type": "boolean", "description": "Start it under the debugger. Default false."}
+            }, "required": ["name"]}
+        },
+        {
+            "name": "run_stop",
+            "description": "Stop a configuration (Ctrl-C) and the dependencies it started, as the user's ■ does. Its tab closes once it has exited.",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+        },
+        {
+            "name": "run_tests_results",
+            "description": "Results of the tests shown in wicterm's tests view for a test configuration (pytest…), also while they run: passed / failed / skipped counts, whether it has finished, and each failure with its message and file:line.",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "Test configuration name (default: the last tests run)."}}}
+        },
+        {
+            "name": "run_output",
+            "description": "The last lines of a configuration's run tab (its output so far), and whether it is still running.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "lines": {"type": "integer", "description": "Default 200, max 5000."},
+                "wait_secs": {"type": "integer", "description": "Wait up to this long for the tab to open first (right after run_start). Default 5, max 60."}
+            }, "required": ["name"]}
+        },
+        {
             "name": "terminal_send",
             "description": "Type raw text into a terminal tab without waiting (e.g. answers to a prompt, or \"\\u0003\" for Ctrl-C). Add \"\\r\" to press Enter.",
             "inputSchema": {"type": "object", "properties": {"tab": {"type": "integer"}, "text": {"type": "string"}}, "required": ["tab", "text"]}
@@ -197,6 +232,39 @@ impl Server {
                     Value::String(s) => s,
                     other => serde_json::to_string_pretty(&other)?,
                 })
+            }
+            "run_list" | "run_start" | "run_stop" | "run_tests_results" => {
+                let mut params = a.clone();
+                params["cwd"] = json!(cwd());
+                let r = gui_request(name, params)?;
+                Ok(match r {
+                    Value::String(s) => s,
+                    other => serde_json::to_string_pretty(&other)?,
+                })
+            }
+            "run_output" => {
+                let mut params = a.clone();
+                params["cwd"] = json!(cwd());
+                let wait = Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(5).min(60));
+                let start = Instant::now();
+                let st = loop {
+                    let st = gui_request("run_tab", params.clone())?;
+                    if st["tab"].as_u64().is_some() || start.elapsed() >= wait {
+                        break st;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                };
+                let Some(tab) = st["tab"].as_u64() else {
+                    anyhow::bail!("it has no run tab: not started (run_start), or stopped and closed");
+                };
+                let lines = a["lines"].as_u64().unwrap_or(200).min(5000) as u32;
+                let mut c = client::connect_existing()?;
+                let text = match daemon_req(&mut c, &ClientMsg::ReadTab { tab, lines })? {
+                    ServerMsg::Clipboard(t) => tail(&t),
+                    other => anyhow::bail!("unexpected reply {other:?}"),
+                };
+                let running = if st["running"].as_bool().unwrap_or(false) { "running" } else { "not running (exited or at the prompt)" };
+                Ok(format!("[tab {tab}, {running}]\n{text}"))
             }
             "terminal_list" => self.terminal_list(),
             "terminal_read" => {
@@ -402,6 +470,11 @@ fn own_session(c: &mut client::Conn) -> anyhow::Result<SessionInfo> {
     list.into_iter().next().ok_or_else(|| anyhow::anyhow!("wicterm has no sessions"))
 }
 
+/// This server's folder: the agent's project.
+fn cwd() -> String {
+    std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()
+}
+
 fn tail(s: &str) -> String {
     if s.len() <= MAX_OUTPUT {
         return s.to_string();
@@ -489,5 +562,5 @@ fn pick_window() -> anyhow::Result<PathBuf> {
             best = Some((same, age, p));
         }
     }
-    best.map(|b| b.2).ok_or_else(|| anyhow::anyhow!("no wicterm window is open (the editor tools need one)"))
+    best.map(|b| b.2).ok_or_else(|| anyhow::anyhow!("no wicterm window is open (the editor and run tools need one)"))
 }

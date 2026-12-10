@@ -63,6 +63,9 @@ pub struct Tests {
     tab: Option<TabId>,
     /// The last configuration run from here and the line typed for it.
     last: Option<(RunConfig, String)>,
+    /// A test configuration started with ▶ (by id): its run tab shows the
+    /// tests view once it has one.
+    attach: Option<String>,
     pending: Option<Pending>,
     /// Last redraw for the spinners.
     anim: Option<Instant>,
@@ -606,6 +609,83 @@ fn unquoted(w: &str) -> String {
     w.trim_matches(|c| c == '\'' || c == '"').to_string()
 }
 
+/// A run configuration whose command runs pytest: its run tab shows the tests view.
+/// Not inside quotes (`sh -c '… pytest'`): `-v` and the narrowed tests
+/// couldn't be put after it.
+pub(super) fn is_pytest(cmd: &str) -> bool {
+    cmd.split(" && ").any(|p| {
+        let ws = words(p);
+        runner_at(&ws, Runner::Pytest).is_some_and(|i| !ws[i].starts_with(['\'', '"']))
+    })
+}
+
+/// How quiet the project's pytest `addopts` make it (each -q, --quiet less
+/// each -v), from pytest.ini, pyproject.toml, setup.cfg or tox.ini in `dir`.
+fn addopts_quiet(dir: &Path) -> i32 {
+    for f in ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(f)) else { continue };
+        let mut lines = text.lines().skip_while(|l| !l.trim_start().starts_with("addopts"));
+        let Some(first) = lines.next() else { continue };
+        // The value: this line, and the ones that continue it (indented, or
+        // inside a TOML array), up to the next key or section.
+        let mut value = first.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default();
+        let mut open = value.contains('[') && !value.contains(']');
+        for l in lines {
+            let t = l.trim();
+            let continues = open || (l.starts_with([' ', '\t']) && !t.is_empty());
+            if !continues || t.starts_with('[') && !open {
+                break;
+            }
+            value.push(' ');
+            value.push_str(t);
+            if t.contains(']') {
+                open = false;
+            }
+        }
+        let mut q = 0;
+        for w in value.split(|c: char| c.is_whitespace() || c == ',' || c == '"' || c == '\'' || c == '[' || c == ']') {
+            match w {
+                "--quiet" => q += 1,
+                "--verbose" => q -= 1,
+                w if w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].chars().all(|c| c == 'q') => q += w.len() as i32 - 1,
+                w if w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].chars().all(|c| c == 'v') => q -= w.len() as i32 - 1,
+                _ => {}
+            }
+        }
+        return q;
+    }
+    0
+}
+
+/// `cmd` with `-v` after pytest (the view needs a line per test), unless it
+/// asks for verbosity already, and without pytest-sugar. A `-q` in the
+/// project's addopts (in `dir`) takes one back: `-vv` then.
+pub(super) fn pytest_verbose(cmd: &str, dir: Option<&Path>) -> String {
+    let quiet = dir.map(addopts_quiet).unwrap_or(0).max(0) as usize;
+    let parts: Vec<&str> = cmd.split(" && ").collect();
+    let Some(pi) = parts.iter().rposition(|p| runner_at(&words(p), Runner::Pytest).is_some()) else { return cmd.to_string() };
+    let ws = words(parts[pi]);
+    let Some(i) = runner_at(&ws, Runner::Pytest) else { return cmd.to_string() };
+    let verbose = ws.iter().any(|w| w == "--verbose" || (w.starts_with("-v") && w[1..].chars().all(|c| c == 'v')));
+    let sugar = ws.iter().any(|w| w.contains("no:sugar"));
+    if verbose && sugar {
+        return cmd.to_string();
+    }
+    let mut out: Vec<String> = ws[..=i].to_vec();
+    if !verbose {
+        out.push(format!("-{}", "v".repeat(1 + quiet)));
+    }
+    // pytest-sugar prints its own lines ("path::Class.test ✓ 10% ▉"), which
+    // the view doesn't read; blocking it is harmless where it isn't installed.
+    if !sugar {
+        out.push("-p no:sugar".into());
+    }
+    out.extend(ws[i + 1..].iter().cloned());
+    let mut all: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+    all[pi] = out.join(" ");
+    all.join(" && ")
+}
+
 /// Where the runner is in the words of a command.
 fn runner_at(ws: &[String], runner: Runner) -> Option<usize> {
     let u: Vec<String> = ws.iter().map(|w| unquoted(w)).collect();
@@ -1048,7 +1128,12 @@ fn find_source(runner: Runner, t: &Test, base: &Path) -> Option<(PathBuf, u32)> 
 fn resolve(base: &Path, f: &str) -> Option<PathBuf> {
     let p = Path::new(f);
     if p.is_absolute() {
-        return p.exists().then(|| p.to_path_buf());
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        // A path in a container (/app/apps/x.py): the same file under base.
+        let parts: Vec<_> = p.components().skip(1).collect();
+        return (1..parts.len()).map(|i| base.join(parts[i..].iter().collect::<PathBuf>())).find(|c| c.is_file());
     }
     let j = base.join(p);
     if j.exists() {
@@ -1294,6 +1379,15 @@ impl App {
 
     /// Start fetching for the view on screen, stop the others.
     pub(super) fn tests_tick(&mut self) {
+        // A test configuration's run tab has appeared: show its tests.
+        if let Some(id) = self.tests.attach.clone() {
+            if let Some(tab) = self.run_tab_of(&id) {
+                self.tests.attach = None;
+                self.tests.tab = Some(tab);
+                self.tests_open(tab);
+                return;
+            }
+        }
         // The tests tab asked for has appeared.
         if let (Some(p), Some(s)) = (&mut self.tests.pending, &self.session) {
             if p.tab.is_none() {
@@ -1421,15 +1515,97 @@ impl App {
 
     /// Run a configuration's command (in its Python environment) in the tests tab.
     fn tests_launch(&mut self, cfg: RunConfig) {
-        let env = if cfg.python { self.run_env().cloned() } else { None };
+        let env = if cfg.python { self.config_env(&cfg) } else { None };
         let line = command_line(&cfg, env.as_ref());
         self.toast(format!("Test: {}", cfg.name));
         self.tests.last = Some((cfg.clone(), line.clone()));
         self.tests_type(&cfg.cwd, line);
     }
 
+    /// The tests view of `tab` (default: the last tests tab) for agents:
+    /// counts, and the failures with their message and place.
+    pub(super) fn agent_tests(&self, tab: Option<TabId>) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let tab = tab.or(self.tests.tab).ok_or("no tests have run yet (run_start a test configuration)")?;
+        let Some(v) = self.tests.views.get(&tab) else {
+            return Err(format!("tab {tab} has no tests view yet"));
+        };
+        let Some(r) = v.run() else {
+            return Ok(json!({"tab": tab, "runner": null, "note": "no test run recognised in this tab yet", "lines_seen": v.runs.last().map(|r| r.lines.len()).unwrap_or(0)}));
+        };
+        let count = |st: Status| r.tests.iter().filter(|t| t.status == st).count();
+        let failed: Vec<serde_json::Value> = r
+            .tests
+            .iter()
+            .filter(|t| matches!(t.status, Status::Failed | Status::Error))
+            .take(50)
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "status": if t.status == Status::Error { "error" } else { "failed" },
+                    "message": t.message,
+                    "at": t.loc.as_ref().map(|(f, l)| format!("{f}:{l}")),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "tab": tab,
+            "runner": r.runner.map(|x| x.name()),
+            "finished": self.run_finished(tab, r),
+            "total": r.total,
+            "passed": count(Status::Passed),
+            "failed": count(Status::Failed),
+            "errors": count(Status::Error),
+            "skipped": count(Status::Skipped),
+            "running": count(Status::Running),
+            "summary": r.summary,
+            "failures": failed,
+        }))
+    }
+
+    /// ▶ on a test configuration: `line` runs `cfg` in its run tab; show it
+    /// in the tests view, and let Rerun narrow `cfg` (its environment applies).
+    pub(super) fn tests_attach(&mut self, cfg: RunConfig, line: String) {
+        self.tests.attach = Some(cfg.id.clone());
+        self.tests.last = Some((cfg, line));
+        self.tests_tick();
+    }
+
+    /// The project's own pytest configuration (run.toml), the selected one first.
+    fn test_config(&self) -> Option<RunConfig> {
+        let ok = |c: &&RunConfig| c.id.starts_with("user:") && is_pytest(&c.command);
+        self.run_selected().filter(ok).or_else(|| self.run.configs.iter().find(ok)).cloned()
+    }
+
+    /// Run a test configuration (maybe narrowed) as ▶ does: in its run tab,
+    /// after its dependencies, shown in the tests view.
+    pub(super) fn tests_run_config(&mut self, mut cfg: RunConfig) {
+        cfg.command = pytest_verbose(&cfg.command, Some(&cfg.cwd));
+        let env = if cfg.python { self.config_env(&cfg) } else { None };
+        let line = command_line(&cfg, env.as_ref());
+        if self.debug_active() && self.run_tab_of(&cfg.id).is_some() {
+            self.debug_disconnect(true);
+        }
+        self.run_line(&cfg, line.clone(), "Test");
+        self.tests_attach(cfg, line);
+    }
+
     /// ⌃⇧R: run the tests: the one under the cursor in a test file, else all.
     pub(super) fn run_tests(&mut self) {
+        // A pytest configuration in run.toml: with its environment, env
+        // files and dependencies.
+        self.run_refresh(false);
+        if let Some(mut cfg) = self.test_config() {
+            let file = self.files.get(self.active_file).filter(|f| f.untitled == 0).map(|f| (f.path.clone(), f.text(), f.line_of(f.cursor)));
+            let editor_focused = self.editor_focused();
+            if let Some((path, text, line)) = file.filter(|f| editor_focused && f.0.starts_with(&cfg.cwd) && is_test_file(&f.0)) {
+                if let Some((plan, _)) = context_plan(Runner::Pytest, &cfg.cwd, &path, &text, line) {
+                    cfg.command = narrow(&cfg.command, Runner::Pytest, &plan, Some(&cfg.cwd));
+                }
+            }
+            self.tests_run_config(cfg);
+            return;
+        }
         let file = self.files.get(self.active_file).filter(|f| f.untitled == 0).map(|f| (f.path.clone(), f.text(), f.line_of(f.cursor)));
         let root = self
             .project
@@ -1477,6 +1653,7 @@ impl App {
             depends_on: Vec::new(),
             compound: Vec::new(),
             ready: None,
+            env_file: Vec::new(),
         };
         let editor_focused = self.editor_focused();
         if let Some((path, text, line)) = file.filter(|f| editor_focused && f.0.starts_with(&cwd) && is_test_file(&f.0)) {
@@ -1521,14 +1698,25 @@ impl App {
         };
         // Started from here: narrow its configuration, so its environment applies.
         if let Some((cfg, line)) = self.tests.last.clone() {
-            let same = block.as_ref().is_some_and(|b| b.command.trim() == line.trim()) || (block.is_none() && self.tests.tab == Some(tab));
+            // The tab it ran in (a narrowed rerun typed another line there).
+            let same = self.tests.tab == Some(tab) || block.as_ref().is_some_and(|b| b.command.trim() == line.trim());
             if same {
                 let mut c = cfg.clone();
                 if let Some(p) = &plan {
                     c.command = narrow(&cfg.command, runner, p, Some(&cfg.cwd));
                 }
+                // A test configuration's run tab: as ▶ does, keeping its name.
+                if self.run_tab_of(&cfg.id) == Some(tab) {
+                    let env = if c.python { self.config_env(&c) } else { None };
+                    let l = command_line(&c, env.as_ref());
+                    self.run_line_now(&c, l, "Test");
+                    if let Some(v) = self.tests.views.get_mut(&tab) {
+                        v.shown = None;
+                    }
+                    return;
+                }
                 c.name = what;
-                let env = if c.python { self.run_env().cloned() } else { None };
+                let env = if c.python { self.config_env(&c) } else { None };
                 let l = command_line(&c, env.as_ref());
                 self.toast(format!("Test: {}", c.name));
                 self.tests.tab = Some(tab);
@@ -2462,6 +2650,47 @@ mod tests {
 
     fn leaf(id: &str, group: Option<&str>, path: &[&str]) -> Target {
         Target { group: group.map(str::to_string), path: path.iter().map(|s| s.to_string()).collect(), leaves: vec![test(id, group, path)], leaf: true }
+    }
+
+    #[test]
+    fn pytest_configurations() {
+        assert!(is_pytest("pytest --reuse-db"));
+        assert!(is_pytest("python -m pytest -x"));
+        assert!(is_pytest("uv run pytest"));
+        assert!(!is_pytest("python manage.py runserver"));
+        assert!(!is_pytest("sh -c 'pytest'"));
+        assert_eq!(pytest_verbose("pytest --reuse-db -n auto", None), "pytest -v -p no:sugar --reuse-db -n auto");
+        assert_eq!(pytest_verbose("python -m pytest -vv", None), "python -m pytest -p no:sugar -vv");
+        assert_eq!(pytest_verbose("pytest -v -p no:sugar", None), "pytest -v -p no:sugar");
+        assert_eq!(pytest_verbose("rm -f x && pytest tests/a.py", None), "rm -f x && pytest -v -p no:sugar tests/a.py");
+        // Narrowed to one test it keeps its options.
+        let t = [leaf("tests/a.py::test_x", None, &["tests/a.py", "test_x"])];
+        let n = narrow(&pytest_verbose("pytest --reuse-db", None), Runner::Pytest, &plan_for(Runner::Pytest, &t), None);
+        assert!(n.starts_with("pytest -v -p no:sugar --reuse-db") && n.contains("tests/a.py::test_x"), "{n}");
+    }
+
+    #[test]
+    fn quiet_addopts_get_more_v() {
+        let d = std::env::temp_dir().join(format!("wicterm-addopts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("pyproject.toml"), "[tool.pytest.ini_options]\naddopts = [\n  \"-q\",\n  \"--reuse-db\",\n]\ntestpaths = [\"tests\"]\n").unwrap();
+        assert_eq!(pytest_verbose("pytest", Some(&d)), "pytest -vv -p no:sugar");
+        std::fs::remove_file(d.join("pyproject.toml")).unwrap();
+        std::fs::write(d.join("pytest.ini"), "[pytest]\naddopts = --ds=config.settings.test\n    -p no:warnings -qq\npython_files = tests.py\n").unwrap();
+        assert_eq!(addopts_quiet(&d), 2);
+        std::fs::write(d.join("pytest.ini"), "[pytest]\naddopts = --reuse-db\n").unwrap();
+        assert_eq!(pytest_verbose("pytest", Some(&d)), "pytest -v -p no:sugar");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn container_paths_resolve() {
+        let root = std::env::temp_dir().join(format!("wicterm-tv-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/api")).unwrap();
+        std::fs::write(root.join("apps/api/x.py"), "").unwrap();
+        assert_eq!(resolve(&root, "/app/apps/api/x.py"), Some(root.join("apps/api/x.py")));
+        assert_eq!(resolve(&root, "/app/nope.py"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

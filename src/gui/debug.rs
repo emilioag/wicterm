@@ -213,18 +213,31 @@ fn install_debugpy() -> Result<(), String> {
 /// program in a child process the debugger does not follow.
 pub(super) fn debug_command(cmd: &str, addr: &str) -> Option<String> {
     let cmd = cmd.trim();
-    let first = cmd.split_whitespace().next()?;
-    let rest = cmd[first.len()..].trim_start();
-    let base = first.rsplit('/').next().unwrap_or(first);
-    let mut out = if base == "python" || base == "python3" || (base.starts_with("python3.") && !base.contains('-')) {
-        format!("{first} -m debugpy --connect {addr} {rest}")
+    // The Python command may come after wrappers that run it (`sh env.sh`,
+    // `env X=1`, `uv run`…): they are kept, the first Python word is changed.
+    // A quote before it (`sh -c '…'`) is not looked into.
+    let mut at = 0;
+    let (start, first, base) = loop {
+        let skip = cmd[at..].len() - cmd[at..].trim_start().len();
+        at += skip;
+        if at >= cmd.len() || cmd[at..].starts_with(['\'', '"']) {
+            return None;
+        }
+        let word = cmd[at..].split_whitespace().next()?;
+        let base = word.rsplit('/').next().unwrap_or(word);
+        let python = base == "python" || base == "python3" || (base.starts_with("python3.") && !base.contains('-'));
+        if python || matches!(base, "uvicorn" | "flask" | "pytest" | "hypercorn" | "django-admin") {
+            break (at, word, base);
+        }
+        at += word.len();
+    };
+    let prefix = &cmd[..start];
+    let rest = cmd[start + first.len()..].trim_start();
+    let mut out = if base.starts_with("python") {
+        format!("{prefix}{first} -m debugpy --connect {addr} {rest}")
     } else {
-        let module = match base {
-            "uvicorn" | "flask" | "pytest" | "hypercorn" => base,
-            "django-admin" => "django",
-            _ => return None,
-        };
-        format!("python -m debugpy --connect {addr} -m {module} {rest}")
+        let module = if base == "django-admin" { "django" } else { base };
+        format!("{prefix}python -m debugpy --connect {addr} -m {module} {rest}")
     };
     let words: Vec<&str> = out.split_whitespace().collect();
     if words.contains(&"uvicorn") || words.contains(&"hypercorn") {
@@ -644,6 +657,12 @@ impl App {
             self.toast("nothing to debug here: open a Python file or add a configuration (Run › Edit Configurations…)");
             return;
         };
+        // pytest: a line per test, for the tests view.
+        let pytest = c.id.starts_with("user:") && super::testview::is_pytest(&c.command);
+        let mut c = c;
+        if pytest {
+            c.command = super::testview::pytest_verbose(&c.command, Some(&c.cwd));
+        }
         if !debugpy_ready() {
             if !self.debug.installing {
                 self.debug.installing = true;
@@ -694,7 +713,10 @@ impl App {
             map: docker.as_ref().map(|t| (t.root.clone(), t.workdir.trim_end_matches('/').to_string())),
         });
         self.show_debug_panel();
-        self.run_line(&c, line, "Debug");
+        self.run_line(&c, line.clone(), "Debug");
+        if pytest {
+            self.tests_attach(c, line);
+        }
     }
 
     /// The terminal line that runs `c` under debugpy.
@@ -704,14 +726,19 @@ impl App {
         dc.command = cmd;
         let dir = debugpy_dir();
         let pp = if docker.is_some() { CONTAINER_DIR.to_string() } else { dir.display().to_string() };
+        // debugpy first in PYTHONPATH, before what the configuration (or its env_file) sets.
+        let had = if dc.env_file.is_empty() { None } else { run::full_env(&dc).into_iter().find(|(k, _)| k == "PYTHONPATH") };
         match dc.env.iter_mut().find(|(k, _)| k == "PYTHONPATH") {
             Some((_, v)) => *v = format!("{pp}:{v}"),
-            None => dc.env.push(("PYTHONPATH".into(), pp)),
+            None => dc.env.push(("PYTHONPATH".into(), match had {
+                Some((_, v)) if !v.is_empty() => format!("{pp}:{v}"),
+                _ => pp,
+            })),
         }
         Some(match docker {
-            Some(t) => {
+            Some(_) => {
                 let mount = format!("-v {}:{CONTAINER_DIR}:ro", shell_quote(&dir));
-                docker::command_with(t, &dc.cwd, &dc.env, &dc.command, &[mount])
+                run::command_line_with(&dc, env, &[mount])
             }
             None => run::command_line(&dc, env),
         })
@@ -1341,6 +1368,14 @@ mod tests {
             "python -m debugpy --connect 127.0.0.1:5678 manage.py runserver --noreload"
         );
         assert_eq!(debug_command("pytest -k foo", a).unwrap(), "python -m debugpy --connect 127.0.0.1:5678 -m pytest -k foo");
+        // Behind wrappers that run it.
+        assert_eq!(
+            debug_command("sh local/wicterm/env.sh python manage.py runserver", a).unwrap(),
+            "sh local/wicterm/env.sh python -m debugpy --connect 127.0.0.1:5678 manage.py runserver --noreload"
+        );
+        assert_eq!(debug_command("uv run pytest", a).unwrap(), "uv run python -m debugpy --connect 127.0.0.1:5678 -m pytest");
+        assert_eq!(debug_command("sh -c 'python app.py'", a), None);
+        assert_eq!(debug_command("celery -A app worker", a), None);
         assert!(debug_command("npm run dev", a).is_none());
         assert!(debug_command("python3-config --libs", a).is_none());
     }

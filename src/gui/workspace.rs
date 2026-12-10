@@ -312,6 +312,36 @@ impl App {
     }
 
     /// Close file `i`, asking first if it has unsaved changes.
+    /// Close every file but `keep`. A file with unsaved changes asks first
+    /// (Cancel stops there); one with a proposal waiting for an answer stays.
+    /// Changes the watcher showed are kept as they are.
+    pub(super) fn close_files(&mut self, keep: Option<usize>) {
+        use super::agent::Source;
+        let keep = keep.and_then(|i| self.files.get(i)).map(|f| f.path.clone());
+        let waiting: Vec<PathBuf> = self.reviews.iter().filter(|r| r.reply.is_some()).map(|r| r.path.clone()).collect();
+        let stays = |p: &PathBuf| keep.as_ref() == Some(p) || waiting.contains(p);
+        self.reviews.retain(|r| !(r.applied && r.source == Source::Agent) || stays(&r.path));
+        let mut i = self.files.len();
+        while i > 0 {
+            i -= 1;
+            if stays(&self.files[i].path) {
+                continue;
+            }
+            let n = self.files.len();
+            self.close_file(i);
+            if self.files.len() == n {
+                break; // Cancel on "save changes?"
+            }
+            i = i.min(self.files.len());
+        }
+        if let Some(k) = &keep {
+            if let Some(j) = self.files.iter().position(|f| &f.path == k) {
+                self.active_file = j;
+            }
+        }
+        self.redraw();
+    }
+
     pub(super) fn close_file(&mut self, i: usize) {
         let Some(ed) = self.files.get(i) else { return };
         if ed.dirty {

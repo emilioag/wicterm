@@ -54,6 +54,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("File: Save", "save_file"),
     ("File: Save As…", "save_as"),
     ("File: Close File", "close_file"),
+    ("File: Close All Files", "close_all_files"),
+    ("File: Close Other Files", "close_other_files"),
     ("File: Next File", "next_file"),
     ("File: Previous File", "prev_file"),
     ("Edit: Find", "find"),

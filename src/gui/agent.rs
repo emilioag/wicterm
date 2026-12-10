@@ -196,6 +196,7 @@ impl App {
                 }
             }
             "diagnostics" => Ok(self.agent_diagnostics(path.as_deref())),
+            m @ ("run_list" | "run_start" | "run_stop" | "run_tab" | "run_tests_results") => self.agent_run(m, p),
             "propose_edit" => match self.agent_propose(p, agent, req.reply.clone()) {
                 // Answered later, when the user decides.
                 Ok(()) => return,

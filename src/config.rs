@@ -602,6 +602,7 @@ impl Config {
         let mut map: HashMap<String, String> = [
             ("cmd+t", "new_tab"),
             ("cmd+w", "close_tab"),
+            ("cmd+alt+w", "close_all_files"),
             ("cmd+j", "toggle_editor_focus"),
             ("cmd+p", "open_file"),
             ("cmd+shift+o", "goto_symbol"),

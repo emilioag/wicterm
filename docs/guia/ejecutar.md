@@ -93,6 +93,35 @@ depends_on = ["DB"]          # opcional: configuraciones que arrancan antes
 Guardar una configuración en una carpeta que no es proyecto la convierte en
 uno.
 
+### Variables de ficheros `.env`
+
+`env_file` lee uno o varios ficheros `.env` (rutas relativas a la raíz del
+proyecto) antes de `env`. Los valores de `env` pueden usar sus variables, y
+también las de otros valores de `env`, con `${VAR}`, `$VAR` o
+`${VAR:-por defecto}`. Así no hace falta un script que cargue las variables
+y luego haga `exec "$@"`:
+
+```toml
+[[run]]
+name = "backend"
+command = "python manage.py runserver"
+environment = "Docker: backend"
+env_file = [".envs/.local/.django", ".envs/.local/.postgres"]
+
+[run.env]
+POSTGRES_HOST = "host.docker.internal"   # sustituye al del fichero
+DATABASE_URL = "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}"
+REDIS_URL = "redis://host.docker.internal:6379/0"
+CELERY_BROKER_URL = "${REDIS_URL}"
+```
+
+- En los ficheros vale `CLAVE=valor`, `export CLAVE=valor`, comentarios con
+  `#`, `"comillas dobles"` (se expanden) y `'simples'` (tal cual).
+- Wicterm escribe el resultado en un fichero privado y lo pasa con
+  `--env-file` en Docker, o con `set -a; . fichero` fuera de Docker: la línea
+  que se ve en la terminal no muestra las contraseñas.
+- El diálogo no edita `env_file`, pero lo conserva al guardar.
+
 ## Dependencias entre configuraciones
 
 Como en PyCharm, una configuración puede depender de otras: el API de la base
@@ -117,6 +146,11 @@ depends_on = ["DB"]
   sin esperar a la anterior. Con `ready = "port:5432"`, la siguiente espera a
   que ese puerto de localhost acepte conexiones (como mucho 2 minutos);
   con `ready = "5s"`, a que pasen 5 segundos.
+- Si una dependencia **ya está corriendo** (su contenedor `--name`, o algo en
+  el puerto de su `ready = "port:…"`, como un postgres de otra vez o de
+  `docker compose up`), no se lanza otra vez: su terminal sigue los logs de
+  ese contenedor (`docker logs -f`). ■ deja de seguirlos, pero no para el
+  contenedor, porque no lo arrancó wicterm.
 - **▶ otra vez** (rerun) reinicia solo la configuración: las dependencias que
   siguen corriendo se quedan como están; las que han terminado se arrancan de
   nuevo.

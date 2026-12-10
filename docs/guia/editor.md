@@ -18,6 +18,9 @@ terminal.
   atómica.
 - Al cerrar con cambios sin guardar aparece el aviso nativo *Save / Don't Save
   / Cancel*.
+- ++cmd+alt+w++ cierra todos los archivos (paleta: *File: Close All Files*);
+  *File: Close Other Files* deja solo el activo. Los que tienen cambios sin
+  guardar preguntan antes, y *Cancel* para ahí.
 - Si el archivo cambia en disco, se recarga.
 
 **Archivos por sesión**: cada sesión tiene sus propias pestañas del editor; al

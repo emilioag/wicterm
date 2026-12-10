@@ -57,6 +57,8 @@ pub struct Entry {
     python: bool,
     /// That environment (None = the project's).
     environment: Option<String>,
+    /// env_file as in run.toml (not edited here, kept on save).
+    env_file: Vec<String>,
 }
 
 impl Entry {
@@ -190,6 +192,8 @@ struct OutConfig {
     environment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     python: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    env_file: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     env: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -240,6 +244,7 @@ fn entry_from(root: &Path, c: &RunConfig) -> Entry {
         ],
         python: c.python,
         environment: c.environment.clone(),
+        env_file: c.env_file.iter().map(|f| rel_dir(root, Path::new(f))).collect(),
     }
 }
 
@@ -504,6 +509,7 @@ impl App {
                     ],
                     python: true,
                     environment: None,
+                    env_file: Vec::new(),
                 });
                 d.sel = Some(d.entries.len() - 1);
                 d.focus = Some(0);
@@ -623,6 +629,7 @@ impl App {
                 cwd: (!cwd.is_empty() && cwd != ".").then_some(cwd),
                 environment: e.environment.clone().filter(|_| e.python),
                 python: (!e.python).then_some(false),
+                env_file: e.env_file.clone(),
                 env: env.into_iter().collect(),
                 depends_on: dep_list(&e.text(F_DEPS)),
                 compound,
@@ -1047,6 +1054,7 @@ impl App {
             depends_on: Vec::new(),
             compound: Vec::new(),
             ready: None,
+            env_file: e.env_file.iter().map(|f| d.root.join(f).display().to_string()).collect(),
         };
         let env = c
             .environment
@@ -1084,6 +1092,7 @@ mod tests {
                 cwd: Some("backend".into()),
                 environment: Some("uv".into()),
                 python: None,
+                env_file: vec![".envs/.local/.django".into()],
                 env: [("PORT".to_string(), "8000".to_string())].into_iter().collect(),
                 depends_on: vec!["DB".into()],
                 ready: Some("port:8000".into()),
@@ -1094,6 +1103,7 @@ mod tests {
                 cwd: None,
                 environment: None,
                 python: None,
+                env_file: Vec::new(),
                 env: Default::default(),
                 depends_on: Vec::new(),
                 ready: None,
@@ -1113,6 +1123,9 @@ mod tests {
         let c = &configs[0];
         assert_eq!((c.name.as_str(), c.cwd.clone(), c.environment.as_deref()), ("api", root.join("backend"), Some("uv")));
         assert_eq!(c.env, vec![("PORT".to_string(), "8000".to_string())]);
+        assert_eq!(c.env_file, vec![root.join(".envs/.local/.django").display().to_string()]);
+        // The dialog writes it back as it was.
+        assert_eq!(entry_from(&root, c).env_file, vec![".envs/.local/.django".to_string()]);
         assert!(c.python);
         assert_eq!((c.depends_on.clone(), c.ready.as_deref()), (vec!["DB".to_string()], Some("port:8000")));
         // A compound: no command, its parts.

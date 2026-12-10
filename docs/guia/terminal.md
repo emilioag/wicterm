@@ -93,5 +93,8 @@ como en el shell.
   (`[window] option_as_alt`; los símbolos que ++option++ escribe en tu teclado,
   como la `@` de ++option+2++ en español o `# [ ] { } \ | ~`, se escriben
   igualmente), scrollback, campana visual.
+- **Arrastrar archivos** a la ventana escribe su ruta en el terminal, como
+  Terminal.app (`Captura\ de\ pantalla.png`): así se le pasa una imagen a
+  Claude Code. Un archivo de texto soltado sobre el editor se abre ahí.
 - ++cmd+k++ limpia el scrollback; ++shift+page-up++ / ++shift+page-down++ lo
   desplazan.

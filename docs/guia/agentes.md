@@ -52,6 +52,28 @@ Desde cualquier agente que corra en wicterm:
 | `terminal_run` | ejecutar en una pestaña aparte que puedes ver, esperando el resultado |
 | `terminal_send` | enviar teclas (p. ej. Ctrl-C) |
 
+### Configuraciones de run
+
+Las [configuraciones](ejecutar.md) del proyecto, como las lanzan ▶, 🐞 y ■:
+con su entorno (Docker incluido), sus `env_file` y sus dependencias, cada una
+en su pestaña. Así el agente no tiene que reescribir los comandos.
+
+| Herramienta | Qué hace |
+|---|---|
+| `run_list` | configuraciones y entornos del proyecto, y cuáles corren (en qué pestaña) |
+| `run_start` | ejecutar una por nombre, o depurarla con `debug: true` (con tus breakpoints) |
+| `run_stop` | pararla, con las dependencias que arrancó |
+| `run_output` | la salida de su pestaña y si sigue corriendo |
+| `run_tests_results` | los resultados de la vista de tests, también mientras corren: cuántos pasan, fallan o se saltan, y cada fallo con su mensaje y `archivo:línea` |
+
+Por ejemplo, a Claude: *«arranca el backend, haz una petición a /health y
+dime qué sale en el log»*.
+
+!!! note
+    Trabajan sobre el proyecto en el que está la ventana de wicterm (el de la
+    pestaña activa). Si el agente está en otro proyecto, contestan que cambies
+    a una pestaña de ese proyecto.
+
 ## Subagentes en el sidebar
 
 Cuando un agente lanza subagentes, aparecen en el sidebar **debajo de la
@@ -95,4 +117,10 @@ nativo, que aparece con su número de versión, p. ej. `2.1.339`), `codex`,
 `gemini`, `opencode`, o `node` / `bun` con el nombre del agente en el título.
 
 Se ignoran `.git`, `node_modules`, `.venv`, `target`, `__pycache__`, `dist`,
-`build` y similares, y no se vigila la carpeta de inicio ni `/`.
+`build` y similares, los archivos que ignora el `.gitignore` del proyecto, y no
+se vigila la carpeta de inicio ni `/`.
+
+wicterm no sabe qué programa escribió un archivo: lo que cambian los tests u
+otros programas mientras el agente corre también se muestra. Si un archivo
+desaparece (un test que lo crea y luego lo borra), su diff se quita, y su
+pestaña se cierra si se abrió solo para enseñarlo y no la has editado.

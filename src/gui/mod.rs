@@ -307,6 +307,19 @@ struct Overlay {
     rename: Option<TextField>,
 }
 
+/// A dropped file's path as Terminal.app types it: special characters
+/// escaped with a backslash ("Captura\ de\ pantalla.png").
+fn drop_quote(p: &std::path::Path) -> String {
+    let mut out = String::new();
+    for c in p.display().to_string().chars() {
+        if !(c.is_alphanumeric() || "/._-+~,@%:".contains(c)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A terminal selection: anchor and head, each (column, scrollback line).
 type Sel = ((u16, i64), (u16, i64));
 
@@ -974,6 +987,8 @@ impl App {
             "new_tab" => self.send(ClientMsg::NewTab { cwd: None }),
             "close_tab" if self.editor_focused() => self.close_file(self.active_file),
             "close_file" => self.close_file(self.active_file),
+            "close_all_files" => self.close_files(None),
+            "close_other_files" => self.close_files(Some(self.active_file)),
             "new_file" => self.new_file(),
             "save_file" => self.save_file(),
             "save_as" => self.save_file_as(),
@@ -1236,6 +1251,31 @@ impl App {
 
     fn paste(&mut self) {
         let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) else { return };
+        self.paste_text(text);
+    }
+
+    /// Files dropped on the window: a text file dropped on the editor opens
+    /// there; anything else types its path in the terminal, quoted, like
+    /// Terminal.app (an agent like Claude Code takes an image from its path).
+    fn drop_file(&mut self, path: PathBuf) {
+        let on_editor = self.layout().and_then(|l| l.editor).is_some_and(|e| e.contains(self.mouse.0, self.mouse.1));
+        let text_file = path.is_file()
+            && std::fs::File::open(&path).is_ok_and(|mut f| {
+                let mut buf = [0u8; 8192];
+                let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
+                !buf[..n].contains(&0)
+            });
+        if on_editor && text_file && self.open_file(&path) {
+            self.focus_editor = true;
+            self.redraw();
+            return;
+        }
+        self.focus_editor = false;
+        self.paste_text(format!("{} ", drop_quote(&path)));
+        self.redraw();
+    }
+
+    fn paste_text(&mut self, text: String) {
         if self.field_insert(text.lines().next().unwrap_or("")) || self.overlay.is_some() {
             return;
         }
@@ -4366,6 +4406,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.paste();
                 }
             }
+            WindowEvent::DroppedFile(path) => self.drop_file(path),
             WindowEvent::MouseWheel { delta, .. } => {
                 let ch = self.r.as_ref().map(|r| r.cell(FontArea::Terminal).1).unwrap_or(16.0);
                 let lines = match delta {
@@ -4554,6 +4595,15 @@ fn cell_title(cmd: &str) -> String {
 
 #[cfg(test)]
 mod cell_tests {
+    #[test]
+    fn dropped_paths_are_escaped() {
+        use super::drop_quote;
+        use std::path::Path;
+        assert_eq!(drop_quote(Path::new("/Users/e/Desktop/Captura de pantalla 12.58.00.png")), "/Users/e/Desktop/Captura\\ de\\ pantalla\\ 12.58.00.png");
+        assert_eq!(drop_quote(Path::new("/tmp/it's (1).txt")), "/tmp/it\\'s\\ \\(1\\).txt");
+        assert_eq!(drop_quote(Path::new("/tmp/año.py")), "/tmp/año.py");
+    }
+
     use super::*;
 
     fn b(id: BlockId, cmd: &str, parent: Option<BlockId>, cell: Option<u32>) -> BlockInfo {

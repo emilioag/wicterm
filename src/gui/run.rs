@@ -80,6 +80,10 @@ pub struct RunConfig {
     /// one to start: "port:5432" (accepts connections on localhost), "5s"
     /// (after that long). None: straight away.
     pub ready: Option<String>,
+    /// .env files read before `env` (full paths; run.toml has them relative
+    /// to the project): their variables go to the program, and `env` can use
+    /// them as `${VAR}`.
+    pub env_file: Vec<String>,
 }
 
 /// How an environment is entered before the command.
@@ -254,6 +258,31 @@ struct TomlConfig {
     #[serde(default)]
     compound: Vec<String>,
     ready: Option<String>,
+    #[serde(default)]
+    env_file: OneOrMany,
+}
+
+/// `env_file = ".env"` or `env_file = [".env", ".env.local"]`.
+#[derive(serde::Deserialize, Default)]
+#[serde(untagged)]
+enum OneOrMany {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn list(self) -> Vec<String> {
+        match self {
+            OneOrMany::None => Vec::new(),
+            OneOrMany::One(s) => vec![s],
+            OneOrMany::Many(v) => v,
+        }
+        .into_iter()
+        .filter(|f| !f.trim().is_empty())
+        .collect()
+    }
 }
 
 /// Selections per project, remembered between runs (runtime dir / run.json).
@@ -384,6 +413,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                     depends_on: Vec::new(),
                     compound: Vec::new(),
                     ready: None,
+                    env_file: Vec::new(),
                 });
             }
             PyKind::Apps(apps) => {
@@ -408,6 +438,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
                         depends_on: Vec::new(),
                         compound: Vec::new(),
                         ready: None,
+                        env_file: Vec::new(),
                     });
                 }
             }
@@ -429,6 +460,7 @@ fn python_configs(root: &Path, files: &[(String, PyKind)]) -> Vec<RunConfig> {
             depends_on: Vec::new(),
             compound: Vec::new(),
             ready: None,
+            env_file: Vec::new(),
         });
     }
     configs
@@ -594,6 +626,7 @@ fn package_scripts(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
             depends_on: Vec::new(),
             compound: Vec::new(),
             ready: None,
+            env_file: Vec::new(),
         });
     }
 }
@@ -618,6 +651,7 @@ pub(super) fn load_user(root: &Path) -> (Option<String>, Vec<RunConfig>) {
             depends_on: c.depends_on.into_iter().filter(|d| !d.trim().is_empty()).collect(),
             compound: c.compound.into_iter().filter(|d| !d.trim().is_empty()).collect(),
             ready: c.ready.filter(|r| !r.trim().is_empty()),
+            env_file: c.env_file.list().into_iter().map(|f| root.join(f).display().to_string()).collect(),
         })
         .collect();
     (t.environment, configs)
@@ -667,6 +701,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 depends_on: Vec::new(),
                 compound: Vec::new(),
                 ready: None,
+                env_file: Vec::new(),
             });
         }
     }
@@ -695,6 +730,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
                 depends_on: Vec::new(),
                 compound: Vec::new(),
                 ready: None,
+                env_file: Vec::new(),
             });
         }
     }
@@ -712,6 +748,7 @@ fn detect(root: &Path, shallow: bool, auto: bool) -> (Vec<RunConfig>, Vec<RunCon
             depends_on: Vec::new(),
             compound: Vec::new(),
             ready: None,
+            env_file: Vec::new(),
         });
     }
 
@@ -823,16 +860,173 @@ fn quote_value(v: &str) -> String {
     }
 }
 
+/// `$VAR`, `${VAR}` and `${VAR:-default}` in `v`, from `vars` (unknown: empty, like sh).
+fn expand(v: &str, vars: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = v;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(body) = after.strip_prefix('{') {
+            let Some(end) = body.find('}') else {
+                out.push_str(&rest[i..]);
+                return out;
+            };
+            let inner = &body[..end];
+            let (name, default) = match inner.split_once(":-") {
+                Some((n, d)) => (n, Some(d)),
+                None => (inner, None),
+            };
+            match (vars(name).filter(|x| !x.is_empty()), default) {
+                (Some(x), _) => out.push_str(&x),
+                (None, Some(d)) => out.push_str(&expand(d, vars)),
+                (None, None) => {}
+            }
+            rest = &body[end + 1..];
+        } else {
+            let n = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+            if n == 0 {
+                out.push('$');
+            } else {
+                out.push_str(&vars(&after[..n]).unwrap_or_default());
+            }
+            rest = &after[n..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The variables of a .env file, in order: `KEY=value`, `export KEY=value`,
+/// "double quotes" (expanded, \n), 'single quotes' (as is), # comments.
+/// Earlier ones (`known`, then the file's) are expanded in later values.
+pub fn parse_env_file(text: &str, known: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let v = v.trim();
+        let lookup = |n: &str| {
+            out.iter().rev().chain(known.iter().rev()).find(|(k, _)| k == n).map(|(_, v)| v.clone())
+        };
+        let value = if let Some(q) = v.strip_prefix('\'') {
+            q.split('\'').next().unwrap_or("").to_string()
+        } else if let Some(q) = v.strip_prefix('"') {
+            let body = q.rfind('"').map(|e| &q[..e]).unwrap_or(q);
+            expand(&body.replace("\\n", "\n").replace("\\\"", "\""), &lookup)
+        } else {
+            let plain = match v.find(" #") {
+                Some(i) => v[..i].trim_end(),
+                None => v,
+            };
+            expand(plain, &lookup)
+        };
+        out.retain(|(x, _)| x != k);
+        out.push((k.to_string(), value));
+    }
+    out
+}
+
+/// The variables the program gets: its env_files', then its `env` (which
+/// can use them, and each other, as `${VAR}`). Missing files are skipped.
+pub fn full_env(c: &RunConfig) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for f in &c.env_file {
+        let path = Path::new(f);
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                for (k, v) in parse_env_file(&text, &vars) {
+                    vars.retain(|(x, _)| *x != k);
+                    vars.push((k, v));
+                }
+            }
+            Err(e) => log::warn!("env_file {}: {e}", path.display()),
+        }
+    }
+    // `env` values may name each other in any order: resolve with a depth limit.
+    fn resolve(name: &str, c: &RunConfig, vars: &[(String, String)], depth: u8) -> Option<String> {
+        if let Some((_, v)) = c.env.iter().find(|(k, _)| k == name) {
+            if depth > 8 {
+                return Some(v.clone());
+            }
+            return Some(expand(v, &|n: &str| {
+                if n == name { vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()) } else { resolve(n, c, vars, depth + 1) }
+            }));
+        }
+        vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+    let own: Vec<(String, String)> = c.env.iter().map(|(k, _)| (k.clone(), resolve(k, c, &vars, 0).unwrap_or_default())).collect();
+    vars.retain(|(k, _)| !own.iter().any(|(o, _)| o == k));
+    vars.extend(own);
+    vars
+}
+
+/// A configuration with env_file gets its variables from a file wicterm
+/// writes (private to the user): `docker run --env-file` reads it as is, the
+/// shell with `set -a; . file`. The typed line stays short and shows no
+/// passwords. None without env_file.
+fn write_env(c: &RunConfig, docker: bool) -> Option<PathBuf> {
+    if c.env_file.is_empty() {
+        return None;
+    }
+    let dir = crate::proto::runtime_dir().join("env");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut h: u64 = 1469598103934665603;
+    for b in c.id.bytes().chain(c.env_file.join("\0").bytes()) {
+        h = (h ^ b as u64).wrapping_mul(1099511628211);
+    }
+    let path = dir.join(format!("{h:016x}.env"));
+    let text: String = full_env(c)
+        .into_iter()
+        .map(|(k, v)| {
+            if docker {
+                // One line each, taken literally.
+                format!("{k}={}\n", v.replace('\n', " "))
+            } else {
+                format!("{k}='{}'\n", v.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).ok()?;
+    std::io::Write::write_all(&mut f, text.as_bytes()).ok()?;
+    Some(path)
+}
+
 /// The line typed into the terminal for a configuration.
 pub(super) fn command_line(c: &RunConfig, env: Option<&PyEnv>) -> String {
+    command_line_with(c, env, &[])
+}
+
+/// `command_line` with more `docker run` options (the debugger's volume).
+pub(super) fn command_line_with(c: &RunConfig, env: Option<&PyEnv>, docker_args: &[String]) -> String {
     // A compound alone: nothing to type, its parts run in their own terminals.
     if c.command.trim().is_empty() {
         return String::new();
     }
     if let (true, Some(Setup::Docker(t))) = (c.python, env.map(|e| &e.setup)) {
-        return super::docker::command(t, &c.cwd, &c.env, &c.command);
+        let mut extra = docker_args.to_vec();
+        return match write_env(c, true) {
+            Some(f) => {
+                extra.push(format!("--env-file {}", shell_quote(&f)));
+                super::docker::command_with(t, &c.cwd, &[], &c.command, &extra)
+            }
+            None => super::docker::command_with(t, &c.cwd, &c.env, &c.command, &extra),
+        };
     }
     let mut parts = vec![format!("cd {}", shell_quote(&c.cwd))];
+    let file = write_env(c, false);
+    if let Some(f) = &file {
+        parts.push(format!("set -a && . {} && set +a", shell_quote(f)));
+    }
     let mut cmd = String::new();
     if c.python {
         match env.map(|e| &e.setup) {
@@ -844,7 +1038,7 @@ pub(super) fn command_line(c: &RunConfig, env: Option<&PyEnv>) -> String {
             _ => {}
         }
     }
-    let vars: String = c.env.iter().map(|(k, v)| format!("{k}={} ", quote_value(v))).collect();
+    let vars: String = if file.is_some() { String::new() } else { c.env.iter().map(|(k, v)| format!("{k}={} ", quote_value(v))).collect() };
     parts.push(format!("{vars}{cmd}{}", c.command));
     parts.join(" && ")
 }
@@ -879,6 +1073,7 @@ fn current_file_config(path: &Path) -> Option<RunConfig> {
         depends_on: Vec::new(),
         compound: Vec::new(),
         ready: None,
+        env_file: Vec::new(),
     })
 }
 
@@ -1155,6 +1350,11 @@ impl App {
         self.run_tab_alive().is_some_and(|t| self.tab_running(t))
     }
 
+    /// The environment `c` runs in: its own, else the selected one.
+    pub(super) fn config_env(&self, c: &RunConfig) -> Option<PyEnv> {
+        c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env()).cloned()
+    }
+
     /// ▶: run the selected configuration (stopping the previous run first).
     pub(super) fn run_start(&mut self) {
         // Look again: run.toml may have just been edited.
@@ -1163,6 +1363,11 @@ impl App {
             self.toast("nothing to run here: open a file or add a configuration (Run › Edit Configurations…)");
             return;
         };
+        // pytest: shown in the tests view.
+        if c.id.starts_with("user:") && super::testview::is_pytest(&c.command) {
+            self.tests_run_config(c);
+            return;
+        }
         let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
         let line = command_line(&c, env);
         // A debug session in the run tab ends with what ran there.
@@ -1316,6 +1521,135 @@ impl App {
             self.redraw();
         }
         next
+    }
+
+    // ------------------------------------------------------------ agents
+
+    /// Requests from coding agents (`wicterm mcp`'s run_* tools). `p["cwd"]`
+    /// is the agent's folder: its project must be the one the window is on.
+    pub(super) fn agent_run(&mut self, method: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let want = p["cwd"].as_str().and_then(|c| super::project::root_of(Path::new(c)));
+        let Some(root) = self.project.clone() else {
+            return Err("the wicterm window is not on a project: switch to a terminal tab inside one".into());
+        };
+        if let Some(w) = want.filter(|w| *w != root) {
+            return Err(format!(
+                "the wicterm window is on project {}, not {}: switch to a terminal tab of {} first",
+                root.display(),
+                w.display(),
+                w.display()
+            ));
+        }
+        self.run_refresh(true);
+        if let Some(e) = toml_error(&root) {
+            return Err(format!(".wicterm/run.toml can't be read, {e}"));
+        }
+        let find = |this: &Self| -> Result<RunConfig, String> {
+            let name = p["name"].as_str().unwrap_or("").trim();
+            if name.is_empty() {
+                return Err("name is required (see run_list)".into());
+            }
+            let cs = &this.run.configs;
+            cs.iter()
+                .find(|c| c.name == name)
+                .or_else(|| cs.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+                .or_else(|| cs.iter().find(|c| c.id == name))
+                .cloned()
+                .ok_or_else(|| {
+                    let names: Vec<&str> = cs.iter().map(|c| c.name.as_str()).collect();
+                    format!("no configuration \"{name}\"; there are: {}", names.join(", "))
+                })
+        };
+        let state = |this: &Self, c: &RunConfig| {
+            let tab = this.run_tab_of(&c.id);
+            json!({"tab": tab, "running": tab.is_some_and(|t| this.tab_running(t))})
+        };
+        match method {
+            "run_list" => {
+                let configs: Vec<serde_json::Value> = self
+                    .run
+                    .configs
+                    .iter()
+                    .filter(|c| c.id != "current")
+                    .map(|c| {
+                        let mut v = json!({
+                            "name": c.name,
+                            "command": c.command,
+                            "detail": c.detail,
+                            "cwd": c.cwd,
+                            "environment": c.environment.clone().or_else(|| c.python.then(|| self.run.env.clone()).flatten()),
+                            "selected": self.run.config.as_deref() == Some(c.id.as_str()),
+                        });
+                        for (k, x) in [("depends_on", &c.depends_on), ("compound", &c.compound), ("env_file", &c.env_file)] {
+                            if !x.is_empty() {
+                                v[k] = json!(x);
+                            }
+                        }
+                        if let serde_json::Value::Object(st) = state(self, c) {
+                            v.as_object_mut().unwrap().extend(st);
+                        }
+                        v
+                    })
+                    .collect();
+                let envs: Vec<&str> = self.run.envs.iter().map(|e| e.name.as_str()).collect();
+                Ok(json!({
+                    "project": root,
+                    "environment": self.run.env,
+                    "environments": envs,
+                    "configurations": configs,
+                    "debugging": self.debug_active(),
+                }))
+            }
+            "run_start" => {
+                let c = find(self)?;
+                self.run_select(&c.id);
+                let debug = p["debug"].as_bool().unwrap_or(false);
+                if debug {
+                    if super::debug::debug_command(&c.command, "x:0").is_none() {
+                        return Err(format!("can't debug \"{}\": only Python commands (python …, uvicorn, flask, pytest)", c.name));
+                    }
+                    self.debug_start();
+                } else {
+                    self.run_start();
+                }
+                let mut msg = format!("{} \"{}\"", if debug { "debugging" } else { "started" }, c.name);
+                if !c.depends_on.is_empty() {
+                    msg.push_str(&format!(" after its dependencies ({})", c.depends_on.join(", ")));
+                }
+                if !c.compound.is_empty() {
+                    msg.push_str(&format!(" with {}", c.compound.join(", ")));
+                }
+                msg.push_str(match self.run_tab_of(&c.id) {
+                    Some(_) => ". Read its output with run_output.",
+                    None => ". Its tab opens in a moment: read its output with run_output.",
+                });
+                Ok(json!(msg))
+            }
+            "run_stop" => {
+                let c = find(self)?;
+                let running = self.run_tab_of(&c.id).is_some_and(|t| self.tab_running(t));
+                self.run_select(&c.id);
+                self.run_stop();
+                Ok(json!(match (running, c.depends_on.is_empty() && c.compound.is_empty()) {
+                    (true, true) => format!("stopping \"{}\" (Ctrl-C)", c.name),
+                    (_, false) => format!("stopping \"{}\" and what it started with it, if running", c.name),
+                    (false, true) => format!("\"{}\" was not running", c.name),
+                }))
+            }
+            "run_tab" => {
+                let c = find(self)?;
+                Ok(state(self, &c))
+            }
+            "run_tests_results" => {
+                let tab = match p["name"].as_str().filter(|n| !n.trim().is_empty()) {
+                    Some(_) => Some(find(self)?).and_then(|c| self.run_tab_of(&c.id)),
+                    None => None,
+                };
+                self.agent_tests(tab)
+            }
+            other => Err(format!("unknown request {other}")),
+        }
     }
 
     /// Open the configuration / environment menu under the selector.
@@ -1549,6 +1883,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_files_and_expansion() {
+        let text = "# comment\nexport A=1\nB=\"two ${A}\"\nC='raw $A'\nD=x # note\nE=${MISSING:-def}\nbad line\n";
+        let v = parse_env_file(text, &[]);
+        let get = |k: &str| v.iter().find(|(x, _)| x == k).map(|(_, y)| y.as_str());
+        assert_eq!((get("A"), get("B"), get("C"), get("D"), get("E")), (Some("1"), Some("two 1"), Some("raw $A"), Some("x"), Some("def")));
+
+        // The env.sh of a cookiecutter-django project, as env_file + env.
+        let root = std::env::temp_dir().join(format!("wicterm-envfile-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".envs/.local")).unwrap();
+        std::fs::create_dir_all(root.join(".wicterm")).unwrap();
+        std::fs::write(root.join(".envs/.local/.postgres"), "POSTGRES_HOST=postgres\nPOSTGRES_PORT=5432\nPOSTGRES_DB=backend\nPOSTGRES_USER=u\nPOSTGRES_PASSWORD=p\n").unwrap();
+        std::fs::write(
+            root.join(".wicterm/run.toml"),
+            "[[run]]\nname = \"backend\"\ncommand = \"python manage.py runserver\"\nenv_file = [\".envs/.local/.postgres\", \".envs/.local/.missing\"]\n\
+             [run.env]\nDATABASE_URL = \"postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}\"\n\
+             POSTGRES_HOST = \"host.docker.internal\"\nCELERY_BROKER_URL = \"$REDIS_URL\"\nREDIS_URL = \"redis://host.docker.internal:6379/0\"\n",
+        )
+        .unwrap();
+        let (_, configs) = load_user(&root);
+        let env = full_env(&configs[0]);
+        let get = |k: &str| env.iter().find(|(x, _)| x == k).map(|(_, y)| y.clone());
+        assert_eq!(get("DATABASE_URL").as_deref(), Some("postgres://u:p@host.docker.internal:5432/backend"));
+        assert_eq!(get("POSTGRES_HOST").as_deref(), Some("host.docker.internal"));
+        assert_eq!(get("CELERY_BROKER_URL").as_deref(), Some("redis://host.docker.internal:6379/0"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "POSTGRES_HOST").count(), 1);
+        // The line shows the file, not the passwords.
+        let line = command_line(&configs[0], None);
+        assert!(line.contains("set -a && . ") && !line.contains("POSTGRES_PASSWORD"), "{line}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn dependencies_example_loads() {

@@ -39,6 +39,11 @@ La configuración elegida en el selector, si es de Python:
 | `python manage.py runserver` (Django) | con `--noreload` |
 | *Current File* de un `.py` | `python archivo.py` |
 
+El comando de Python puede ir detrás de otros que lo ejecutan, como
+`sh env.sh python manage.py runserver`, `uv run pytest` o `env X=1 python …`:
+se conservan y se cambia el primer `python` (o `uvicorn`, `pytest`…). Lo que va
+entre comillas (`sh -c '…'`) no se mira.
+
 Los **recargadores se desactivan** porque ejecutan el programa en un proceso
 hijo que el depurador no sigue.
 
