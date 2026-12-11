@@ -437,8 +437,13 @@ impl Explainer {
         c.stdin(if self.stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", self.label))?;
         if self.stdin {
+            // From a thread of its own: a long prompt fills the pipe while the
+            // agent writes its answer, and the timeout below must still hold.
             if let Some(mut w) = child.stdin.take() {
-                let _ = w.write_all(prompt.as_bytes());
+                let prompt = prompt.to_string();
+                std::thread::spawn(move || {
+                    let _ = w.write_all(prompt.as_bytes());
+                });
             }
         }
         let pid = child.id();

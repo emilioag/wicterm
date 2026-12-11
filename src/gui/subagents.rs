@@ -174,7 +174,49 @@ fn claude(home: &Path, out: &mut Subs, rendered: &mut HashMap<String, i64>) {
 enum Step {
     Prompt(String),
     Text(String),
-    Tool(String, String),
+    /// Name, its main argument, and what it gave back (empty until it answers).
+    Tool(String, String, Output),
+}
+
+/// What a tool call gave back.
+#[derive(Default, Clone, Debug, PartialEq)]
+struct Output {
+    text: String,
+    error: bool,
+}
+
+/// The text of a tool result: a string or a list of text blocks.
+fn result_text(c: &Value) -> String {
+    match c {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The output of a step as a block in a terminal's letters: its first
+/// lines, and how many more there are.
+fn output_block(o: &Output) -> String {
+    const LINES: usize = 12;
+    let text = o.text.trim_end_matches('\n');
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let all: Vec<&str> = text.lines().collect();
+    let mut md = String::new();
+    if o.error {
+        md.push_str("\n  **Error**\n");
+    }
+    md.push_str("\n  ```text\n");
+    for l in all.iter().take(LINES) {
+        md.push_str(&format!("  {}\n", clip(l, 200).replace("```", "` ` `")));
+    }
+    md.push_str("  ```\n");
+    if all.len() > LINES {
+        md.push_str(&format!("\n  _… {} líneas más_\n", all.len() - LINES));
+    }
+    md.push('\n');
+    md
 }
 
 /// The most telling argument of a tool call, on one line.
@@ -199,6 +241,8 @@ fn clip(s: &str, n: usize) -> String {
 fn claude_steps(transcript: &Path) -> Vec<Step> {
     let text = std::fs::read_to_string(transcript).unwrap_or_default();
     let mut steps = Vec::new();
+    // Tool call id → its step, for the result that comes back later.
+    let mut ids: HashMap<String, usize> = HashMap::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let role = v["type"].as_str().unwrap_or("");
@@ -209,6 +253,15 @@ fn claude_steps(transcript: &Path) -> Vec<Step> {
                 let t: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
                 if !t.is_empty() {
                     steps.push(Step::Prompt(t.join("\n\n")));
+                }
+            }
+            // Tool results come back in a user message: each to its call.
+            ("user", Value::Array(blocks)) => {
+                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    let Some(&i) = b["tool_use_id"].as_str().and_then(|id| ids.get(id)) else { continue };
+                    if let Some(Step::Tool(_, _, out)) = steps.get_mut(i) {
+                        *out = Output { text: result_text(&b["content"]), error: b["is_error"] == true };
+                    }
                 }
             }
             ("assistant", Value::Array(blocks)) => {
@@ -225,7 +278,12 @@ fn claude_steps(transcript: &Path) -> Vec<Step> {
                                 steps.push(Step::Text(t.trim().to_string()));
                             }
                         }
-                        Some("tool_use") => steps.push(Step::Tool(b["name"].as_str().unwrap_or("tool").to_string(), tool_summary(&b["input"]))),
+                        Some("tool_use") => {
+                            if let Some(id) = b["id"].as_str() {
+                                ids.insert(id.to_string(), steps.len());
+                            }
+                            steps.push(Step::Tool(b["name"].as_str().unwrap_or("tool").to_string(), tool_summary(&b["input"]), Output::default()));
+                        }
                         _ => {}
                     }
                 }
@@ -263,8 +321,14 @@ fn render(sub: &Sub, agent: &str, model: &str, steps: &[Step]) -> String {
         md.push_str("## Pasos\n\n");
         for (_, s) in body {
             match s {
-                Step::Tool(name, arg) if arg.is_empty() => md.push_str(&format!("- **{name}**\n")),
-                Step::Tool(name, arg) => md.push_str(&format!("- **{name}** `{}`\n", arg.replace('`', "'"))),
+                Step::Tool(name, arg, out) => {
+                    if arg.is_empty() {
+                        md.push_str(&format!("- **{name}**\n"));
+                    } else {
+                        md.push_str(&format!("- **{name}** `{}`\n", arg.replace('`', "'")));
+                    }
+                    md.push_str(&output_block(out));
+                }
                 Step::Text(t) => md.push_str(&format!("- {}\n", clip(&t.replace('\n', " "), 400))),
                 Step::Prompt(_) => {}
             }
@@ -349,7 +413,11 @@ fn opencode_steps(db: &Path, sid: &str) -> Vec<Step> {
                     steps.push(Step::Text(t.trim().to_string()));
                 }
             }
-            Some("tool") => steps.push(Step::Tool(d["name"].as_str().unwrap_or("tool").to_string(), tool_summary(&d["state"]["input"]))),
+            Some("tool") => {
+                let st = &d["state"];
+                let out = Output { text: st["output"].as_str().or(st["error"].as_str()).unwrap_or("").to_string(), error: st["status"] == "error" };
+                steps.push(Step::Tool(d["name"].as_str().unwrap_or("tool").to_string(), tool_summary(&st["input"]), out));
+            }
             _ => {}
         }
     }
@@ -462,18 +530,40 @@ mod tests {
         assert_eq!(env_from_procargs(&b, "--resume"), None);
     }
 
+    /// Results come back in a later user message, matched by the call's id.
+    #[test]
+    fn claude_steps_carry_tool_output() {
+        let lines = [
+            r#"{"type":"user","message":{"content":"List the files"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.rs\nb.rs"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/x"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[{"type":"text","text":"no such file"}]}]}}"#,
+        ];
+        let p = std::env::temp_dir().join(format!("wicterm-sub-{}.jsonl", std::process::id()));
+        std::fs::write(&p, lines.join("\n")).unwrap();
+        let steps = claude_steps(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(steps[1], Step::Tool("Bash".into(), "ls".into(), Output { text: "a.rs\nb.rs".into(), error: false }));
+        assert_eq!(steps[2], Step::Tool("Read".into(), "/x".into(), Output { text: "no such file".into(), error: true }));
+        let many = Output { text: (0..20).map(|i| format!("line {i}\n")).collect(), error: false };
+        let block = output_block(&many);
+        assert!(block.contains("line 11") && !block.contains("line 12") && block.contains("8 líneas más"), "{block}");
+    }
+
     #[test]
     fn view_shows_task_steps_and_result() {
         let sub = Sub { id: "claude:x".into(), agent: "claude", kind: "Explore".into(), description: "Find TODOs".into(), running: false, view: PathBuf::new() };
         let steps = vec![
             Step::Prompt("Find all TODO comments".into()),
-            Step::Tool("Grep".into(), "TODO|FIXME".into()),
+            Step::Tool("Grep".into(), "TODO|FIXME".into(), Output { text: "a.rs:3: // TODO\n".into(), error: false }),
             Step::Text("None found.".into()),
         ];
         let md = render(&sub, "Claude Code", "m", &steps);
         assert!(md.starts_with("# Explore · Find TODOs"));
         assert!(md.contains("> Find all TODO comments"));
         assert!(md.contains("- **Grep** `TODO|FIXME`"));
+        assert!(md.contains("```text\n  a.rs:3: // TODO\n  ```"), "{md}");
         assert!(md.contains("## Resultado\n\nNone found."));
         let running = Sub { running: true, ..sub };
         assert!(render(&running, "Claude Code", "", &steps).contains("- None found."));

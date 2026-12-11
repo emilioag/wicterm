@@ -53,8 +53,13 @@ fn git_ignored(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
         input.extend_from_slice(p.as_os_str().as_encoded_bytes());
         input.push(0);
     }
+    // Written from a thread of its own while the answer is read here: git
+    // answers as it reads, and with many paths writing everything first
+    // filled both pipes and hung the window for good.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&input);
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
     }
     let Ok(out) = child.wait_with_output() else { return HashSet::new() };
     out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| PathBuf::from(String::from_utf8_lossy(b).into_owned())).collect()
@@ -328,6 +333,29 @@ mod tests {
         let ignored = git_ignored(&root, &[a.clone(), b.clone(), c.clone()]);
         assert!(ignored.contains(&a) && ignored.contains(&b) && !ignored.contains(&c), "{ignored:?}");
         assert!(git_ignored(&std::env::temp_dir(), &[c]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Many ignored paths: git answers while it reads, and its answer is more
+    /// than a pipe holds. Writing them all before reading hung the window.
+    #[test]
+    fn many_ignored_paths_do_not_hang() {
+        let root = std::env::temp_dir().join(format!("wicterm-watch-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ok = std::process::Command::new("git").arg("init").arg("-q").arg(&root).status().is_ok_and(|s| s.success());
+        if !ok {
+            return; // no git here
+        }
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        let paths: Vec<PathBuf> = (0..20_000).map(|i| root.join(format!("build/some/deep/folder/generated_file_{i:06}.o"))).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (r, ps) = (root.clone(), paths.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(git_ignored(&r, &ps).len());
+        });
+        let n = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("git_ignored hung");
+        assert_eq!(n, paths.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 

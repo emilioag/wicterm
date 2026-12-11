@@ -2469,9 +2469,10 @@ impl App {
             self.draw_logs(r, l);
             return;
         }
+        // Before taking the frame: the selection's range is measured on it.
+        let sel = self.sel_range();
         let Some(f) = self.frame.take() else { return };
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
-        let sel = self.sel_range();
         let cols = f.cols.min(l.cols);
         let rows = f.rows.min(l.rows);
         let (cx, cy) = f.cursor;
