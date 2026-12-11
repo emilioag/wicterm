@@ -18,10 +18,15 @@ mod logs;
 mod testparse;
 mod testview;
 mod dockerview;
+mod db;
+mod dbview;
+mod redis;
+mod style;
 mod lsp;
 mod workspace;
 mod glyphs;
 mod icons;
+mod nicons;
 mod input;
 mod render;
 mod textfield;
@@ -36,6 +41,7 @@ mod rundialog;
 mod filemenu;
 mod debug;
 mod shellcmd;
+mod termlink;
 mod subagents;
 mod project;
 mod index;
@@ -65,6 +71,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 pub enum UserEvent {
+    /// The hang watchdog checking the UI thread still answers (see `watchdog`).
+    Ping(u64),
     Server(ServerMsg),
     Disconnected,
     Lsp(lsp::LspEvent),
@@ -94,6 +102,8 @@ pub enum UserEvent {
     Tests(logs::Batch),
     /// Lists, stats and command results for the Docker view (dockerview.rs).
     Docker(dockerview::DockerEvent),
+    /// Results of a database connection (db.rs).
+    Db(db::DbEvent),
     /// The run menu's scan of the project's Python files (run.rs).
     RunScan(Box<(PathBuf, Vec<run::RunConfig>)>),
     /// The project index changed (index.rs).
@@ -109,12 +119,58 @@ pub fn run(target: Target) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().with_default_menu(false).build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    watchdog(proxy.clone());
     let mut app = App::new(target, proxy);
     event_loop.run_app(&mut app)?;
     if let Some(e) = app.fatal.take() {
         anyhow::bail!(e);
     }
     Ok(())
+}
+
+/// The last ping the UI thread answered.
+static PONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notices a UI thread that stopped answering for 10 s and saves, once per
+/// hang, what every thread was doing (macOS `sample`) to
+/// ~/Library/Logs/wicterm/hang-<time>.txt, to find out why it hung.
+fn watchdog(proxy: EventLoopProxy<UserEvent>) {
+    const EVERY: Duration = Duration::from_secs(2);
+    const MISSED: u64 = 5;
+    let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || {
+        let mut n = 0u64;
+        let mut dumped = false;
+        loop {
+            n += 1;
+            if proxy.send_event(UserEvent::Ping(n)).is_err() {
+                return;
+            }
+            std::thread::sleep(EVERY);
+            let pong = PONG.load(std::sync::atomic::Ordering::Relaxed);
+            if pong + MISSED >= n {
+                dumped = false;
+                continue;
+            }
+            if dumped {
+                continue;
+            }
+            dumped = true;
+            let Some(home) = std::env::var_os("HOME") else { continue };
+            let dir = PathBuf::from(home).join("Library/Logs/wicterm");
+            let _ = std::fs::create_dir_all(&dir);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let file = dir.join(format!("hang-{stamp}.txt"));
+            log::warn!("the UI thread has not answered for {} s; sampling to {}", (n - pong) * EVERY.as_secs(), file.display());
+            let _ = std::process::Command::new("/usr/bin/sample")
+                .arg(std::process::id().to_string())
+                .arg("3")
+                .arg("-file")
+                .arg(&file)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -229,6 +285,8 @@ enum Hit {
     Test(testview::TestHit),
     /// Something in the Docker view.
     Docker(dockerview::DockHit),
+    /// Something in the database view.
+    Db(dbview::DbHit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -427,6 +485,8 @@ struct App {
     tests: testview::Tests,
     /// The Docker view (⇧⌘D).
     dock: dockerview::DockerView,
+    /// The database view (⇧⌘B).
+    db: dbview::DbView,
     window: Option<Arc<Window>>,
     r: Option<Renderer>,
     writer: Option<BufWriter<UnixStream>>,
@@ -437,6 +497,8 @@ struct App {
     last_cfg_check: Instant,
     bindings: HashMap<String, String>,
     theme: Theme,
+    /// Shapes of the views, from the theme and [style].
+    style: style::Style,
     /// ⌘+ / ⌘- steps, in points, added to every area's font size.
     font_zoom: f32,
 
@@ -445,6 +507,13 @@ struct App {
     sent_size: (u16, u16),
 
     sidebar_visible: bool,
+    /// The sidebar folded to a column of icons (⌘\).
+    sidebar_rail: bool,
+    /// Scroll of the sidebar's tab list (px), the list's rect, and whether
+    /// rows were left out below (so it can scroll further down).
+    tabs_scroll: f32,
+    tabs_rect: Rect,
+    tabs_more: bool,
     sidebar_pos: SidebarPosition,
     show_files: bool,
     panel: SidebarPanel,
@@ -489,6 +558,8 @@ struct App {
     /// Last scroll made by dragging a selection past the terminal's edge.
     sel_autoscroll: Option<Instant>,
     last_click: Option<(Instant, Hit)>,
+    /// Whether the click being handled is the second of a double click.
+    click_double: bool,
     /// Where we just moved the shell's cursor to (until a frame confirms it).
     expected_cursor: Option<(usize, Instant)>,
     /// Keyboard selection: (anchor, head, selection it produced).
@@ -576,6 +647,8 @@ struct App {
     updates: updates::Updates,
     /// Title bar height in points (taller with tabs in the title bar).
     titlebar_h: f32,
+    /// Branch shown in the "nativo" title bar: root, branch, when read.
+    title_branch: Option<(PathBuf, String, Instant)>,
     lsp: lsp::Lsp,
     scroll_accum: f32,
     focused: bool,
@@ -596,6 +669,7 @@ impl App {
             logs: HashMap::new(),
             tests: testview::Tests::default(),
             dock: dockerview::DockerView::default(),
+            db: dbview::DbView::default(),
             window: None,
             r: None,
             writer: None,
@@ -604,11 +678,16 @@ impl App {
             last_cfg_check: Instant::now(),
             bindings: cfg.bindings(),
             theme,
+            style: style::Style::resolve(cfg.window.theme, &cfg.style),
             font_zoom: 0.0,
             session: None,
             frame: None,
             sent_size: (0, 0),
             sidebar_visible: cfg.sidebar.visible,
+            sidebar_rail: cfg.style.sidebar.as_deref() == Some("rail"),
+            tabs_scroll: 0.0,
+            tabs_rect: Rect::default(),
+            tabs_more: false,
             sidebar_pos: cfg.sidebar.position,
             show_files: cfg.sidebar.show_files,
             panel: cfg.sidebar.panel,
@@ -639,6 +718,7 @@ impl App {
             sel_autoscroll: None,
             mouse_hint: Default::default(),
             last_click: None,
+            click_double: false,
             expected_cursor: None,
             kbd_sel: None,
             term_click: None,
@@ -697,6 +777,7 @@ impl App {
             recent_cmds: Vec::new(),
             updates: updates::Updates::default(),
             titlebar_h: 28.0,
+            title_branch: None,
             lsp,
             scroll_accum: 0.0,
             focused: true,
@@ -793,7 +874,9 @@ impl App {
         let (_, ed_ch) = r.cell(FontArea::Editor);
         let pad = self.cfg.window.padding * scale;
         let top = self.titlebar_h * scale;
-        let sb_w = if self.sidebar_visible {
+        let sb_w = if self.sidebar_visible && self.sidebar_rail {
+            Self::rail_width(sb_cw, scale)
+        } else if self.sidebar_visible {
             ((self.sidebar_width + 2.0) * sb_cw).min(w * 0.6)
         } else {
             0.0
@@ -855,6 +938,9 @@ impl App {
     /// The strip around the sidebar's inner edge that resizes it when dragged.
     fn sidebar_edge(&self, l: &Layout) -> Option<Rect> {
         let sb = l.sidebar?;
+        if self.sidebar_rail {
+            return None;
+        }
         let half = 4.0 * l.scale;
         let x = match self.sidebar_pos {
             SidebarPosition::Left => sb.x + sb.w,
@@ -933,6 +1019,7 @@ impl App {
             Ok(cfg) => {
                 let font_changed = cfg.font != self.cfg.font;
                 self.theme = Theme::from(&cfg.colors);
+                self.style = style::Style::resolve(cfg.window.theme, &cfg.style);
                 self.bindings = cfg.bindings();
                 // Only what changed: moving between projects keeps the panel shown.
                 let (old, new) = (&self.cfg.sidebar, &cfg.sidebar);
@@ -952,7 +1039,8 @@ impl App {
                     self.panel = new.panel;
                 }
                 let icon_changed = cfg.window.icon != self.cfg.window.icon;
-                if cfg.window.theme.titlebar_tabs() != self.cfg.window.theme.titlebar_tabs() {
+                let tall = |c: &Config| c.window.theme.titlebar_tabs() || style::Style::resolve(c.window.theme, &c.style).status_bar_title;
+                if tall(&cfg) != tall(&self.cfg) {
                     self.toast("theme changed: reopen wicterm to update the title bar");
                 }
                 self.tree.set_show_hidden(cfg.sidebar.show_hidden);
@@ -1033,10 +1121,29 @@ impl App {
                 }
             }
             "toggle_terminal" => self.toggle_terminal(),
+            "terminal_button" => {
+                // Over Docker or the databases: back to the terminal; else show / hide it.
+                if self.db.open || self.dock.open {
+                    if self.db.open {
+                        self.toggle_db();
+                    }
+                    if self.dock.open {
+                        self.toggle_docker();
+                    }
+                    self.focus_editor = false;
+                } else if self.files.is_empty() {
+                    // Nothing else to show: the terminal just takes the keyboard.
+                    self.focus_editor = false;
+                } else {
+                    self.toggle_terminal();
+                }
+                self.redraw();
+            }
             "toggle_markdown_preview" => self.toggle_md_preview(),
             "toggle_logs" => self.toggle_logs(),
             "toggle_tests" => self.toggle_tests(),
             "toggle_docker" => self.toggle_docker(),
+            "toggle_db" => self.toggle_db(),
             "run_tests" => self.run_tests(),
             "run" => self.run_start(),
             "run_stop" => self.run_stop(),
@@ -1118,6 +1225,16 @@ impl App {
             }
             "toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
+                self.sync_size(false);
+            }
+            "toggle_sidebar_rail" => {
+                // Folded ⇄ list; a hidden sidebar comes back folded.
+                if self.sidebar_visible {
+                    self.sidebar_rail = !self.sidebar_rail;
+                } else {
+                    self.sidebar_visible = true;
+                    self.sidebar_rail = true;
+                }
                 self.sync_size(false);
             }
             "toggle_files" => self.toggle_panel(SidebarPanel::Files),
@@ -1775,6 +1892,7 @@ impl App {
             match h {
                 Hit::Find(0 | 1) | Hit::Log(logs::LogHit::Search) => CursorIcon::Text,
                 Hit::Docker(dockerview::DockHit::Filter | dockerview::DockHit::Cmd) => CursorIcon::Text,
+                Hit::Db(dbview::DbHit::Filter | dbview::DbHit::Search | dbview::DbHit::Where | dbview::DbHit::FormField(_) | dbview::DbHit::Area) => CursorIcon::Text,
                 Hit::Divider => CursorIcon::RowResize,
                 Hit::MenuDismiss | Hit::FilesArea => CursorIcon::Default,
                 Hit::TreeEditField => CursorIcon::Text,
@@ -1792,6 +1910,8 @@ impl App {
             } else {
                 CursorIcon::Text
             }
+        } else if self.cell_at(x, y).is_some() && self.term_link_under_mouse().is_some() {
+            CursorIcon::Pointer // ⌘-click opens the link
         } else if self.cell_at(x, y).is_some() {
             // Programs that take the mouse (vim, htop…) get the arrow.
             let reporting = self.mouse_mode() & mode::MOUSE_ANY != 0 && !self.mods.shift_key();
@@ -1832,6 +1952,7 @@ impl App {
             .as_ref()
             .is_some_and(|(t, h)| *h == hit && t.elapsed() < Duration::from_millis(400));
         self.last_click = Some((Instant::now(), hit.clone()));
+        self.click_double = double;
         match hit {
             Hit::Tab(t) => self.send(ClientMsg::SelectTab { tab: t }),
             Hit::Subagent(id) => self.open_subagent(&id),
@@ -1880,6 +2001,7 @@ impl App {
             Hit::Log(h) => self.logs_click(h),
             Hit::Test(h) => self.tests_click(h, double),
             Hit::Docker(h) => self.docker_click(h),
+            Hit::Db(h) => self.db_click(h),
             Hit::Update => self.start_update(),
             Hit::RunDlg(h) => self.run_dialog_click(h),
             Hit::Action(a) => self.pending_action = Some(a.into()),
@@ -1900,6 +2022,14 @@ impl App {
             Hit::Divider => {}
             Hit::CompletionItem(i) => self.click_completion(i),
             Hit::Quick(i) => self.quick_open_selected(Some(i)),
+            Hit::Panel(p) if self.sidebar_rail => {
+                // From the rail: unfold the sidebar on that panel.
+                self.sidebar_rail = false;
+                self.show_files = true;
+                self.panel = p;
+                self.git_tick(true);
+                self.sync_size(false);
+            }
             Hit::Panel(p) => self.toggle_panel(p),
             Hit::Settings => self.open_config(),
             Hit::SessionToggle(id) => {
@@ -2268,6 +2398,7 @@ impl App {
         // must not keep catching the wheel over the terminal.
         self.files_rect = Rect::default();
         r.layer = Layer::Base;
+        r.set_ui_font(self.style.proportional);
 
         self.draw_terminal(&mut r, &l);
         self.draw_editor(&mut r, &l);
@@ -2316,6 +2447,11 @@ impl App {
         r.font(FontArea::Terminal);
         if l.term_hidden {
             self.row_ys.clear();
+            return;
+        }
+        if self.db.open {
+            self.row_ys.clear();
+            self.draw_db(r, l);
             return;
         }
         if self.dock.open {
@@ -2428,6 +2564,14 @@ impl App {
         }
         self.row_ys = ys;
         self.frame = Some(f);
+        // ⌘ over a link: underlined, as it opens on click.
+        if let Some((_, cells)) = self.term_link_under_mouse() {
+            for (c, rw) in cells {
+                if let Some(&y) = self.row_ys.get(rw as usize) {
+                    r.rect_top(l.grid_x + c as f32 * cw, y + r.glyphs.baseline + 2.0 * line, cw, line, self.theme.accent);
+                }
+            }
+        }
         self.draw_logs_pill(r, l);
         self.draw_tests_pill(r, l);
     }
@@ -2472,6 +2616,10 @@ impl App {
             self.draw_tab_strip(r, l);
             return;
         }
+        if self.style.status_bar_title {
+            self.draw_titlebar_status(r, l);
+            return;
+        }
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let Some(s) = &self.session else { return };
         let title = s
@@ -2485,6 +2633,143 @@ impl App {
         let x = l.term.x + (l.term.w - n as f32 * cw) / 2.0;
         let y = ((l.top - ch) / 2.0).max(0.0);
         r.text(x, y, &title, self.theme.sb_muted, false, max);
+    }
+
+    /// Theme "nativo": a status capsule in the middle of the title bar
+    /// (project · branch · tab, and what runs) and buttons on the right.
+    fn draw_titlebar_status(&mut self, r: &mut Renderer, l: &Layout) {
+        let th = self.theme.clone();
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let s = l.scale;
+        let lw = s.max(1.0);
+        let (x0, x1) = (l.term.x, l.term.x + l.term.w);
+        let h = l.top;
+        let bar = mix(th.bg, th.sb_bg, 0.85);
+        r.rect(x0, 0.0, x1 - x0, h, bar);
+        r.rect(x0, h - lw, x1 - x0, lw, mix(bar, th.fg, 0.08));
+        let (mx, my) = self.mouse;
+        let bh = (h - 10.0 * s).clamp(ch, ch * 1.5).round();
+        let by = ((h - bh) / 2.0).round();
+        let ty = by + ((bh - ch) / 2.0).round();
+        let rad = (6.0 * s).round();
+        let mut hits = Vec::new();
+        // A bordered button, with the "nativo" icon before its label; returns its x.
+        let ic = self.icons(r);
+        let button = |r: &mut Renderer, right: f32, label: &str, on: bool, hit: Hit, hits: &mut Vec<(Rect, Hit)>| -> f32 {
+            let icon = match label {
+                "Terminal" => ic.nativo("terminal"),
+                "Docker" => ic.nativo("container"),
+                "Databases" => ic.nativo("database"),
+                _ => None,
+            };
+            let lead = if icon.is_some() { cw * 2.0 } else { 0.0 };
+            let w = (r.ui_width(label, false) + cw * 1.6 + lead).round();
+            let b = Rect { x: right - w, y: by, w, h: bh };
+            let over = b.contains(mx, my);
+            let fill = if on { mix(bar, th.accent, 0.22) } else if over { mix(bar, th.fg, 0.12) } else { mix(bar, th.fg, 0.06) };
+            r.rrect(b.x, b.y, b.w, b.h, rad, if on { mix(bar, th.accent, 0.45) } else { mix(bar, th.fg, 0.15) });
+            r.rrect(b.x + lw, b.y + lw, b.w - 2.0 * lw, b.h - 2.0 * lw, (rad - lw).max(0.0), fill);
+            if let Some(g) = icon {
+                r.text(b.x + cw * 0.45, ty, g, if on { th.accent } else { th.sb_fg }, false, 2);
+            }
+            r.ui_text(b.x + cw * 0.8 + lead, ty, label, if on { th.accent } else { th.sb_fg }, false, w);
+            hits.push((b, hit));
+            b.x
+        };
+        let gap = (6.0 * s).round();
+        let mut right = x1 - (10.0 * s).round();
+        right = button(r, right, "⌘K", false, Hit::Action("command_palette"), &mut hits) - gap;
+        right = button(r, right, "Databases", self.db.open, Hit::Action("toggle_db"), &mut hits) - gap;
+        right = button(r, right, "Docker", self.dock.open, Hit::Action("toggle_docker"), &mut hits) - gap;
+        {
+            let shown = !self.terminal_hidden && !self.db.open && !self.dock.open;
+            right = button(r, right, "Terminal", shown, Hit::Action("terminal_button"), &mut hits) - gap;
+        }
+
+        // Left, next to the traffic lights (the left edge in full screen):
+        // the sidebar toggle, as in the "wicterm" theme.
+        let full = self.window.as_ref().is_some_and(|w| macwin::is_fullscreen(w));
+        let tog = Rect { x: if full { (10.0 * s).round() } else { (78.0 * s).round() }, y: by, w: bh, h: bh };
+        let over = tog.contains(mx, my);
+        if over {
+            r.rrect(tog.x, tog.y, tog.w, tog.h, rad, with_alpha(th.sb_fg, 0.10));
+        }
+        // A window with its side panel, drawn (the font's glyph is tiny).
+        let col = if over || self.sidebar_visible { th.sb_fg } else { th.sb_muted };
+        let (iw, ih) = ((tog.w * 0.56).round(), (tog.w * 0.44).round());
+        let (ix, iy) = ((tog.x + (tog.w - iw) / 2.0).round(), (tog.y + (tog.h - ih) / 2.0).round());
+        let t = (1.5 * s).round().max(1.0);
+        let ir = (3.0 * s).round();
+        r.rrect(ix, iy, iw, ih, ir, col);
+        r.rrect(ix + t, iy + t, iw - 2.0 * t, ih - 2.0 * t, (ir - t).max(0.0), if over { mix(bar, th.sb_fg, 0.10) } else { bar });
+        let pw = (iw * 0.34).round();
+        let px = if self.sidebar_pos == SidebarPosition::Left { ix } else { ix + iw - pw };
+        r.rrect(px, iy, pw, ih, ir, col);
+        hits.push((tog, Hit::Action("toggle_sidebar")));
+
+        // The capsule, centred in the room left of the buttons.
+        let root = self.project.clone().or_else(|| self.tree.root.clone());
+        let project = root.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let branch = if !self.git.branch.is_empty() {
+            self.git.branch.clone()
+        } else if let Some(root) = &root {
+            // The git panel reads the branch only while shown: read HEAD (cached).
+            let fresh = self.title_branch.as_ref().is_some_and(|(p, _, t)| p == root && t.elapsed() < Duration::from_secs(3));
+            if !fresh {
+                let head = std::fs::read_to_string(root.join(".git/HEAD")).unwrap_or_default();
+                let b = head.trim().strip_prefix("ref: refs/heads/").map(str::to_string).unwrap_or_default();
+                self.title_branch = Some((root.clone(), b, Instant::now()));
+            }
+            self.title_branch.as_ref().map(|(_, b, _)| b.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let tab = self.session.as_ref().and_then(|s| s.tabs.iter().find(|t| Some(t.id) == s.active_tab)).map(|t| t.title.clone()).unwrap_or_default();
+        let mut parts: Vec<(String, Rgba, bool)> = Vec::new();
+        if let Some(p) = project {
+            parts.push((p, th.fg, true));
+        }
+        if !branch.is_empty() {
+            parts.push((format!("⎇ {branch}"), th.sb_muted, false));
+        }
+        if !tab.is_empty() {
+            parts.push((tab, th.sb_muted, false));
+        }
+        let running = self.runs_running();
+        let tail = if running > 0 { format!("{running} running") } else { String::new() };
+        // Clear of the traffic lights when the sidebar is folded or hidden.
+        let left = (x0 + (12.0 * s).round()).max(tog.x + tog.w + gap);
+        let room = (right - gap - left).max(0.0);
+        let cap_w = (520.0 * s).min(room).max(0.0);
+        if cap_w < cw * 10.0 {
+            self.hits.extend(hits);
+            return;
+        }
+        let cx = left + (room - cap_w) / 2.0;
+        let cap = Rect { x: cx, y: by, w: cap_w, h: bh };
+        r.rrect(cap.x, cap.y, cap.w, cap.h, (8.0 * s).round(), mix(bar, th.fg, 0.12));
+        r.rrect(cap.x + lw, cap.y + lw, cap.w - 2.0 * lw, cap.h - 2.0 * lw, (8.0 * s - lw).round().max(0.0), th.bg);
+        let dot = (7.0 * s).round();
+        let mut x = cap.x + cw;
+        let dot_col = if running > 0 { th.ansi[2] } else { mix(th.sb_muted, th.bg, 0.3) };
+        r.rrect(x, cap.y + (cap.h - dot) / 2.0, dot, dot, dot / 2.0, dot_col);
+        x += dot + cw * 0.7;
+        let tail_w = if tail.is_empty() { 0.0 } else { r.ui_width(&tail, false) + cw };
+        let end = cap.x + cap.w - cw - tail_w;
+        for (i, (text, col, bold)) in parts.iter().enumerate() {
+            if i > 0 {
+                x += r.ui_text(x, ty, ":", mix(th.sb_muted, th.bg, 0.35), false, end - x) + cw * 0.5;
+            }
+            if x >= end {
+                break;
+            }
+            x += r.ui_text(x, ty, text, *col, *bold, end - x) + cw * 0.5;
+        }
+        if !tail.is_empty() {
+            r.ui_text(cap.x + cap.w - cw - tail_w + cw, ty, &tail, th.sb_muted, false, tail_w);
+        }
+        hits.push((cap, Hit::Action("command_palette")));
+        self.hits.extend(hits);
     }
 
     /// Theme "wicterm" puts the open files' tabs in the (taller) title bar.
@@ -2564,13 +2849,19 @@ impl App {
             let b = button(r, bx, ic.terminal(), Hit::Action("toggle_terminal"), &mut hits);
             right = b.x;
         }
-        // The Docker view (lit while shown).
+        // The Docker and database views (lit while shown).
         {
             let bx = right - gap * 2.0 - pill_h;
             if self.dock.open {
                 r.rrect(bx, py, pill_h, pill_h, radius, with_alpha(fg, 0.1));
             }
             let b = button(r, bx, ic.docker(), Hit::Action("toggle_docker"), &mut hits);
+            right = b.x;
+            let bx = right - gap * 2.0 - pill_h;
+            if self.db.open {
+                r.rrect(bx, py, pill_h, pill_h, radius, with_alpha(fg, 0.1));
+            }
+            let b = button(r, bx, ic.database(), Hit::Action("toggle_db"), &mut hits);
             right = b.x;
         }
         // Run configuration selector, ▶ and ■ (IntelliJ style).
@@ -2638,8 +2929,171 @@ impl App {
         self.hits.extend(hits);
     }
 
+    /// Width of the folded sidebar.
+    fn rail_width(sb_cw: f32, scale: f32) -> f32 {
+        (52.0 * scale).max(sb_cw * 4.5).round()
+    }
+
+    /// The sidebar folded to icons: the tabs (by session), "+", the panels
+    /// (a click unfolds the sidebar on one) and a button that unfolds it.
+    fn draw_sidebar_rail(&mut self, r: &mut Renderer, l: &Layout, sb: Rect) {
+        let th = self.theme.clone();
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let s = l.scale;
+        let lw = s.max(1.0);
+        r.rect(sb.x, sb.y, sb.w, sb.h, th.sb_bg);
+        let border_x = match self.sidebar_pos {
+            SidebarPosition::Left => sb.x + sb.w - lw,
+            SidebarPosition::Right => sb.x,
+        };
+        r.rect(border_x, 0.0, lw, sb.h, mix(th.sb_bg, th.sb_fg, 0.12));
+        let ic = self.icons(r);
+        let (mx, my) = self.mouse;
+        let size = (sb.w - 14.0 * s).round();
+        let bx = sb.x + ((sb.w - lw - size) / 2.0).round();
+        let rad = (8.0 * s).round();
+        let gap = (4.0 * s).round();
+        let hover_bg = with_alpha(mix(th.sb_bg, th.sb_fg, 0.5), 0.12);
+        let mut tip: Option<(f32, String)> = None;
+        let mut hits: Vec<(Rect, Hit)> = Vec::new();
+        let icon_y = |y: f32| y + ((size - ch) / 2.0).round();
+
+        // Bottom up: unfold, settings, the panels.
+        let mut by = sb.y + sb.h - size - (8.0 * s).round();
+        let mut bottom: Vec<(&str, Hit, bool, String)> = vec![
+            (if self.sidebar_pos == SidebarPosition::Left { "»" } else { "«" }, Hit::Action("toggle_sidebar_rail"), false, format!("Unfold the sidebar  {}", self.shortcut_for("toggle_sidebar_rail")).trim().to_string()),
+            (ic.settings(), Hit::Settings, false, "Settings".into()),
+        ];
+        let mut order: Vec<SidebarPanel> = Vec::new();
+        for p in &self.cfg.sidebar.panels {
+            if !order.contains(p) {
+                order.push(*p);
+            }
+        }
+        if order.is_empty() {
+            order = SidebarPanel::DEFAULT_ORDER.to_vec();
+        }
+        for p in order.into_iter().rev() {
+            let (icon, name) = match p {
+                SidebarPanel::Files => (ic.panel_files(), "Files"),
+                SidebarPanel::Outline => (ic.panel_outline(), "Outline"),
+                SidebarPanel::Usages => (ic.panel_usages(), "Usages"),
+                SidebarPanel::Debug => (ic.panel_debug(), "Debug"),
+                SidebarPanel::History => (ic.panel_history(), "History"),
+                SidebarPanel::Git => (ic.panel_git(), "Git"),
+                SidebarPanel::Review => (ic.panel_review(), "Review"),
+            };
+            bottom.push((icon, Hit::Panel(p), false, name.to_string()));
+        }
+        let scale = self.cfg.sidebar.panel_icon_scale.clamp(0.5, 2.5);
+        let mut panels_top = by;
+        for (icon, hit, on, name) in bottom {
+            let rect = Rect { x: bx, y: by, w: size, h: size };
+            let over = rect.contains(mx, my);
+            if on || over {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, rad, hover_bg);
+            }
+            if over {
+                tip = Some((rect.y, name));
+            }
+            if icon.chars().count() == 1 && !icon.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c) || c as u32 >= 0xf0000) {
+                r.text(rect.x + (rect.w - cw) / 2.0, icon_y(rect.y), icon, if over { th.sb_fg } else { th.sb_muted }, false, 1);
+            } else {
+                r.icon(rect.x, icon_y(rect.y), rect.w, icon, if over { th.sb_fg } else { th.sb_muted }, scale);
+            }
+            hits.push((rect, hit));
+            panels_top = by;
+            by -= size + gap;
+        }
+        let rule_y = panels_top - gap * 2.0;
+        r.rect(sb.x + (8.0 * s).round(), rule_y, sb.w - lw - (16.0 * s).round(), lw, mix(th.sb_bg, th.sb_fg, 0.1));
+
+        // Top down: the tabs of every session, a rule between sessions.
+        let Some(session) = self.session.clone() else {
+            self.hits.extend(hits);
+            return;
+        };
+        let mut groups = self.sessions_cache.clone();
+        match groups.iter_mut().find(|g| g.id == session.id) {
+            Some(g) => *g = session.clone(),
+            None => groups.push(session.clone()),
+        }
+        groups.sort_by_key(|g| (g.created, g.id));
+        self.tab_rects.clear();
+        let mut y = l.top + (8.0 * s).round();
+        let limit = rule_y - size - gap;
+        'outer: for (gi, g) in groups.iter().enumerate() {
+            if gi > 0 {
+                r.rect(sb.x + (12.0 * s).round(), y, sb.w - lw - (24.0 * s).round(), lw, mix(th.sb_bg, th.sb_fg, 0.1));
+                y += gap * 2.0;
+            }
+            let current = g.id == session.id;
+            for tab in &g.tabs {
+                if y + size > limit {
+                    break 'outer;
+                }
+                let rect = Rect { x: bx, y, w: size, h: size };
+                let active = current && Some(tab.id) == g.active_tab;
+                let over = rect.contains(mx, my);
+                if active {
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, rad, th.sb_active);
+                } else if over {
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, rad, hover_bg);
+                }
+                let (glyph, gcolor) = ic.process(tab.process.as_deref());
+                let mut col = gcolor.map(parse_color).unwrap_or(if active { th.sb_fg } else { th.sb_muted });
+                if !current || tab.exited {
+                    col = with_alpha(col, 0.5);
+                }
+                r.icon(rect.x, icon_y(rect.y), rect.w, glyph, col, 1.15);
+                if tab.bell {
+                    let d = (6.0 * s).round();
+                    r.rrect(rect.x + rect.w - d - 2.0 * s, rect.y + 2.0 * s, d, d, d / 2.0, th.accent);
+                }
+                if over {
+                    tip = Some((rect.y, format!("{} · {}", tab_label(tab), g.name)));
+                }
+                hits.push((rect, if current { Hit::Tab(tab.id) } else { Hit::RemoteTab(g.id, tab.id) }));
+                y += size + gap;
+            }
+        }
+        // "+": a tab in the current session.
+        if y + size <= rule_y {
+            let rect = Rect { x: bx, y, w: size, h: size };
+            let over = rect.contains(mx, my);
+            if over {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, rad, hover_bg);
+                tip = Some((rect.y, "New tab".into()));
+            }
+            r.text(rect.x + (rect.w - cw) / 2.0, icon_y(rect.y), "+", if over { th.sb_fg } else { th.sb_muted }, false, 1);
+            hits.push((rect, Hit::SessionNewTab(session.id)));
+        }
+
+        // The name of what is under the mouse, beside the rail.
+        if let Some((ty, text)) = tip {
+            let layer = r.layer;
+            r.layer = Layer::Overlay;
+            let tw = r.ui_width(&text, false).min(cw * 50.0) + cw * 1.6;
+            let th_ = (ch * 1.5).round();
+            let tx = match self.sidebar_pos {
+                SidebarPosition::Left => sb.x + sb.w + (6.0 * s).round(),
+                SidebarPosition::Right => sb.x - tw - (6.0 * s).round(),
+            };
+            let tyy = ty + ((size - th_) / 2.0).round();
+            r.shadow(tx, tyy, tw, th_, (6.0 * s).round(), 4.0 * s, [0.0, 0.0, 0.0, 0.35]);
+            r.rrect(tx, tyy, tw, th_, (6.0 * s).round(), mix(th.sb_bg, th.sb_fg, 0.12));
+            r.ui_text(tx + cw * 0.8, tyy + ((th_ - ch) / 2.0).round(), &text, th.sb_fg, false, tw - cw * 1.6);
+            r.layer = layer;
+        }
+        self.hits.extend(hits);
+    }
+
     fn draw_sidebar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect) {
         r.font(FontArea::Sidebar);
+        if self.sidebar_rail {
+            self.draw_sidebar_rail(r, l, sb);
+            return;
+        }
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (sb_bg, sb_fg, sb_active, muted, accent, red) =
@@ -2677,6 +3131,11 @@ impl App {
         let tabs_h_max =
             if self.show_files { (avail * self.cfg.sidebar.tabs_fraction).max(ch * 4.0) } else { avail };
         let tabs_bottom = y + tabs_h_max;
+        // Scrolled: rows go up past the list's top, cut there.
+        let list_top = y;
+        y -= self.tabs_scroll;
+        r.clip_top = Some(list_top);
+        let hits_from = self.hits.len();
         let ic = self.icons(r);
         let inset = (6.0 * l.scale).round();
         let radius = (8.0 * l.scale).round();
@@ -2735,9 +3194,9 @@ impl App {
                     continue;
                 }
             } else {
-            let used = r.text(hx, hy, &g.name, name_color, true, name_room.saturating_sub(5));
+            let used = r.label(hx, hy, &g.name, name_color, true, name_room.saturating_sub(5));
             if current {
-                r.text(hx + (used as f32 + 0.6) * cw, hy, "●", accent, false, 1);
+                r.text(hx + used + 0.6 * cw, hy, "●", accent, false, 1);
             }
             let plus = Rect { x: tx + tw - hh - inset * 0.4, y, w: hh, h: hh };
             if hover {
@@ -2772,10 +3231,9 @@ impl App {
                 let n = kids.len();
                 ordered.extend(kids.into_iter().enumerate().map(|(k, c)| (c, Some(k + 1 == n))));
             }
-            for (i, (tab, child)) in ordered.into_iter().enumerate() {
+            for (tab, child) in ordered.into_iter() {
                 if y + row_h > tabs_bottom + 0.5 {
-                    let more = g.tabs.len() - i;
-                    r.text(label_x, text_y(y), &format!("+{more} more"), muted, false, label_cells);
+                    // The rest is reached by scrolling the list.
                     clipped = true;
                     break 'groups;
                 }
@@ -2817,7 +3275,7 @@ impl App {
                     room = room.saturating_sub(2);
                     r.text(tx + tw - cw * (if show_close { 4.2 } else { 2.0 }), ty, "●", accent, false, 1);
                 }
-                r.text(label_x, ty, &tab_label(tab), label_color, active, room);
+                r.label(label_x, ty, &tab_label(tab), label_color, active, room);
                 let hit = if current { Hit::Tab(tab.id) } else { Hit::RemoteTab(g.id, tab.id) };
                 self.hits.push((rect, hit));
                 if show_close {
@@ -2858,7 +3316,7 @@ impl App {
                     let sx = label_x + cw * 2.2;
                     let cells = ((tx + tw - sx) / cw).floor().max(1.0) as usize;
                     let label = if sub.description.is_empty() { sub.kind.clone() } else { format!("{} · {}", sub.kind, sub.description) };
-                    r.text(sx, sty, &label, with_alpha(mix(sb_fg, muted, 0.35), fade), false, cells.saturating_sub(3));
+                    r.label(sx, sty, &label, with_alpha(mix(sb_fg, muted, 0.35), fade), false, cells.saturating_sub(3));
                     self.hits.push((srect, Hit::Subagent(sub.id.clone())));
                     if shover && !sub.running {
                         // Finished: × closes it.
@@ -2889,9 +3347,34 @@ impl App {
             }
             let c = if hover { sb_fg } else { muted };
             r.text(tx + cw * 0.6, text_y(y), ic.new_tab(), c, false, 1);
-            r.text(tx + cw * 2.8, text_y(y), "New Session", c, false, ((tw - cw * 2.8) / cw) as usize);
+            r.label(tx + cw * 2.8, text_y(y), "New Session", c, false, ((tw - cw * 2.8) / cw) as usize);
             self.hits.push((rect, Hit::NewSession));
             y += row_h;
+        }
+        r.clip_top = None;
+        // Rows above the top take no clicks; the cut ones only below it.
+        let mut kept = self.hits.split_off(hits_from);
+        kept.retain_mut(|(rc, _)| {
+            if rc.y + rc.h <= list_top {
+                return false;
+            }
+            if rc.y < list_top {
+                rc.h -= list_top - rc.y;
+                rc.y = list_top;
+            }
+            true
+        });
+        self.hits.extend(kept);
+        self.tab_rects.retain(|(_, rc)| rc.y + rc.h > list_top);
+        self.tabs_rect = Rect { x: sb.x, y: list_top, w: sb.w, h: (tabs_bottom - list_top).max(0.0) };
+        self.tabs_more = clipped;
+        // Fewer rows than before (tabs closed): no empty space at the end.
+        if !clipped && self.tabs_scroll > 0.0 {
+            let spare = tabs_bottom - y - row_h;
+            if spare > 0.0 {
+                self.tabs_scroll = (self.tabs_scroll - spare).max(0.0);
+                self.redraw();
+            }
         }
 
         // Drop indicator while dragging a tab.
@@ -3001,6 +3484,11 @@ impl App {
                     1 => return Some(&mut f.replace),
                     _ => {}
                 }
+            }
+        }
+        if self.db.open && !editor_focused && self.overlay.is_none() {
+            if let Some(f) = self.db.field() {
+                return Some(f);
             }
         }
         if self.dock.open && !editor_focused && self.overlay.is_none() {
@@ -3192,7 +3680,7 @@ impl App {
     }
 
     fn icons(&self, r: &Renderer) -> icons::Icons {
-        icons::Icons::new(self.cfg.icons.set, r.glyphs.has_nerd_font())
+        icons::Icons::new(self.cfg.icons.set, r.glyphs.has_nerd_font(), self.cfg.window.theme == config::ThemeName::Nativo)
     }
 
     fn draw_panel_bar(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32, h: f32) {
@@ -3278,10 +3766,11 @@ impl App {
     /// Panel header: "TITLE detail…" with the detail's tail kept visible.
     fn panel_header(&self, r: &mut Renderer, x0: f32, y: f32, inner: usize, title: &str, detail: &str) {
         let cw = r.glyphs.cell_w;
-        let used = r.text(x0, y, title, self.theme.sb_muted, true, inner);
+        let used_px = r.label(x0, y, title, self.theme.sb_muted, true, inner);
         if detail.is_empty() {
             return;
         }
+        let used = (used_px / cw).ceil() as usize;
         let max = inner.saturating_sub(used + 1);
         let count = detail.chars().count();
         let shown: String = if count > max {
@@ -3290,7 +3779,7 @@ impl App {
         } else {
             detail.to_string()
         };
-        r.text(x0 + (used + 1) as f32 * cw, y, &shown, self.theme.accent, false, max);
+        r.label(x0 + used_px + cw, y, &shown, self.theme.accent, false, max);
     }
 
     fn draw_files_panel(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, y: f32) {
@@ -3388,14 +3877,14 @@ impl App {
             } else if e.is_dir {
                 r.text(x, ry, ic.chevron(row.expanded), muted, false, 1);
                 r.icon(icon_x(x), ry, icon_w, ic.folder(row.expanded), accent, icon_scale);
-                r.text(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
+                r.label(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
                 self.hits.push((rect, Hit::Dir(e.path.clone())));
             } else {
                 let (glyph, color) = ic.file(&e.name);
                 let icon_color = color.map(parse_color).unwrap_or(muted);
                 r.icon(icon_x(x), ry, icon_w, glyph, icon_color, icon_scale);
                 let name_color = mix(sb_fg, muted, 0.25);
-                r.text(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(4));
+                r.label(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(4));
                 self.hits.push((rect, Hit::File(e.path.clone())));
             }
         }
@@ -3759,7 +4248,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         window.set_ime_allowed(true);
-        if self.cfg.window.theme.titlebar_tabs() {
+        if self.cfg.window.theme.titlebar_tabs() || self.style.status_bar_title {
             self.titlebar_h = TAB_BAR_H;
             macwin::place_traffic_lights(&window, TAB_BAR_H as f64, 14.0);
         }
@@ -3795,6 +4284,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
+            UserEvent::Ping(n) => PONG.store(n, std::sync::atomic::Ordering::Relaxed),
             UserEvent::Server(msg) => self.on_server(msg, el),
             UserEvent::Lsp(ev) => self.on_lsp(ev),
             UserEvent::Agent(req) => self.on_agent(req),
@@ -3809,6 +4299,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Logs(b) => self.on_logs(b),
             UserEvent::Tests(b) => self.on_tests(b),
             UserEvent::Docker(ev) => self.on_docker(ev),
+            UserEvent::Db(ev) => self.on_db(ev),
             UserEvent::Index(root, n) => self.on_index(root, n),
             UserEvent::Symbols(q, hits) => self.on_symbols(q, hits),
             UserEvent::RunScan(b) => {
@@ -3912,13 +4403,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 self.update_cursor_icon();
+                if self.cell_at(self.mouse.0, self.mouse.1).is_some() {
+                    self.redraw(); // the ⌘ link underline
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if self.field_insert(&text) || self.overlay.is_some() {
                 } else if self.editor_focused() {
                     self.editor_insert(&text);
-                } else if self.docker_visible() {
-                    // Never type into the shell hidden behind the Docker view.
+                } else if self.docker_visible() || self.db_visible() {
+                    // Never type into the shell hidden behind the Docker or database view.
                 } else {
                     self.type_text(&text);
                 }
@@ -3963,6 +4457,9 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 } else if self.editor_focused() && !modal && self.editor_key(&event) {
+                    return;
+                }
+                if !modal && self.db_key(&event) {
                     return;
                 }
                 if !modal && self.docker_key(&event) {
@@ -4033,6 +4530,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hover_moved(self.mouse.0, self.mouse.1);
                 }
                 self.update_cursor_icon();
+                if self.mods.super_key() && self.cell_at(self.mouse.0, self.mouse.1) != self.cell_at(old.0, old.1) {
+                    self.redraw(); // the ⌘ link underline follows the mouse
+                }
                 // The faint breakpoint dot follows the mouse along the gutter.
                 if let (Some(g), Some(r)) = (self.editor_geom, self.r.as_ref()) {
                     let (cw, ch) = r.cell(FontArea::Editor);
@@ -4103,6 +4603,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 if self.docker_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
+                    self.redraw();
+                }
+                if self.db_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1) || a.contains(old.0, old.1)) {
                     self.redraw();
                 }
                 if self.mouse_buttons & 1 != 0 && self.logs_area().is_some_and(|a| a.contains(self.mouse.0, self.mouse.1)) {
@@ -4332,9 +4835,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 }
-                // Theme "wicterm": the title bar holds the tabs and buttons.
-                // Empty space there is left to AppKit (drag / double-click).
-                let in_bar = self.cfg.window.theme.titlebar_tabs()
+                // Themes "wicterm" (tabs) and "nativo" (status capsule): the
+                // title bar holds buttons. Empty space there is left to
+                // AppKit (drag / double-click).
+                let in_bar = (self.cfg.window.theme.titlebar_tabs() || self.style.status_bar_title)
                     && self.layout().is_some_and(|l| self.titlebar_h > 28.0 && y < l.top);
                 if in_bar {
                     if pressed && (bcode == 0 || bcode == 2) {
@@ -4363,6 +4867,20 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             self.click_hit(h);
                         }
+                    }
+                    return;
+                }
+                if self.db_area().is_some_and(|a| a.contains(x, y)) {
+                    if pressed && bcode == 0 {
+                        self.focus_editor = false;
+                        match self.sidebar_hit(x, y) {
+                            Some(h @ Hit::Db(_)) => self.click_hit(h),
+                            _ => {
+                                self.db_cell_done(false);
+                                self.db.focus = dbview::Focus::None;
+                            }
+                        }
+                        self.redraw();
                     }
                     return;
                 }
@@ -4445,6 +4963,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let Some(cell) = self.cell_at(x, y) else { return };
+                if pressed && bcode == 0 && self.mods.super_key() && self.term_open_link() {
+                    return;
+                }
                 let reporting = self.mouse_mode() & mode::MOUSE_ANY != 0 && !self.mods.shift_key();
                 if reporting {
                     // Once per tab: why dragging doesn't select here.
@@ -4509,6 +5030,16 @@ impl ApplicationHandler<UserEvent> for App {
                     self.editor_scroll(n, self.mods.shift_key());
                     return;
                 }
+                if self.tabs_rect.contains(x, y) && self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    // The tab list: up to the top, down while rows are left out.
+                    let step = n as f32 * ch;
+                    if step < 0.0 && !self.tabs_more {
+                        return;
+                    }
+                    self.tabs_scroll = (self.tabs_scroll - step).max(0.0);
+                    self.redraw();
+                    return;
+                }
                 if self.files_rect.contains(x, y) {
                     if self.panel == SidebarPanel::History {
                         let s = self.hist_scroll as i32 - n;
@@ -4536,6 +5067,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.layout().and_then(|l| l.sidebar).is_some_and(|s| s.contains(x, y)) {
+                    return;
+                }
+                if self.db_scroll(x, y, n) {
                     return;
                 }
                 if self.docker_scroll(x, y, n) {

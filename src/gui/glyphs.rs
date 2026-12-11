@@ -207,6 +207,11 @@ impl Glyphs {
         self.baseline = f.baseline;
     }
 
+    /// Font size (px) of the selected face.
+    pub fn size_px(&self) -> f32 {
+        self.faces[self.cur].spec.size_px
+    }
+
     /// Cell width and height of face `i`, without selecting it.
     pub fn metrics(&self, i: usize) -> (f32, f32) {
         let f = &self.faces[i.min(self.faces.len() - 1)];
@@ -328,6 +333,12 @@ impl Glyphs {
     }
 
     fn rasterize(&mut self, text: &str, style: u8, scale: f32) -> Vec<Piece> {
+        let mut one = text.chars();
+        if let (Some(c), None) = (one.next(), one.next())
+            && let Some(spec) = super::nicons::spec(c)
+        {
+            return self.icon(spec, scale);
+        }
         let family = self.faces[self.cur].spec.family.clone();
         let size = self.faces[self.cur].spec.size_px * scale;
         let (mut keys, native, mut advance) = self.shape(&family, text, style, size);
@@ -398,6 +409,160 @@ impl Glyphs {
             });
         }
         pieces
+    }
+
+    /// A "nativo" icon, drawn here: a line icon is a mask (it takes the
+    /// text colour), a badge a colour picture. Square, about the font's size,
+    /// centred in 1.5 cells (where Nerd Font icons sit) and in the line.
+    fn icon(&mut self, spec: &super::nicons::Spec, scale: f32) -> Vec<Piece> {
+        use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+        // Callers enlarge Nerd Font icons (`file_icon_scale`, the panel bar)
+        // because those glyphs sit small in their em; these fill theirs, so
+        // they grow at under half that rate.
+        let grow = 1.0 + (scale - 1.0) * 0.45;
+        let base = self.faces[self.cur].spec.size_px;
+        let s = (base * 0.84 * grow).min(self.cell_h * 0.8 * grow).round().max(8.0) as u32;
+        let sf = s as f32;
+        let Some(mut pm) = Pixmap::new(s, s) else { return Vec::new() };
+        let path = |d: &str| -> Option<tiny_skia::Path> {
+            let mut pb = PathBuilder::new();
+            let mut nums: Vec<f32> = Vec::new();
+            let mut cmd = ' ';
+            let flush = |pb: &mut PathBuilder, cmd: char, n: &[f32]| match (cmd, n.len()) {
+                ('M', 2) => pb.move_to(n[0], n[1]),
+                ('L', 2) => pb.line_to(n[0], n[1]),
+                ('C', 6) => pb.cubic_to(n[0], n[1], n[2], n[3], n[4], n[5]),
+                _ => {}
+            };
+            for tok in d.split(' ').filter(|t| !t.is_empty()) {
+                let (head, rest) = tok.split_at(if tok.starts_with(|c: char| c.is_ascii_alphabetic()) { 1 } else { 0 });
+                if let Some(c) = head.chars().next() {
+                    flush(&mut pb, cmd, &nums);
+                    nums.clear();
+                    cmd = c;
+                    if c == 'Z' {
+                        pb.close();
+                    }
+                }
+                if !rest.is_empty() {
+                    nums.push(rest.parse().ok()?);
+                }
+            }
+            flush(&mut pb, cmd, &nums);
+            pb.finish()
+        };
+        let white = |a: u8| tiny_skia::Color::from_rgba8(255, 255, 255, a);
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        match spec.badge {
+            None => {
+                let Some(p) = path(spec.d) else { return Vec::new() };
+                let k = sf / 24.0;
+                paint.set_color(white(255));
+                let stroke = Stroke { width: (1.6 * k).max(1.15) / k, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                pm.stroke_path(&p, &paint, &stroke, Transform::from_scale(k, k), None);
+            }
+            Some(rgb) => {
+                let r = (sf * 7.0 / 28.0).max(2.0);
+                let mut pb = PathBuilder::new();
+                pb.move_to(r, 0.0);
+                pb.line_to(sf - r, 0.0);
+                pb.quad_to(sf, 0.0, sf, r);
+                pb.line_to(sf, sf - r);
+                pb.quad_to(sf, sf, sf - r, sf);
+                pb.line_to(r, sf);
+                pb.quad_to(0.0, sf, 0.0, sf - r);
+                pb.line_to(0.0, r);
+                pb.quad_to(0.0, 0.0, r, 0.0);
+                pb.close();
+                if let Some(bg) = pb.finish() {
+                    paint.set_color_rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255);
+                    pm.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+                let ink = if spec.dark_ink { (29u8, 29u8, 31u8) } else { (255, 255, 255) };
+                if spec.mono.is_empty() {
+                    if let Some(p) = path(spec.d) {
+                        let inner = sf * 0.66;
+                        let k = inner / 24.0;
+                        let off = (sf - inner) / 2.0;
+                        paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
+                        let stroke = Stroke { width: (2.1 * k).max(1.1) / k, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                        pm.stroke_path(&p, &paint, &stroke, Transform::from_row(k, 0.0, 0.0, k, off, off), None);
+                    }
+                } else {
+                    self.badge_text(&mut pm, spec.mono, ink);
+                }
+            }
+        }
+        // Straight alpha for the atlas (tiny-skia keeps it premultiplied).
+        let color = spec.badge.is_some();
+        let mut rgba = Vec::with_capacity((s * s * 4) as usize);
+        for px in pm.pixels() {
+            let c = px.demultiply();
+            if color {
+                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+            } else {
+                rgba.extend_from_slice(&[255, 255, 255, c.alpha()]);
+            }
+        }
+        let Some((ax, ay)) = self.alloc(s, s) else {
+            self.clear();
+            self.reset = true;
+            return Vec::new();
+        };
+        self.uploads.push(Upload { x: ax, y: ay, w: s, h: s, rgba });
+        let room = 1.5 * self.cell_w;
+        vec![Piece {
+            dx: ((room - sf) / 2.0).max(0.0).round(),
+            dy: ((self.cell_h - sf) / 2.0 - self.baseline).round(),
+            w: sf,
+            h: sf,
+            uv: [ax as f32, ay as f32],
+            color,
+        }]
+    }
+
+    /// A badge's monogram (bold, in the cell font), centred by its ink.
+    fn badge_text(&mut self, pm: &mut tiny_skia::Pixmap, text: &str, ink: (u8, u8, u8)) {
+        let sf = pm.width() as f32;
+        let n = text.chars().count();
+        let size = sf * if n > 2 { 0.36 } else if n == 2 { 0.44 } else { 0.56 };
+        let family = self.faces[self.cur].spec.family.clone();
+        let (keys, _, _) = self.shape(&family, text, STYLE_BOLD, size);
+        let mut imgs = Vec::new();
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (key, gx, gy) in keys {
+            let Some(img) = self.swash.get_image_uncached(&mut self.fs, key) else { continue };
+            let (w, h) = (img.placement.width as i32, img.placement.height as i32);
+            if w == 0 || h == 0 || !matches!(img.content, SwashContent::Mask) {
+                continue;
+            }
+            let (x, y) = (gx + img.placement.left, gy - img.placement.top);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+            imgs.push((x, y, w, h, img.data));
+        }
+        if imgs.is_empty() {
+            return;
+        }
+        let side = pm.width() as i32;
+        let ox = (side - (x1 - x0)) / 2 - x0;
+        let oy = (side - (y1 - y0)) / 2 - y0;
+        let data = pm.data_mut();
+        for (x, y, w, h, mask) in imgs {
+            for j in 0..h {
+                for i in 0..w {
+                    let (px, py) = (x + i + ox, y + j + oy);
+                    if px < 0 || py < 0 || px >= side || py >= side {
+                        continue;
+                    }
+                    let a = mask[(j * w + i) as usize] as u32;
+                    let o = ((py * side + px) * 4) as usize;
+                    for (c, v) in [ink.0, ink.1, ink.2, 255].iter().enumerate() {
+                        let d = data[o + c] as u32;
+                        data[o + c] = ((*v as u32 * a + d * (255 - a)) / 255) as u8;
+                    }
+                }
+            }
+        }
     }
 
     /// The first of `families` that is installed (else the last one).

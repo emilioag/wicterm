@@ -1140,6 +1140,10 @@ impl App {
             return true;
         }
         let plain = !mods.super_key() && !mods.control_key() && !mods.alt_key() && !mods.shift_key();
+        // ⌘↵ in a .sql file: run the statement on its database connection.
+        if mods.super_key() && !mods.shift_key() && matches!(ev.logical_key, Key::Named(NamedKey::Enter)) && self.db_run_editor() {
+            return true;
+        }
         if let Some(c) = &mut self.completion {
             let n = c.shown.len().max(1);
             match &ev.logical_key {
@@ -1376,20 +1380,36 @@ impl App {
         let ty = area.y + ((tb - ch) / 2.0).round();
         let names: Vec<(String, bool)> =
             if in_titlebar { Vec::new() } else { self.files.iter().map(|f| (f.name(), f.dirty)).collect() };
+        let native = self.style.proportional;
+        if native {
+            // Theme "nativo": macOS-like tabs, the active one joined to the text.
+            x += (cw * 0.6).round();
+        }
         for (i, (name, dirty)) in names.iter().enumerate() {
             let label_cells = name.chars().count().min(24);
-            let w = (label_cells as f32 + 6.0) * cw;
+            let label_w = if native { r.ui_width(name, false).min(cw * 24.0) } else { label_cells as f32 * cw };
+            let w = (label_w + 6.0 * cw).round();
             if x + w > area.x + area.w {
                 break;
             }
             let rect = Rect { x, y: area.y, w, h: tb - l.scale };
             let active = i == self.active_file;
             let hover = rect.contains(mx, my);
-            if active {
+            if active && native {
+                let lw = l.scale.max(1.0);
+                let top = area.y + (5.0 * l.scale).round();
+                let rad = (7.0 * l.scale).round();
+                let edge = if focused { with_alpha(accent, 0.55) } else { mix(sb_bg, fg, 0.14) };
+                r.rrect_top(rect.x, top, rect.w, area.y + tb - top, rad, edge);
+                r.rrect_top(rect.x + lw, top + lw, rect.w - 2.0 * lw, area.y + tb - top, (rad - lw).max(0.0), bg);
+            } else if active {
                 r.rect(rect.x, rect.y, rect.w, tb, bg);
                 if focused {
                     r.rect(rect.x, rect.y, rect.w, (2.0 * l.scale).round(), accent);
                 }
+            } else if hover && native {
+                let top = area.y + (5.0 * l.scale).round();
+                r.rrect_top(rect.x, top, rect.w, area.y + tb - top - l.scale, (7.0 * l.scale).round(), mix(sb_bg, fg, 0.05));
             } else if hover {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(sb_bg, fg, 0.05));
             }
@@ -1397,7 +1417,11 @@ impl App {
             let icon_color = color.map(parse_color).unwrap_or(muted);
             r.text(x + cw, ty, glyph, icon_color, false, 1);
             let name_color = if active { fg } else { muted };
-            r.text(x + cw * 3.0, ty, name, name_color, false, label_cells);
+            if native {
+                r.ui_text(x + cw * 3.0, ty, name, name_color, false, label_w);
+            } else {
+                r.text(x + cw * 3.0, ty, name, name_color, false, label_cells);
+            }
             let close = Rect { x: x + w - cw * 2.4, y: area.y + (tb - ch) / 2.0, w: cw * 1.8, h: ch };
             let over = close.contains(mx, my);
             if over {
@@ -1411,8 +1435,10 @@ impl App {
             self.hits.push((rect, Hit::FileTab(i)));
             self.hits.push((close, Hit::FileTabClose(i)));
             // Separator between inactive tabs.
-            r.rect(x + w - l.scale, area.y + tb * 0.25, l.scale.max(1.0), tb * 0.5, mix(sb_bg, fg, 0.1));
-            x += w;
+            if !native {
+                r.rect(x + w - l.scale, area.y + tb * 0.25, l.scale.max(1.0), tb * 0.5, mix(sb_bg, fg, 0.1));
+            }
+            x += w + if native { (2.0 * l.scale).round() } else { 0.0 };
         }
 
         // ---- footer (status of the file)
@@ -1640,20 +1666,17 @@ impl App {
         let alive = server.is_some();
         let mut fx = footer.x + cw;
         let total = (footer.w / cw) as usize;
-        let used = r.text(fx, fy, &pos, muted, false, 36);
-        fx += (used + 3) as f32 * cw;
-        let used = r.text(fx, fy, &lang, muted, false, 20);
-        fx += (used + 3) as f32 * cw;
+        fx += r.label(fx, fy, &pos, muted, false, 36) + 3.0 * cw;
+        fx += r.label(fx, fy, &lang, muted, false, 20) + 3.0 * cw;
         let srv = match server {
             Some(s) => format!("● {s}"),
             None => "○ no language server".into(),
         };
-        let used = r.text(fx, fy, &srv, if alive { th.ansi[2] } else { muted }, false, 28);
-        fx += (used + 3) as f32 * cw;
+        fx += r.label(fx, fy, &srv, if alive { th.ansi[2] } else { muted }, false, 28) + 3.0 * cw;
         if let Some((sev, m)) = msg {
             let c = match sev { 1 => red, 2 => yellow, _ => blue };
             let room = total.saturating_sub(((fx - footer.x) / cw) as usize + 1);
-            r.text(fx, fy, &m, c, false, room);
+            r.label(fx, fy, &m, c, false, room);
         }
         self.draw_md_button(r, footer, false);
         self.draw_editor_divider(r, l, div);

@@ -1164,18 +1164,19 @@ impl App {
         let bw = (cw * 2.8).round();
         let paused = state == Some(State::Paused);
         let running = state == Some(State::Running);
-        let g = |cod: &'static str, plain: &'static str| if nerd { cod } else { plain };
+        // "nativo" draws its own; other sets Codicons with a Nerd Font, else Unicode.
+        let g = |name: &str, cod: &'static str, plain: &'static str| ic.nativo(name).unwrap_or(if nerd { cod } else { plain });
         let buttons: [(&str, DebugHit, bool, Rgba); 6] = [
             if state.is_none() {
-                (g("\u{ead3}", "▶"), DebugHit::Start, true, green)
+                (g("play", "\u{ead3}", "▶"), DebugHit::Start, true, green)
             } else {
-                (g("\u{eacf}", "▶"), DebugHit::Resume, paused, green)
+                (g("continue", "\u{eacf}", "▶"), DebugHit::Resume, paused, green)
             },
-            (g("\u{ead1}", "‖"), DebugHit::Pause, running, yellow),
-            (g("\u{ead6}", "↷"), DebugHit::StepOver, paused, blue),
-            (g("\u{ead4}", "↓"), DebugHit::StepInto, paused, blue),
-            (g("\u{ead5}", "↑"), DebugHit::StepOut, paused, blue),
-            (g("\u{ead7}", "■"), DebugHit::Stop, state.is_some(), red),
+            (g("pause", "\u{ead1}", "‖"), DebugHit::Pause, running, yellow),
+            (g("step_over", "\u{ead6}", "↷"), DebugHit::StepOver, paused, blue),
+            (g("step_into", "\u{ead4}", "↓"), DebugHit::StepInto, paused, blue),
+            (g("step_out", "\u{ead5}", "↑"), DebugHit::StepOut, paused, blue),
+            (g("stop", "\u{ead7}", "■"), DebugHit::Stop, state.is_some(), red),
         ];
         let mut bx = x0 - cw * 0.4;
         for (glyph, hit, enabled, color) in buttons {
@@ -1184,7 +1185,8 @@ impl App {
                 r.rrect(rect.x, rect.y, rect.w, rect.h, (5.0 * l.scale).round(), mix(sb_bg, sb_active, 0.8));
             }
             let c = if enabled { color } else { with_alpha(muted, 0.35) };
-            r.icon(rect.x, ty + ((bh - ch) / 2.0).round(), rect.w, glyph, c, 1.0);
+            let scale = if ic.nativo("play").is_some() { 2.2 } else { 1.0 };
+            r.icon(rect.x, ty + ((bh - ch) / 2.0).round(), rect.w, glyph, c, scale);
             if enabled {
                 hits.push((rect, Hit::Debug(hit)));
             }

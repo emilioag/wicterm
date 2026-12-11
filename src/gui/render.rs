@@ -43,6 +43,10 @@ pub struct Renderer {
     overlay: Vec<Inst>,
     pub layer: Layer,
     pub glyphs: Glyphs,
+    /// Family of interface text (`ui_text`); None: the cell grid's font.
+    pub ui_family: Option<String>,
+    /// While set, nothing is drawn above this y (a scrolled list's top).
+    pub clip_top: Option<f32>,
     pub width: u32,
     pub height: u32,
 }
@@ -221,6 +225,8 @@ impl Renderer {
             bg: Vec::new(),
             fg: Vec::new(),
             overlay: Vec::new(),
+            ui_family: None,
+            clip_top: None,
             layer: Layer::Base,
             glyphs,
             width: size.width.max(1),
@@ -236,7 +242,24 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    fn push(&mut self, bg: bool, i: Inst) {
+    fn push(&mut self, bg: bool, mut i: Inst) {
+        // Cut to the clip band: what is above its top is not drawn.
+        if let Some(top) = self.clip_top {
+            let (y, h) = (i.pos[1], i.size[1]);
+            if y + h <= top {
+                return;
+            }
+            if y < top && h > 0.0 {
+                let cut = top - y;
+                if i.kind != 0 {
+                    let k = i.uv[3] / h;
+                    i.uv[1] += cut * k;
+                    i.uv[3] -= cut * k;
+                }
+                i.pos[1] = top;
+                i.size[1] = h - cut;
+            }
+        }
         match (self.layer, bg) {
             (Layer::Overlay, _) => self.overlay.push(i),
             (Layer::Base, true) => self.bg.push(i),
@@ -258,6 +281,13 @@ impl Renderer {
         }
         let shape = [radius.max(0.01), 0.0];
         self.push(true, Inst { pos: [x, y], size: [w, h], uv: [0.0; 4], color, kind: 0, shape, _pad: 0 });
+    }
+
+    /// Rectangle with only its top corners rounded (background layer).
+    pub fn rrect_top(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
+        let rad = radius.min(h).min(w / 2.0).max(0.0);
+        self.rrect(x, y, w, h, rad, color);
+        self.rect(x, y + rad, w, h - rad, color);
     }
 
     /// Soft drop shadow for a rounded rect at (x, y, w, h).
@@ -395,6 +425,103 @@ impl Renderer {
             n += w;
         }
         n
+    }
+
+    /// Interface text in a proportional font (`on`) or on the cell grid.
+    pub fn set_ui_font(&mut self, on: bool) {
+        if !on {
+            self.ui_family = None;
+        } else if self.ui_family.is_none() {
+            self.ui_family = Some(self.glyphs.pick_family(&["SF Pro Text", "SF Pro", "System Font", ".SF NS", "Helvetica Neue", "Helvetica"]));
+        }
+    }
+
+    fn ui_px(&self) -> f32 {
+        (self.glyphs.size_px() * 0.94).round()
+    }
+
+    /// A label that keeps today's look on the cell grid (`text`, cut at
+    /// `cells`) and is proportional, cut with "…" to as wide, when
+    /// `ui_family` is set. Returns the width drawn, in px.
+    pub fn label(&mut self, x: f32, y: f32, s: &str, color: Rgba, bold: bool, cells: usize) -> f32 {
+        if self.ui_family.is_none() {
+            return self.text(x, y, s, color, bold, cells) as f32 * self.glyphs.cell_w;
+        }
+        let w = cells as f32 * self.glyphs.cell_w;
+        self.ui_text(x, y, s, color, bold, w)
+    }
+
+    /// Width in px of interface text (see `ui_text`).
+    pub fn ui_width(&mut self, s: &str, bold: bool) -> f32 {
+        match self.ui_family.clone() {
+            Some(f) => {
+                let px = self.ui_px();
+                self.glyphs.shape_run(&f, px, if bold { 600 } else { 400 }, false, s).width.ceil()
+            }
+            None => s.chars().map(char_width).sum::<usize>() as f32 * self.glyphs.cell_w,
+        }
+    }
+
+    /// Interface text (labels, buttons, lists) at (x, y), the top of a cell
+    /// line, cut with "…" to `max_w` px. Proportional when `ui_family` is
+    /// set, else on the cell grid. Returns the width drawn, in px.
+    pub fn ui_text(&mut self, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_w: f32) -> f32 {
+        let Some(family) = self.ui_family.clone() else {
+            let cells = (max_w / self.glyphs.cell_w).max(0.0) as usize;
+            let n = if s.chars().map(char_width).sum::<usize>() > cells {
+                let mut out = String::new();
+                let mut w = 0;
+                for c in s.chars() {
+                    let cw = char_width(c);
+                    if w + cw + 1 > cells {
+                        break;
+                    }
+                    out.push(c);
+                    w += cw;
+                }
+                if cells > 0 {
+                    out.push('…');
+                }
+                self.text(x, y, &out, color, bold, cells)
+            } else {
+                self.text(x, y, s, color, bold, cells)
+            };
+            return n as f32 * self.glyphs.cell_w;
+        };
+        if max_w <= 0.0 || s.is_empty() {
+            return 0.0;
+        }
+        let px = self.ui_px();
+        let weight = if bold { 600 } else { 400 };
+        let mut run = self.glyphs.shape_run(&family, px, weight, false, s);
+        // One symbol is never cut.
+        if run.width > max_w && s.chars().count() > 1 {
+            // The longest start that fits with "…".
+            let chars: Vec<char> = s.chars().collect();
+            let (mut lo, mut hi) = (0usize, chars.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let t: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+                if self.glyphs.shape_run(&family, px, weight, false, &t).width <= max_w {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo == 0 {
+                return 0.0;
+            }
+            let t: String = chars[..lo].iter().collect::<String>().trim_end().to_string() + "…";
+            run = self.glyphs.shape_run(&family, px, weight, false, &t);
+        }
+        let (bx, base) = (x.round(), y + self.glyphs.baseline);
+        for &(key, gx, gy) in &run.glyphs {
+            if let Some(p) = self.glyphs.run_glyph(key) {
+                let kind = if p.color { 2 } else { 1 };
+                self.push(false, Inst { pos: [bx + gx as f32 + p.dx, base + gy as f32 + p.dy], size: [p.w, p.h], uv: [p.uv[0], p.uv[1], p.w, p.h], color, kind, shape: [0.0; 2], _pad: 0 });
+            }
+        }
+        run.width.ceil()
     }
 
     pub fn render(&mut self, clear: Rgba) {

@@ -22,6 +22,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub editor: EditorConfig,
     pub colors: ColorsConfig,
+    pub style: StyleConfig,
     pub updates: UpdatesConfig,
     pub ai: AiConfig,
     pub icons: IconsConfig,
@@ -39,6 +40,37 @@ pub struct FilesConfig {
     /// Glob patterns ("*.pyc", "node_modules", "docs/build"): one without "/"
     /// matches a name at any depth, one with "/" a path from the project root.
     pub exclude: Vec<String>,
+}
+
+/// Shapes of the views (tables, buttons, fields): each theme has its own;
+/// a value set here replaces the theme's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StyleConfig {
+    /// "compact" | "comfortable"; unset: the theme's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    /// Corner radius of buttons and fields, as a fraction of their height (0–0.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    /// Lines in tables: "all" | "rows" | "none".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_lines: Option<String>,
+    /// Every other table row a shade lighter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zebra: Option<bool>,
+    /// Labels, buttons and lists in the system font (true) or the terminal's (false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proportional: Option<bool>,
+    /// Buttons with a 1 px border.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button_border: Option<bool>,
+    /// What the title bar shows: "title" (the tab's) | "status" (project, branch, tab and buttons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub titlebar: Option<String>,
+    /// How the sidebar starts: "list" | "rail" (folded to icons; ⌘\ switches).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<String>,
 }
 
 /// Run / debug configurations.
@@ -75,6 +107,10 @@ pub enum IconSet {
     Wicterm,
     /// Plain Unicode symbols, no Nerd Font needed.
     Unicode,
+    /// wicterm's own drawn icons (thin lines, colour badges for files and
+    /// database objects); no Nerd Font needed. `auto` picks it with the
+    /// "nativo" theme.
+    Nativo,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -164,9 +200,10 @@ pub struct WindowConfig {
     /// Dock icon: "<mountain>-<style>", mountains mulhacen, teide, aneto,
     /// cervino; styles alba, noche, minimo (`wicterm icon` lists them).
     pub icon: String,
-    /// Look of the window: "wicterm" (graphite, file tabs in the title bar) or
-    /// "classic" (blue-grey, file tabs above the editor). `[colors]` overrides the
-    /// theme's colours one by one.
+    /// Look of the window: "wicterm" (graphite, file tabs in the title bar),
+    /// "classic" (blue-grey, file tabs above the editor) or "nativo" (macOS
+    /// app look: blue accent, roomier tables). `[colors]` overrides the
+    /// theme's colours one by one, `[style]` its shapes.
     pub theme: ThemeName,
 }
 
@@ -176,6 +213,7 @@ pub enum ThemeName {
     #[default]
     Wicterm,
     Classic,
+    Nativo,
 }
 
 impl ThemeName {
@@ -373,6 +411,7 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             editor: EditorConfig::default(),
             colors: ColorsConfig::default(),
+            style: StyleConfig::default(),
             updates: UpdatesConfig::default(),
             ai: AiConfig::default(),
             icons: IconsConfig::default(),
@@ -453,7 +492,20 @@ impl ColorsConfig {
         match theme {
             ThemeName::Wicterm => Self::graphite(),
             ThemeName::Classic => Self::classic(),
+            ThemeName::Nativo => Self::nativo(),
         }
+    }
+
+    /// Graphite with a blue accent and blue selection (the "nativo" theme).
+    fn nativo() -> Self {
+        let mut c = Self::graphite();
+        c.background = "#111112".into();
+        c.selection = "#2a3a55".into();
+        c.sidebar_background = "#161618".into();
+        c.sidebar_active = "#2a3a55".into();
+        c.sidebar_muted = "#8e8e98".into();
+        c.accent = "#7ab0f5".into();
+        c
     }
 
     /// Neutral greys with near-white highlights (the "wicterm" theme).
@@ -634,6 +686,7 @@ impl Config {
             ("cmd+shift+l", "toggle_logs"),
             ("cmd+shift+t", "toggle_tests"),
             ("cmd+shift+d", "toggle_docker"),
+            ("cmd+shift+b", "toggle_db"),
             ("ctrl+shift+r", "run_tests"),
             ("cmd+shift+r", "run"),
             ("cmd+f2", "run_stop"),
@@ -651,6 +704,9 @@ impl Config {
             ("cmd+shift+c", "copy_last_output"),
             ("cmd+e", "toggle_files"),
             ("cmd+shift+e", "toggle_sidebar_position"),
+            ("cmd+\\", "toggle_sidebar_rail"),
+            // ⌘\ needs ⌥ on some layouts (Spanish): this one works on all.
+            ("cmd+alt+b", "toggle_sidebar_rail"),
             ("cmd+o", "sessions"),
             ("cmd+shift+n", "new_session"),
             ("cmd+d", "detach"),
@@ -971,7 +1027,7 @@ mod tests {
         assert!(keys.iter().all(|k| k.section != "keybindings" && !k.value.contains("00000")));
         assert!(sections.iter().any(|s| s.name == "font.files"));
         let set = get("icons", "set").unwrap();
-        assert_eq!(set.values, ["\"auto\"", "\"wicterm\"", "\"devicons\"", "\"material\"", "\"vscode\"", "\"unicode\""]);
+        assert_eq!(set.values, ["\"auto\"", "\"nativo\"", "\"wicterm\"", "\"devicons\"", "\"material\"", "\"vscode\"", "\"unicode\""]);
         assert_eq!(get("sidebar", "visible").unwrap().values, ["true", "false"]);
         assert_eq!(get("sidebar", "position").unwrap().values, ["\"left\"", "\"right\""]);
         assert!(get("sidebar", "panel").unwrap().values.contains(&"\"usages\"".to_string()));

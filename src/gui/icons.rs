@@ -18,6 +18,7 @@ pub enum Set {
     Vscode,
     Wicterm,
     Unicode,
+    Nativo,
 }
 
 /// Glyph of each icon in the Nerd Font sets: [devicons, material, vscode, wicterm].
@@ -106,14 +107,18 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("rerun", ["\u{f01e}", "\u{f0450}", "\u{eb37}", "\u{f0450}"]), // md-refresh, cod-refresh, md-refresh
 ];
 
+#[derive(Clone, Copy)]
 pub struct Icons {
     pub set: Set,
 }
 
 impl Icons {
     /// The set to draw with: `want`, or Unicode when no Nerd Font can draw it.
-    pub fn new(want: IconSet, nerd_font: bool) -> Self {
+    /// `nativo_theme`: `auto` means the drawn "nativo" icons.
+    pub fn new(want: IconSet, nerd_font: bool, nativo_theme: bool) -> Self {
         let set = match want {
+            IconSet::Nativo => Set::Nativo,
+            IconSet::Auto if nativo_theme => Set::Nativo,
             _ if !nerd_font => Set::Unicode,
             IconSet::Auto | IconSet::Devicons => Set::Devicons,
             IconSet::Material => Set::Material,
@@ -132,6 +137,7 @@ impl Icons {
     /// Icon `key` in this set; `plain` in the Unicode one.
     fn g(&self, key: &str, plain: &'static str) -> &'static str {
         let col = match self.set {
+            Set::Nativo => return super::nicons::glyph(nativo_name(key)).unwrap_or(plain),
             Set::Devicons => 0,
             Set::Material => 1,
             Set::Vscode => 2,
@@ -191,6 +197,11 @@ impl Icons {
         self.g("docker", "◫")
     }
 
+    /// The database view (title bar button).
+    pub fn database(&self) -> &'static str {
+        self.g("proc_database", "⛁")
+    }
+
     /// Show / hide the sidebar (title bar button).
     pub fn sidebar(&self) -> &'static str {
         self.g("sidebar", "\u{2261}")
@@ -223,6 +234,26 @@ impl Icons {
         if !self.nerd() {
             return (if is_shell(&n) { "›" } else { "◆" }, None);
         }
+        if self.set == Set::Nativo {
+            // Monochrome line icons: the tab's colour, not the program's.
+            let key = match n.as_str() {
+                s if is_shell(s) => "proc_shell",
+                "nvim" | "vim" | "vi" | "hx" | "helix" | "emacs" | "nano" | "micro" => "proc_editor",
+                "ssh" | "mosh" | "mosh-client" => "proc_ssh",
+                "node" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "python" | "python3" | "ipython" | "uv" | "pip" => "proc_python",
+                "cargo" | "rustc" | "rust-analyzer" | "go" | "make" | "just" | "cmake" | "ninja" => "proc_build",
+                "git" | "lazygit" | "tig" | "gh" => "proc_git",
+                "docker" | "lazydocker" | "docker-compose" => "proc_docker",
+                "kubectl" | "k9s" => "proc_kube",
+                "htop" | "btop" | "top" | "btm" => "proc_monitor",
+                "less" | "man" | "bat" | "more" => "proc_pager",
+                "psql" | "mysql" | "sqlite3" | "redis-cli" => "proc_database",
+                "claude" => "proc_claude",
+                s if super::watch::is_version_name(s) => "proc_claude",
+                _ => "proc_other",
+            };
+            return (self.g(key, "◆"), None);
+        }
         let (key, color) = match n.as_str() {
             s if is_shell(s) => ("proc_shell", None),
             "nvim" | "vim" | "vi" => ("proc_vim", Some("#57a143")),
@@ -254,7 +285,101 @@ impl Icons {
             return ("·", None);
         }
         let (key, color) = file_kind(name);
+        if self.set == Set::Nativo {
+            // A badge: it carries its own colour.
+            let badge = super::nicons::glyph(&format!("f_{key}")).or_else(|| super::nicons::glyph("f_file"));
+            return (badge.unwrap_or("·"), None);
+        }
         (self.g(key, "·"), color)
+    }
+
+    /// The badge of a database object (relkind: r table, v view, m
+    /// materialized view, p partitioned, f foreign); None outside "nativo".
+    pub fn db_object(&self, kind: char) -> Option<&'static str> {
+        if self.set != Set::Nativo {
+            return None;
+        }
+        super::nicons::glyph(match kind {
+            'v' => "db_view",
+            'm' => "db_matview",
+            'p' => "db_partition",
+            'f' => "db_foreign",
+            _ => "db_table",
+        })
+    }
+
+    /// The "nativo" icon of a button by its label, and the label to show
+    /// after it (the leading symbol the label had for the other sets goes).
+    pub fn for_label<'a>(&self, label: &'a str) -> Option<(&'static str, &'a str)> {
+        if self.set != Set::Nativo {
+            return None;
+        }
+        // A leading symbol replaced by the icon.
+        const LEAD: &[(&str, &str)] = &[
+            ("◂ ", "back"), ("› New query", "new_query"), ("› Console", "terminal"), ("↻", "refresh"), ("✕ ", "trash"),
+            ("✕", "close"), ("+ Row", "add_row"), ("+ Key", "plus"), ("+ Add", "plus"), ("+ New", "plus"), ("▶", "play"),
+            ("■", "stop"), ("❚❚", "pause"), ("≡ ", "logs"), ("›_ ", "terminal"), ("↗ ", "external"), ("▲ ", "up"),
+            ("▼ ", "down"), ("⤓ ", "download"), ("✎ ", "editor"),
+        ];
+        if label == "‹" || label == "›" {
+            return super::nicons::glyph(if label == "‹" { "back" } else { "next" }).map(|g| (g, ""));
+        }
+        for (lead, name) in LEAD {
+            if label.starts_with(lead) {
+                let sym = lead.split(' ').next().unwrap_or(lead);
+                let rest = label[sym.len()..].trim_start();
+                return super::nicons::glyph(name).map(|g| (g, rest));
+            }
+        }
+        // A word: the icon goes before it.
+        const WORD: &[(&str, &str)] = &[
+            ("Delete", "trash"), ("Discard", "undo"), ("Commit", "check"), ("Apply", "check"), ("Copy", "copy"),
+            ("Terminal", "terminal"), ("Rename", "editor"), ("TTL", "history"), ("Prune", "trash"), ("Kill", "close"),
+            ("Force Remove", "trash"), ("Containers", "container"), ("Images", "layers"), ("Volumes", "volume"),
+            ("Networks", "network"), ("Edit connection", "editor"), ("Retry", "refresh"),
+        ];
+        WORD.iter().find(|(w, _)| label.starts_with(w)).and_then(|(_, name)| super::nicons::glyph(name)).map(|g| (g, label))
+    }
+
+    /// A drawn "nativo" icon by name (`nicons`); None in the other sets.
+    pub fn nativo(&self, name: &str) -> Option<&'static str> {
+        if self.set == Set::Nativo { super::nicons::glyph(name) } else { None }
+    }
+}
+
+/// The drawn icon standing for a key of `TABLE` in the "nativo" set.
+fn nativo_name(key: &str) -> &'static str {
+    match key {
+        "folder" => "folder",
+        "folder_open" => "folder_open",
+        "panel_files" => "files",
+        "panel_outline" => "outline",
+        "panel_history" => "history",
+        "panel_git" => "branch",
+        "panel_review" => "review",
+        "panel_usages" => "usages",
+        "panel_debug" => "debug",
+        "settings" => "settings",
+        "terminal" => "terminal",
+        "sidebar" => "sidebar",
+        "search" => "search",
+        "new_tab" => "plus",
+        "stop" => "stop",
+        "play" => "play",
+        "rerun" => "refresh",
+        "docker" | "proc_docker" => "container",
+        "proc_database" => "database",
+        "proc_shell" | "proc_other" => "shell",
+        "proc_editor" | "proc_vim" | "proc_helix" | "proc_emacs" => "editor",
+        "proc_ssh" => "remote",
+        "proc_python" | "proc_node" => "repl",
+        "proc_build" | "proc_rust" | "proc_go" => "play",
+        "proc_git" => "branch",
+        "proc_kube" => "network",
+        "proc_monitor" => "gauge",
+        "proc_pager" => "logs",
+        "proc_claude" => "agent",
+        _ => "more",
     }
 }
 
@@ -318,6 +443,17 @@ fn file_kind(name: &str) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// Keys of `TABLE` that are only file kinds (no interface icon), and only
+/// interface icons (no file kind), for the "nativo" test.
+#[cfg(test)]
+const TABLE_FILE_ONLY: &[&str] = &[
+    "rust", "python", "javascript", "typescript", "react", "go", "c", "cpp", "swift", "java", "kotlin", "ruby", "lua", "zig", "php",
+    "html", "css", "vue", "svelte", "json", "config", "xml", "markdown", "text", "shell", "lock", "image", "video", "audio", "pdf",
+    "archive", "database", "shader", "model", "table", "word", "font", "git", "makefile", "license", "readme", "npm", "env", "file",
+];
+#[cfg(test)]
+const TABLE_UI_ONLY: &[&str] = &["folder", "folder_open", "settings", "terminal", "sidebar", "search", "new_tab", "stop", "play", "rerun"];
+
 pub fn is_shell(n: &str) -> bool {
     matches!(n, "zsh" | "bash" | "fish" | "sh" | "dash" | "nu" | "login" | "")
 }
@@ -344,13 +480,32 @@ mod tests {
     }
 
     #[test]
+    fn nativo_draws_every_icon() {
+        for (key, _) in TABLE {
+            if !TABLE_FILE_ONLY.contains(key) {
+                assert!(nativo_name(key) != "more" && super::super::nicons::glyph(nativo_name(key)).is_some(), "{key}");
+            }
+        }
+        for (key, _) in TABLE.iter().filter(|(k, _)| !k.starts_with("proc_") && !k.starts_with("panel_")) {
+            if TABLE_UI_ONLY.contains(key) {
+                continue;
+            }
+            assert!(super::super::nicons::glyph(&format!("f_{key}")).is_some(), "f_{key}");
+        }
+        let ic = Icons::new(IconSet::Auto, false, true);
+        assert!(ic.nerd() && ic.db_object('v').is_some());
+        assert_ne!(ic.file("a.rs").0, ic.file("b.py").0);
+        assert!(Icons::new(IconSet::Auto, true, false).db_object('r').is_none());
+    }
+
+    #[test]
     fn sets_differ_and_fall_back_without_a_nerd_font() {
-        let file = |set, nerd| Icons::new(set, nerd).file("main.py").0;
+        let file = |set, nerd| Icons::new(set, nerd, false).file("main.py").0;
         assert_eq!(file(IconSet::Auto, true), "\u{e73c}");
         assert_ne!(file(IconSet::Material, true), file(IconSet::Vscode, true));
-        assert_ne!(Icons::new(IconSet::Wicterm, true).folder(false), Icons::new(IconSet::Vscode, true).folder(false));
+        assert_ne!(Icons::new(IconSet::Wicterm, true, false).folder(false), Icons::new(IconSet::Vscode, true, false).folder(false));
         assert_eq!(file(IconSet::Material, false), "·");
-        assert_eq!(Icons::new(IconSet::Unicode, true).panel_git(), "⎇");
-        assert!(!Icons::new(IconSet::Vscode, false).nerd());
+        assert_eq!(Icons::new(IconSet::Unicode, true, false).panel_git(), "⎇");
+        assert!(!Icons::new(IconSet::Vscode, false, false).nerd());
     }
 }

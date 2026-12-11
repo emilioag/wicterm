@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use winit::event_loop::EventLoopProxy;
 
@@ -81,7 +81,7 @@ enum Pending {
 }
 
 struct Out {
-    stdin: ChildStdin,
+    stdin: Pipe,
     ready: bool,
     queue: Vec<Value>,
 }
@@ -116,6 +116,45 @@ struct Server {
     shared: Arc<Shared>,
     next_id: i64,
     open: HashSet<PathBuf>,
+}
+
+/// The server's stdin, written by a thread of its own. A blocking write on the
+/// UI thread could hang the window for good: when the server is busy its
+/// stdin pipe fills (a whole file in didChange is more than the pipe holds),
+/// the UI waits with `out` locked, the reader waits for `out` to answer a
+/// server request and stops reading stdout, and the server, blocked writing
+/// its stdout, never reads stdin again.
+struct Pipe {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl Pipe {
+    fn spawn(mut stdin: impl Write + Send + 'static, name: &str) -> Pipe {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let _ = std::thread::Builder::new().name(format!("lsp-in {name}")).spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if stdin.write_all(&msg).and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        Pipe { tx, buf: Vec::new() }
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.tx.send(std::mem::take(&mut self.buf)).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
 }
 
 fn write_msg(w: &mut impl Write, v: &Value) -> std::io::Result<()> {
@@ -396,7 +435,7 @@ impl Lsp {
             .ok()?;
         let in_container = docker.is_some();
         let shared = Arc::new(Shared {
-            out: Mutex::new(Out { stdin: child.stdin.take()?, ready: false, queue: Vec::new() }),
+            out: Mutex::new(Out { stdin: Pipe::spawn(child.stdin.take()?, &cmd[0]), ready: false, queue: Vec::new() }),
             pending: Mutex::new(HashMap::new()),
             utf8: Mutex::new(false),
             triggers: Mutex::new(Vec::new()),

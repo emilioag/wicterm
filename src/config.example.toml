@@ -34,7 +34,7 @@ option_as_alt = true
 # Styles: alba (dawn colours), noche (night, green terminal ridge), minimo
 # (plain silhouette). See them with `wicterm icon`.
 icon = "mulhacen-minimo"
-theme = "wicterm"      # "wicterm" (graphite, open files as tabs in the title bar) | "classic"
+theme = "wicterm"      # "wicterm" (graphite, open files as tabs in the title bar) | "classic" | "nativo" (blue accent, roomier tables)
 
 [sidebar]
 visible = true
@@ -88,13 +88,23 @@ command = ""           # or your own command: prompt on stdin, answer on stdout 
 language = "auto"      # language of the explanations ("auto" = the system's)
 
 [icons]                # one set everywhere: file tree, tabs, panels, title bar
-set = "auto"           # "auto" (devicons with a Nerd Font, else unicode) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
+set = "auto"           # "auto" (nativo with the "nativo" theme, else devicons with a Nerd Font, else unicode) | "nativo" (drawn line icons and colour badges, no Nerd Font needed) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
 
 [files]                # what the file tree and ⌘P leave out (a project's .wicterm/settings.toml adds its own)
 exclude = []           # glob patterns: "*.pyc", "__pycache__", "node_modules", "docs/build" (with "/": from the project root)
 
 [run]                  # run / debug configurations (title bar), in wicterm projects (folders with .wicterm/)
 detect = true          # detect what can run (FastAPI, Flask, Django, scripts, package.json…); false: only .wicterm/run.toml
+
+[style]                # shapes of the views (tables, buttons); unset: the theme's
+# density = "compact"    # "compact" | "comfortable"
+# radius = 0.25          # corner radius of buttons and fields, fraction of their height
+# grid_lines = "none"    # lines in tables: "all" | "rows" | "none"
+# zebra = false          # every other table row a shade lighter
+# proportional = false   # labels, buttons and lists in the system font (nativo: true)
+# button_border = false  # buttons with a 1 px border (nativo: true)
+# titlebar = "title"     # "title" (the tab's) | "status" (project · branch · tab, and buttons)
+# sidebar = "list"       # "list" | "rail" (folded to icons; cmd+\ switches)
 
 [colors]               # overrides the theme's colours; uncomment what you want to change
 scheme = "auto"        # "auto" (the window theme's) | "catppuccin-mocha" | "catppuccin-macchiato" | "catppuccin-frappe" | "catppuccin-latte" | "monokai" | "dracula" | "nord" | "gruvbox-dark" | "tokyo-night" | "one-dark" | "solarized-dark" | "rose-pine"

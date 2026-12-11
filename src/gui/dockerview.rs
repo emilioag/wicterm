@@ -901,6 +901,7 @@ impl App {
                 self.toggle_terminal();
             }
             self.dock.open = true;
+            self.db.open = false;
             self.focus_editor = false;
             if let Some(p) = &self.dock.poller {
                 p.kick();
@@ -1543,17 +1544,42 @@ impl App {
         let ty = |y: f32| y + ((bh - ch) / 2.0).round();
 
         // A button with a label; returns its rect.
+        let st = self.style;
+        let bpad = if st.proportional { (cw * 0.9).round() } else { cw };
+        let ic = self.icons(r);
+        let iw = (cw * 1.5).round();
+        let width = |r: &mut Renderer, label: &str| match ic.for_label(label) {
+            Some((_, "")) => iw + 1.2 * bpad,
+            Some((_, rest)) => iw + cw * 0.3 + r.ui_width(rest, false) + 2.0 * bpad,
+            None => r.ui_width(label, false) + 2.0 * bpad,
+        };
         let button = |r: &mut Renderer, hits: &mut Vec<(Rect, Hit)>, x: f32, y: f32, label: &str, on: bool, hit: DockHit, color: Rgba| -> Rect {
-            let n = label.chars().count() as f32;
-            let rect = Rect { x, y, w: (n + 2.0) * cw, h: bh };
+            let rect = Rect { x, y, w: width(r, label), h: bh };
             let hover = rect.contains(mx, my);
             let bg = if on { mix(th.bg, color, 0.22) } else if hover { mix(th.bg, th.fg, 0.10) } else { mix(th.bg, th.fg, 0.05) };
-            r.rrect(rect.x, rect.y, rect.w, rect.h, bh * 0.25, bg);
-            r.text(rect.x + cw, ty(y), label, if on { color } else { th.fg }, on, n as usize + 1);
+            let rad = bh * st.radius;
+            if st.bordered {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, rad, if on { mix(th.bg, color, 0.45) } else { mix(th.bg, th.fg, 0.14) });
+                r.rrect(rect.x + line, rect.y + line, rect.w - 2.0 * line, rect.h - 2.0 * line, (rad - line).max(0.0), bg);
+            } else {
+                r.rrect(rect.x, rect.y, rect.w, rect.h, rad, bg);
+            }
+            let fg = if on { color } else { th.fg };
+            match ic.for_label(label) {
+                Some((g, rest)) => {
+                    let ix = if rest.is_empty() { rect.x + (rect.w - iw) / 2.0 } else { rect.x + bpad };
+                    r.icon(ix, ty(y), iw, g, fg, 1.0);
+                    if !rest.is_empty() {
+                        r.ui_text(ix + iw + cw * 0.3, ty(y), rest, fg, false, rect.w);
+                    }
+                }
+                None => {
+                    r.ui_text(rect.x + bpad, ty(y), label, fg, on && !st.proportional, rect.w);
+                }
+            }
             hits.push((rect, Hit::Docker(hit)));
             rect
         };
-        let width = |label: &str| (label.chars().count() as f32 + 2.0) * cw;
 
         // ---- toolbar: sections on the left, buttons on the right
         let mut bx = x0;
@@ -1574,7 +1600,7 @@ impl App {
             }
             b
         };
-        let need: f32 = right.iter().map(|(t, ..)| width(t) + cw * 0.4).sum();
+        let need: f32 = right.iter().map(|(t, ..)| width(r, t) + cw * 0.4).sum();
         let two_rows = rx - need - cw * 20.0 < bx;
         let mut fy = y;
         if two_rows {
@@ -1582,7 +1608,7 @@ impl App {
             fy = y;
         }
         for (t, on, hit, col) in right {
-            rx -= width(&t);
+            rx -= width(r, &t);
             button(r, &mut hits, rx, y, &t, on, hit, col);
             rx -= cw * 0.4;
         }
@@ -1620,7 +1646,7 @@ impl App {
         if let Some(m) = message {
             let mut yy = y + ch;
             for (t, c) in m {
-                r.text(x0, yy, &t, c, false, cols);
+                r.label(x0, yy, &t, c, false, cols);
                 yy += ch * 1.2;
             }
             self.hits.extend(hits);
@@ -1676,6 +1702,7 @@ impl App {
     }
 
     fn draw_docker_table(&self, r: &mut Renderer, v: &mut DockerView, t: Rect, hits: &mut Vec<(Rect, Hit)>) {
+        let ic = self.icons(r);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (mx, my) = self.mouse;
@@ -1713,7 +1740,7 @@ impl App {
         let mut y = t.y;
         r.rect(t.x, y, t.w, rh, mix(th.bg, th.fg, 0.03));
         for (i, (title, wd)) in spec.iter().enumerate() {
-            r.text(col_x[i], y + off, title, muted, true, *wd);
+            r.label(col_x[i], y + off, title, muted, true, *wd);
         }
         y += rh;
 
@@ -1733,7 +1760,7 @@ impl App {
             } else {
                 "Nothing matches the filter."
             };
-            r.text(x0, y + ch, msg, muted, false, cols);
+            r.label(x0, y + ch, msg, muted, false, cols);
             return;
         }
         let mut row_hits: Vec<(Rect, Hit)> = Vec::new();
@@ -1763,7 +1790,7 @@ impl App {
             };
             match *row {
                 Row::Standalone => {
-                    r.text(x0, ty, "Standalone containers", muted, true, cols);
+                    r.label(x0, ty, "Standalone containers", muted, true, cols);
                     y += rh;
                     continue;
                 }
@@ -1796,7 +1823,7 @@ impl App {
                     let nw = spec[0].1;
                     r.text(x0, ty, arrow, muted, false, 1);
                     r.text(x0 + cw * 2.0, ty, "●", col, false, 1);
-                    r.text(x0 + cw * 4.0, ty, &fit(&st.name, nw.saturating_sub(4)), th.fg, true, nw.saturating_sub(4));
+                    r.label(x0 + cw * 4.0, ty, &fit(&st.name, nw.saturating_sub(4)), th.fg, true, nw.saturating_sub(4));
                     let _ = name;
                     let n = kids.len();
                     cells.push((String::new(), th.fg));
@@ -1815,10 +1842,11 @@ impl App {
                     let nw = spec[0].1.saturating_sub(indent as usize + 2);
                     r.text(x0 + cw * indent, ty, "●", dot(&c.state, &c.status), false, 1);
                     let label = if nested && !c.service.is_empty() { c.service.clone() } else { c.name.clone() };
-                    let used = r.text(x0 + cw * (indent + 2.0), ty, &fit(&label, nw), th.fg, false, nw);
+                    let used_px = r.label(x0 + cw * (indent + 2.0), ty, &fit(&label, nw), th.fg, false, nw);
+                    let used = (used_px / cw).ceil() as usize;
                     if nested && c.service != c.name && used + 2 < nw {
                         let rest = nw - used - 1;
-                        r.text(x0 + cw * (indent + 3.0 + used as f32), ty, &fit(&c.name, rest), muted, false, rest);
+                        r.label(x0 + cw * (indent + 2.0) + used_px + cw, ty, &fit(&c.name, rest), muted, false, rest);
                     }
                     let st = v.stats.get(&c.id).cloned().unwrap_or_default();
                     let running = c.state == "running";
@@ -1840,7 +1868,7 @@ impl App {
                     let users = v.image_users(im);
                     let nw = spec[0].1;
                     let dangling = im.repo == "<none>";
-                    r.text(x0, ty, &fit(&im.name(), nw), if dangling { muted } else { th.fg }, false, nw);
+                    r.label(x0, ty, &fit(&im.name(), nw), if dangling { muted } else { th.fg }, false, nw);
                     cells.push((String::new(), th.fg));
                     for (title, _) in spec.iter().skip(1) {
                         cells.push(match *title {
@@ -1858,7 +1886,7 @@ impl App {
                 Row::Volume(i) => {
                     let vol = &snap.volumes[i];
                     let nw = spec[0].1;
-                    r.text(x0, ty, &fit(&vol.name, nw), th.fg, false, nw);
+                    r.label(x0, ty, &fit(&vol.name, nw), th.fg, false, nw);
                     cells.push((String::new(), th.fg));
                     for (title, _) in spec.iter().skip(1) {
                         cells.push(match *title {
@@ -1872,7 +1900,7 @@ impl App {
                     let n = &snap.networks[i];
                     let nw = spec[0].1;
                     let label = if n.internal { format!("{} (internal)", n.name) } else { n.name.clone() };
-                    r.text(x0, ty, &fit(&label, nw), if n.builtin() { muted } else { th.fg }, false, nw);
+                    r.label(x0, ty, &fit(&label, nw), if n.builtin() { muted } else { th.fg }, false, nw);
                     cells.push((String::new(), th.fg));
                     for (title, _) in spec.iter().skip(1) {
                         cells.push(match *title {
@@ -1887,7 +1915,7 @@ impl App {
             }
             for (ci, (text, color)) in cells.iter().enumerate().skip(1) {
                 if ci < spec.len() {
-                    r.text(col_x[ci], ty, &fit(text, spec[ci].1), *color, false, spec[ci].1);
+                    r.label(col_x[ci], ty, &fit(text, spec[ci].1), *color, false, spec[ci].1);
                 }
             }
             row_hits.push((rect, Hit::Docker(DockHit::Row(key.clone()))));
@@ -1913,8 +1941,13 @@ impl App {
                     };
                     r.rrect(b.x, b.y, b.w, b.h, b.h * 0.25, if over { mix(th.bg, col, 0.25) } else { mix(th.bg, th.fg, 0.08) });
                     let g = a.glyph();
-                    let gw = g.chars().count() as f32 * cw;
-                    r.text(b.x + (b.w - gw) / 2.0, ty, g, col, false, 2);
+                    match ic.for_label(a.label()) {
+                        Some((icon, _)) => r.icon(b.x, ty, b.w, icon, col, 1.0),
+                        None => {
+                            let gw = g.chars().count() as f32 * cw;
+                            r.text(b.x + (b.w - gw) / 2.0, ty, g, col, false, 2);
+                        }
+                    }
                     btn_hits.push((b, Hit::Docker(DockHit::Act(a, key.clone()))));
                     bx += bw + gap;
                 }
@@ -1933,6 +1966,7 @@ impl App {
     }
 
     fn draw_docker_detail(&self, r: &mut Renderer, v: &mut DockerView, d: Rect, hits: &mut Vec<(Rect, Hit)>) {
+        let ic = self.icons(r);
         let th = &self.theme;
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let (mx, my) = self.mouse;
@@ -1954,7 +1988,7 @@ impl App {
             Row::Network(i) => (snap.networks[i].name.clone(), "Network"),
             Row::Standalone => return,
         };
-        r.text(x0, y, kind, muted, false, cols);
+        r.label(x0, y, kind, muted, false, cols);
         let close = Rect { x: d.x + d.w - pad - cw * 2.0, y: y - ch * 0.2, w: cw * 2.4, h: ch * 1.4 };
         if close.contains(mx, my) {
             r.rrect(close.x, close.y, close.w, close.h, ch * 0.3, mix(th.bg, th.fg, 0.1));
@@ -1962,7 +1996,7 @@ impl App {
         r.text(close.x + cw * 0.7, y, "✕", muted, false, 1);
         hits.push((close, Hit::Docker(DockHit::DetailClose)));
         y += ch * 1.3;
-        r.text(x0, y, &fit(&title, cols), th.fg, true, cols);
+        r.label(x0, y, &fit(&title, cols), th.fg, true, cols);
         y += ch * 1.6;
 
         // Actions, wrapped.
@@ -1970,7 +2004,10 @@ impl App {
         let mut bx = x0;
         for a in v.actions(row) {
             let label = a.label();
-            let bw = (label.chars().count() as f32 + 2.0) * cw;
+            let icon = ic.for_label(label);
+            let text = icon.map(|(_, rest)| rest).unwrap_or(label);
+            let lead = if icon.is_some() { (cw * 1.8).round() } else { 0.0 };
+            let bw = (r.ui_width(text, false) + 2.0 * cw + lead).round();
             if bx > x0 && bx + bw > d.x + d.w - pad {
                 bx = x0;
                 y += bh + ch * 0.35;
@@ -1983,7 +2020,10 @@ impl App {
                 _ => th.fg,
             };
             r.rrect(b.x, b.y, b.w, b.h, bh * 0.25, if over { mix(th.bg, col, 0.22) } else { mix(th.bg, th.fg, 0.07) });
-            r.text(b.x + cw, y + ((bh - ch) / 2.0).round(), label, col, false, label.chars().count());
+            if let Some((g, _)) = icon {
+                r.icon(b.x + cw * 0.6, y + ((bh - ch) / 2.0).round(), cw * 1.5, g, col, 1.0);
+            }
+            r.ui_text(b.x + cw + lead, y + ((bh - ch) / 2.0).round(), text, col, false, bw);
             hits.push((b, Hit::Docker(DockHit::Act(a, key.clone()))));
             bx += bw + cw * 0.5;
         }
@@ -2065,19 +2105,19 @@ impl App {
         for item in list.iter().skip(v.detail_scroll).take(fit_lines) {
             match item {
                 L::Kv(k, val) => {
-                    r.text(x0, y, k, muted, false, kw);
+                    r.label(x0, y, k, muted, false, kw);
                     let n = cols.saturating_sub(kw + 1);
                     r.text(x0 + (kw as f32 + 1.0) * cw, y, &fit(val, n), th.fg, false, n);
                 }
                 L::Gap => {}
                 L::Head(h) => {
-                    r.text(x0, y, h, muted, true, cols);
+                    r.label(x0, y, h, muted, true, cols);
                     let crect = Rect { x: d.x + d.w - pad - cw * 6.0, y: y - ch * 0.15, w: cw * 6.0, h: ch * 1.3 };
                     let over = crect.contains(mx, my);
                     if over {
                         r.rrect(crect.x, crect.y, crect.w, crect.h, ch * 0.3, mix(th.bg, th.fg, 0.1));
                     }
-                    r.text(crect.x + cw, y, "Copy", if over { th.fg } else { muted }, false, 4);
+                    r.label(crect.x + cw, y, "Copy", if over { th.fg } else { muted }, false, 6);
                     hits.push((crect, Hit::Docker(DockHit::CopyDetail)));
                 }
                 L::Code(l) => {

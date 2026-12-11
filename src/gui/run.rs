@@ -1345,6 +1345,11 @@ impl App {
         block || proc_
     }
 
+    /// How many configurations' run tabs have something running.
+    pub(super) fn runs_running(&self) -> usize {
+        self.run.slots.values().filter(|s| self.tab_running(s.tab)).count()
+    }
+
     /// Something is running in the selected configuration's run tab.
     pub(super) fn run_running(&self) -> bool {
         self.run_tab_alive().is_some_and(|t| self.tab_running(t))
