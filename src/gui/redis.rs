@@ -208,11 +208,9 @@ pub fn args(parts: &[&str]) -> Vec<Vec<u8>> {
 
 impl Client {
     pub fn connect(spec: &ConnSpec, password: Option<&str>) -> Result<Client, String> {
-        let (tunnel, host, port) = if spec.ssh.trim().is_empty() {
-            (None, spec.host.clone(), spec.port)
-        } else {
-            let (t, p) = db::open_tunnel(spec)?;
-            (Some(t), "127.0.0.1".to_string(), p)
+        let (tunnel, host, port) = match db::open_tunnel(spec)? {
+            None => (None, spec.host.clone(), spec.port),
+            Some((t, p)) => (Some(t), "127.0.0.1".to_string(), p),
         };
         let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("error connecting to {host}:{port}: {e}"))?;

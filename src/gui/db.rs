@@ -26,36 +26,119 @@ const KEYCHAIN: &str = "wicterm-db";
 
 // ------------------------------------------------------------ connections
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Env {
-    #[default]
-    Local,
-    Dev,
-    Staging,
-    Production,
+/// A connection's label: its environment ("local", "dev", "staging",
+/// "production"…) or any other word. Free text: its colour and the
+/// production safeguards come from the words it has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Env(pub String);
+
+impl Default for Env {
+    fn default() -> Self {
+        Env("local".into())
+    }
 }
 
 impl Env {
-    pub const ALL: [Env; 4] = [Env::Local, Env::Dev, Env::Staging, Env::Production];
+    /// The labels the form offers before any other.
+    pub const SUGGESTED: [&str; 4] = ["local", "dev", "staging", "prod"];
+
+    pub fn label(&self) -> &str {
+        self.0.trim()
+    }
+
+    /// "prod", "production", "eu-prod"…: changes ask first, it opens read-only.
+    pub fn is_production(&self) -> bool {
+        let l = self.0.to_lowercase();
+        l.contains("prod") || l == "live"
+    }
+
+    /// Index into the theme's ANSI colours: red for production, yellow for
+    /// staging-like, blue for dev, green for local, else one from the text.
+    pub fn ansi(&self) -> usize {
+        let l = self.0.trim().to_lowercase();
+        let has = |ws: &[&str]| ws.iter().any(|w| l.contains(w));
+        if self.is_production() {
+            1
+        } else if has(&["stag", "stage", "pre", "uat", "qa", "test", "sandbox"]) {
+            3
+        } else if has(&["dev"]) {
+            4
+        } else if l.is_empty() || has(&["local"]) {
+            2
+        } else {
+            [5, 6, 4, 3][l.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % 4]
+        }
+    }
+}
+
+/// How the host is reached: directly, or after a step that opens a tunnel
+/// to it (or only prepares the way).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    #[default]
+    Direct,
+    /// `ssh -L` through a bastion.
+    Ssh,
+    /// AWS SSM port forwarding from an EC2 instance.
+    Ec2,
+    /// AWS SSM port forwarding from a running task of an ECS service.
+    Ecs,
+    /// A command of the user's: a tunnel while it runs, or a step before.
+    Script,
+}
+
+impl Via {
+    pub const ALL: [Via; 5] = [Via::Direct, Via::Ssh, Via::Ec2, Via::Ecs, Via::Script];
 
     pub fn label(self) -> &'static str {
         match self {
-            Env::Local => "local",
-            Env::Dev => "dev",
-            Env::Staging => "staging",
-            Env::Production => "production",
+            Via::Direct => "Direct",
+            Via::Ssh => "SSH",
+            Via::Ec2 => "AWS EC2",
+            Via::Ecs => "AWS ECS",
+            Via::Script => "Script",
         }
     }
 
-    /// Index into the theme's ANSI colours: green, blue, yellow, red.
-    pub fn ansi(self) -> usize {
+    pub fn aws(self) -> bool {
+        matches!(self, Via::Ec2 | Via::Ecs)
+    }
+}
+
+/// Where the password comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PwFrom {
+    /// Typed in the form, kept in the Keychain.
+    #[default]
+    Keychain,
+    /// An AWS Secrets Manager secret.
+    AwsSecret,
+    /// An IAM token (`aws rds generate-db-auth-token`), PostgreSQL.
+    AwsIam,
+    /// An environment variable of the ECS task (`via = "ecs"`).
+    TaskVar,
+    /// What a command prints.
+    Command,
+}
+
+impl PwFrom {
+    pub const ALL: [PwFrom; 5] = [PwFrom::Keychain, PwFrom::AwsSecret, PwFrom::AwsIam, PwFrom::TaskVar, PwFrom::Command];
+
+    pub fn label(self) -> &'static str {
         match self {
-            Env::Local => 2,
-            Env::Dev => 4,
-            Env::Staging => 3,
-            Env::Production => 1,
+            PwFrom::Keychain => "Keychain",
+            PwFrom::AwsSecret => "AWS secret",
+            PwFrom::AwsIam => "IAM",
+            PwFrom::TaskVar => "Task var",
+            PwFrom::Command => "Command",
         }
+    }
+
+    pub fn aws(self) -> bool {
+        matches!(self, PwFrom::AwsSecret | PwFrom::AwsIam | PwFrom::TaskVar)
     }
 }
 
@@ -145,9 +228,49 @@ pub struct ConnSpec {
     pub readonly: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub ssl: Ssl,
-    /// Reach the host through `ssh -L` on this "user@bastion[:port]".
+    /// How the host is reached; the fields of the others are kept.
+    #[serde(skip_serializing_if = "is_default")]
+    pub via: Via,
+    /// SSH: "user@bastion[:port]".
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ssh: String,
+    /// AWS EC2: the instance ("i-0abc…") that reaches the host.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ec2_instance: String,
+    /// AWS ECS: a running task of this service reaches the host.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ecs_cluster: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ecs_service: String,
+    /// The task's container (else the first running one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ecs_container: String,
+    /// The AWS CLI profile (else the default credentials).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub aws_profile: String,
+    /// The AWS region (else the profile's).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub aws_region: String,
+    /// Script: run with `sh -c` before connecting, with WICTERM_DB_HOST,
+    /// WICTERM_DB_PORT and WICTERM_LOCAL_PORT. While it runs and listens on
+    /// the local port it is the tunnel; when it ends well it was a step
+    /// before connecting to the host directly.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub script: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub password_from: PwFrom,
+    /// The secret (id or ARN): the password, or its `password` (and
+    /// `username`) when it is JSON like the ones RDS keeps.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub aws_secret: String,
+    /// The variable of the ECS task, read with ECS Exec (`printenv`): the
+    /// rights of a shell in the task, no others. A URL gives its user too
+    /// (the password is that user's) and its database when none is set.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub task_var: String,
+    /// A command whose output is the password (or a URL, as `task_var`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub password_command: String,
     /// A detected connection's password (saved ones: the Keychain).
     #[serde(skip)]
     pub password: Option<String>,
@@ -159,8 +282,12 @@ impl ConnSpec {
     /// "localhost:5432/api_dev".
     pub fn target(&self) -> String {
         let mut s = format!("{}:{}/{}", self.host, self.port, self.database);
-        if !self.ssh.is_empty() {
-            s.push_str(" · ssh");
+        match self.via {
+            Via::Direct => {}
+            Via::Ssh => s.push_str(" · ssh"),
+            Via::Ec2 => s.push_str(" · ec2"),
+            Via::Ecs => s.push_str(" · ecs"),
+            Via::Script => s.push_str(" · script"),
         }
         if self.ssl == Ssl::Require {
             s.push_str(" · tls");
@@ -171,7 +298,34 @@ impl ConnSpec {
     fn same_target(&self, o: &ConnSpec) -> bool {
         let local = |h: &str| matches!(h, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0");
         let host_eq = self.host == o.host || (local(&self.host) && local(&o.host));
-        host_eq && self.kind == o.kind && self.port == o.port && self.database == o.database && self.ssh == o.ssh
+        host_eq && self.kind == o.kind && self.port == o.port && self.database == o.database && self.via == o.via
+    }
+
+    /// Saved before `via`: an SSH tunnel when `ssh` is set.
+    fn normalize(&mut self) {
+        if self.via == Via::Direct && !self.ssh.trim().is_empty() {
+            self.via = Via::Ssh;
+        }
+    }
+
+    /// What is missing for `via` and `password_from`, the form's words.
+    pub fn check(&self) -> Result<(), String> {
+        let empty = |s: &String| s.trim().is_empty();
+        match self.via {
+            Via::Ssh if empty(&self.ssh) => return Err("SSH: the bastion (user@host)".into()),
+            Via::Ec2 if empty(&self.ec2_instance) => return Err("AWS EC2: the instance (i-…)".into()),
+            Via::Ecs if empty(&self.ecs_cluster) || empty(&self.ecs_service) => return Err("AWS ECS: the cluster and the service".into()),
+            Via::Script if empty(&self.script) => return Err("Script: the command to run".into()),
+            _ => {}
+        }
+        match self.password_from {
+            PwFrom::AwsSecret if empty(&self.aws_secret) => Err("AWS secret: its id or ARN".into()),
+            PwFrom::AwsIam if self.kind != Kind::Postgres => Err("IAM tokens are for PostgreSQL".into()),
+            PwFrom::TaskVar if self.via != Via::Ecs => Err("a task variable needs AWS ECS in Via".into()),
+            PwFrom::TaskVar if empty(&self.task_var) => Err("Task variable: its name".into()),
+            PwFrom::Command if empty(&self.password_command) => Err("Command: what prints the password".into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -192,7 +346,10 @@ pub fn store_path() -> PathBuf {
 pub fn load_saved() -> Vec<ConnSpec> {
     let Ok(text) = std::fs::read_to_string(store_path()) else { return Vec::new() };
     match toml::from_str::<Store>(&text) {
-        Ok(s) => s.conns,
+        Ok(mut s) => {
+            s.conns.iter_mut().for_each(ConnSpec::normalize);
+            s.conns
+        }
         Err(e) => {
             log::warn!("db.toml: {e}");
             Vec::new()
@@ -493,6 +650,19 @@ fn compose_services(text: &str, env: &HashMap<String, String>) -> Vec<(String, K
 
 /// The connections a project declares: database URLs in its .env files and
 /// PostgreSQL services of its compose files (with their published port).
+/// The files the connection list comes from: the saved connections and
+/// those `detect` reads in the project.
+pub fn sources(root: Option<&Path>) -> Vec<PathBuf> {
+    let mut v = vec![store_path()];
+    if let Some(root) = root {
+        v.extend(DETECT_ENV.iter().map(|f| root.join(f)));
+        v.extend(super::docker::compose_file(root));
+    }
+    v
+}
+
+const DETECT_ENV: [&str; 3] = [".env", ".env.local", ".env.development"];
+
 pub fn detect(root: &Path) -> Vec<ConnSpec> {
     let project = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
     let mut env = HashMap::new();
@@ -505,7 +675,7 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
             out.push(c);
         }
     };
-    for f in [".env", ".env.local", ".env.development"] {
+    for f in DETECT_ENV {
         let Ok(text) = std::fs::read_to_string(root.join(f)) else { continue };
         let vars = parse_env(&text);
         let mut keys: Vec<&String> = vars.keys().collect();
@@ -850,18 +1020,116 @@ fn err_text(e: &postgres::Error) -> String {
 
 // ------------------------------------------------------------------ worker
 
-/// `ssh -N -L` to reach the host; killed when dropped.
-pub struct Tunnel(Child);
+/// `ssh -N -L` or `aws ssm start-session` to reach the host; killed when
+/// dropped. The AWS CLI runs the Session Manager plugin as a child: the
+/// whole process group goes.
+pub struct Tunnel {
+    child: Child,
+    group: bool,
+}
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.group {
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-pub fn open_tunnel(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
-    let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
+fn free_port() -> Result<u16, String> {
+    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+/// The tunnel `via` opens to the spec's host and port, and the local port
+/// it listens on; None to go to the host itself (direct, or a script that
+/// only prepared the way).
+pub fn open_tunnel(spec: &ConnSpec) -> Result<Option<(Tunnel, u16)>, String> {
+    spec.check()?;
+    match spec.via {
+        Via::Direct => Ok(None),
+        Via::Ssh => open_ssh(spec).map(Some),
+        Via::Ec2 | Via::Ecs => open_ssm(spec).map(Some),
+        Via::Script => open_script(spec),
+    }
+}
+
+/// `sh -c` on the login PATH, with the host, its port and a local port to
+/// listen on in the environment.
+fn shell(spec: &ConnSpec, script: &str, local_port: u16) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c")
+        .arg(script)
+        .env("PATH", super::lsp::login_path())
+        .env("WICTERM_DB_HOST", &spec.host)
+        .env("WICTERM_DB_PORT", spec.port.to_string())
+        .env("WICTERM_LOCAL_PORT", local_port.to_string())
+        .stdin(Stdio::null());
+    c
+}
+
+/// The last lines a command wrote to stderr, for a message.
+fn tail(s: &str) -> String {
+    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines[lines.len().saturating_sub(3)..].join(" · ")
+}
+
+/// Read a pipe on a thread as it comes (a full pipe blocks the writer).
+fn drain(r: Option<impl std::io::Read + Send + 'static>) -> Arc<Mutex<String>> {
+    let text = Arc::new(Mutex::new(String::new()));
+    if let Some(mut r) = r {
+        let text = text.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                text.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+    }
+    text
+}
+
+/// The user's script: the tunnel while it runs and listens on
+/// WICTERM_LOCAL_PORT; when it ends well first, a step before connecting
+/// (to the local port if something listens there now, else to the host).
+fn open_script(spec: &ConnSpec) -> Result<Option<(Tunnel, u16)>, String> {
+    use std::os::unix::process::CommandExt;
+    let port = free_port()?;
+    let child = shell(spec, &spec.script, port)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("script: {e}"))?;
+    let mut t = Tunnel { child, group: true };
+    let err = drain(t.child.stderr.take());
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().map_err(|_| "bad port".to_string())?;
+    let listening = || TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
+    let until = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < until {
+        if let Ok(Some(st)) = t.child.try_wait() {
+            std::thread::sleep(Duration::from_millis(100));
+            let e = err.lock().unwrap().clone();
+            if !st.success() {
+                return Err(format!("Script failed ({st}){}", if e.trim().is_empty() { String::new() } else { format!(": {}", tail(&e)) }));
+            }
+            // Ended well: a step before, or a tunnel that went to the background.
+            return Ok(listening().then_some((t, port)));
+        }
+        if listening() {
+            return Ok(Some((t, port)));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err("Script: it neither ended nor listened on $WICTERM_LOCAL_PORT in 2 minutes".into())
+}
+
+fn open_ssh(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
+    let port = free_port()?;
     let (dest, ssh_port) = match spec.ssh.rsplit_once(':') {
         Some((d, p)) if p.chars().all(|c| c.is_ascii_digit()) => (d.to_string(), p.to_string()),
         _ => (spec.ssh.clone(), "22".into()),
@@ -876,13 +1144,13 @@ pub fn open_tunnel(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("ssh: {e}"))?;
-    let mut t = Tunnel(child);
+    let mut t = Tunnel { child, group: false };
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().map_err(|_| "bad port".to_string())?;
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
-        if let Ok(Some(st)) = t.0.try_wait() {
+        if let Ok(Some(st)) = t.child.try_wait() {
             let mut err = String::new();
-            if let Some(mut e) = t.0.stderr.take() {
+            if let Some(mut e) = t.child.stderr.take() {
                 use std::io::Read;
                 let _ = e.read_to_string(&mut err);
             }
@@ -894,6 +1162,288 @@ pub fn open_tunnel(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
         std::thread::sleep(Duration::from_millis(150));
     }
     Err(format!("ssh {dest}: the tunnel did not open in 15 s"))
+}
+
+/// `aws …` with the spec's profile and region, found on the login PATH.
+fn aws(spec: &ConnSpec) -> Command {
+    let mut c = Command::new("aws");
+    c.env("PATH", super::lsp::login_path()).env("AWS_PAGER", "").stdin(Stdio::null());
+    if !spec.aws_profile.trim().is_empty() {
+        c.args(["--profile", spec.aws_profile.trim()]);
+    }
+    if !spec.aws_region.trim().is_empty() {
+        c.args(["--region", spec.aws_region.trim()]);
+    }
+    c
+}
+
+/// What went wrong with the AWS CLI, with what to do when it is known.
+fn aws_error(stderr: &str, spec: &ConnSpec) -> String {
+    let e = stderr.trim();
+    let low = e.to_lowercase();
+    let profile = if spec.aws_profile.trim().is_empty() { String::new() } else { format!(" --profile {}", spec.aws_profile.trim()) };
+    if low.contains("sso") && (low.contains("expired") || low.contains("token") || low.contains("login")) {
+        format!("The AWS SSO session has expired: run `aws sso login{profile}` in a terminal and connect again.")
+    } else if low.contains("sessionmanagerplugin is not found") || low.contains("session-manager-plugin") && low.contains("not found") {
+        "The AWS Session Manager plugin is not installed: `brew install --cask session-manager-plugin`.".into()
+    } else if low.contains("could not be found") && low.contains("profile") {
+        format!("AWS: {}", e.lines().last().unwrap_or(e))
+    } else {
+        format!("AWS: {}", e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("failed"))
+    }
+}
+
+fn aws_out(spec: &ConnSpec, args: &[&str]) -> Result<String, String> {
+    let out = aws(spec).args(args).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { "The AWS CLI is not installed: `brew install awscli`.".to_string() } else { format!("aws: {e}") }
+    })?;
+    if !out.status.success() {
+        return Err(aws_error(&String::from_utf8_lossy(&out.stderr), spec));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A running ECS task's container.
+#[derive(Debug, PartialEq)]
+struct EcsTask {
+    cluster: String,
+    arn: String,
+    container: String,
+    runtime: String,
+}
+
+impl EcsTask {
+    /// How SSM names it: `ecs:<cluster>_<task id>_<runtime id>`.
+    fn ssm_target(&self) -> String {
+        let task = self.arn.rsplit('/').next().unwrap_or(&self.arn);
+        format!("ecs:{}_{task}_{}", self.cluster, self.runtime)
+    }
+}
+
+/// The container named (else the first that has a runtime id) of a task,
+/// from `describe-tasks`' containers.
+fn pick_container(cluster: &str, task_arn: &str, containers: &str, container: Option<&str>) -> Result<EcsTask, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(containers).map_err(|e| format!("aws ecs describe-tasks: {e}"))?;
+    let runtime = |c: &serde_json::Value| c["runtimeId"].as_str().map(String::from);
+    let pick = match container {
+        Some(n) => list.iter().find(|c| c["name"] == n).ok_or_else(|| {
+            let names: Vec<&str> = list.iter().filter_map(|c| c["name"].as_str()).collect();
+            format!("the task has no container {n} (it has: {})", names.join(", "))
+        })?,
+        None => list.iter().find(|c| runtime(c).is_some()).ok_or("the task has no running container")?,
+    };
+    let rid = runtime(pick).ok_or_else(|| format!("container {} is not running", pick["name"].as_str().unwrap_or("?")))?;
+    Ok(EcsTask { cluster: cluster.into(), arn: task_arn.into(), container: pick["name"].as_str().unwrap_or_default().into(), runtime: rid })
+}
+
+/// The SSM target: the EC2 instance, or the ECS service's running task.
+fn ssm_target(spec: &ConnSpec) -> Result<String, String> {
+    match spec.via {
+        Via::Ec2 => Ok(spec.ec2_instance.trim().to_string()),
+        Via::Ecs => ecs_task(spec).map(|t| t.ssm_target()),
+        _ => Err("AWS: Via is neither EC2 nor ECS".into()),
+    }
+}
+
+/// The first running task of the ECS service.
+fn ecs_task(spec: &ConnSpec) -> Result<EcsTask, String> {
+    let (cluster, service) = (spec.ecs_cluster.trim(), spec.ecs_service.trim());
+    let container = Some(spec.ecs_container.trim()).filter(|c| !c.is_empty());
+    if cluster.is_empty() || service.is_empty() {
+        return Err("AWS ECS: the cluster and the service".into());
+    }
+    let arn = aws_out(spec, &["ecs", "list-tasks", "--cluster", cluster, "--service-name", service, "--desired-status", "RUNNING", "--query", "taskArns[0]", "--output", "text"])?;
+    if arn.is_empty() || arn == "None" {
+        return Err(format!("No running task of {service} in {cluster}"));
+    }
+    let containers = aws_out(spec, &["ecs", "describe-tasks", "--cluster", cluster, "--tasks", &arn, "--query", "tasks[0].containers", "--output", "json"])?;
+    pick_container(cluster, &arn, &containers, container)
+}
+
+/// Run `cmd` on a pseudo-terminal (the Session Manager plugin wants one) and
+/// return all it printed, at most `limit` long.
+fn run_in_pty(cmd: &mut Command, limit: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let (mut master, mut slave) = (0, 0);
+    // Wide, so a long value is not wrapped.
+    let mut ws = libc::winsize { ws_row: 50, ws_col: 4000, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
+        return Err(format!("openpty: {}", std::io::Error::last_os_error()));
+    }
+    let io = || unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+    let spawned = cmd.stdin(io()).stdout(io()).stderr(io()).process_group(0).spawn();
+    // Our ends of the terminal go, the Command's copies too: the reads end
+    // when the child's do.
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    unsafe { libc::close(slave) };
+    let mut out = unsafe { std::fs::File::from_raw_fd(master) };
+    let mut child = spawned.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { "The AWS CLI is not installed: `brew install awscli`.".to_string() } else { format!("aws: {e}") }
+    })?;
+    // Read as it comes: the reads end (EIO) when every writer is gone.
+    let (tx, rx) = channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        let _ = tx.send(all);
+    });
+    let until = Instant::now() + limit;
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if Instant::now() >= until {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer in {} s", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let bytes = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a command run through ECS Exec printed: the lines between the
+/// plugin's "Starting session" and "Exiting session", without terminal
+/// escapes. None when no session started.
+fn exec_output(raw: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                // CSI: ESC [ … final byte; else drop the next one.
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                } else {
+                    chars.next();
+                }
+            }
+            '\r' => {}
+            c => clean.push(c),
+        }
+    }
+    let lines: Vec<&str> = clean.lines().collect();
+    let start = lines.iter().position(|l| l.contains("Starting session with SessionId"))?;
+    let end = lines.iter().rposition(|l| l.contains("Exiting session with sessionId")).filter(|e| *e > start).unwrap_or(lines.len());
+    Some(lines[start + 1..end].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n"))
+}
+
+/// An environment variable of the ECS task's container, read with ECS
+/// Exec (the rights of a shell in the task, no others).
+fn task_env(spec: &ConnSpec, var: &str) -> Result<String, String> {
+    let ok = !var.is_empty() && !var.starts_with(|c: char| c.is_ascii_digit()) && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        return Err(format!("Task variable: \"{var}\" is not a variable name"));
+    }
+    if spec.via != Via::Ecs {
+        return Err("a task variable needs AWS ECS in Via".into());
+    }
+    let task = ecs_task(spec)?;
+    let command = format!("printenv {var}");
+    let mut cmd = aws(spec);
+    cmd.args(["ecs", "execute-command", "--cluster", &task.cluster, "--task", &task.arn, "--container", &task.container, "--interactive", "--command", &command]);
+    let raw = run_in_pty(&mut cmd, Duration::from_secs(45)).map_err(|e| format!("ECS Exec: {e}"))?;
+    match exec_output(&raw) {
+        Some(v) if !v.is_empty() => Ok(v),
+        Some(_) => Err(format!("The container {} has no variable {var}", task.container)),
+        None => Err(aws_error(&raw, spec)),
+    }
+}
+
+/// The password a value gives (a task variable, a command's output): a URL's (with its user, whose
+/// password it is, and its database when the spec has none), else the
+/// value itself.
+fn from_task_value(spec: &mut ConnSpec, value: &str) -> String {
+    match parse_url(value).filter(|u| u.kind == spec.kind) {
+        Some(u) => {
+            if !u.user.is_empty() {
+                spec.user = u.user;
+            }
+            if spec.database.trim().is_empty() {
+                spec.database = u.database;
+            }
+            u.password.unwrap_or_default()
+        }
+        None => value.to_string(),
+    }
+}
+
+/// Users and databases left empty for AWS to fill: the usual defaults.
+fn fill_defaults(spec: &mut ConnSpec) {
+    match spec.kind {
+        Kind::Postgres => {
+            if spec.user.trim().is_empty() {
+                spec.user = "postgres".into();
+            }
+            if spec.database.trim().is_empty() {
+                spec.database = spec.user.clone();
+            }
+        }
+        Kind::Redis => {
+            if spec.database.trim().is_empty() {
+                spec.database = "0".into();
+            }
+        }
+    }
+}
+
+/// Port forwarding through AWS Systems Manager to the host, from an
+/// instance or ECS task that reaches it (Aurora in a private VPC).
+fn open_ssm(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let target = ssm_target(spec)?;
+    let port = free_port()?;
+    let params = serde_json::json!({ "host": [spec.host], "portNumber": [spec.port.to_string()], "localPortNumber": [port.to_string()] }).to_string();
+    let child = aws(spec)
+        .args(["ssm", "start-session", "--target", &target, "--document-name", "AWS-StartPortForwardingSessionToRemoteHost", "--parameters", &params])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "The AWS CLI is not installed: `brew install awscli`.".to_string() } else { format!("aws: {e}") })?;
+    let mut t = Tunnel { child, group: true };
+    // The plugin says when it listens: no probe connection, which some
+    // agents count as the session's only one.
+    let (tx, rx) = channel::<()>();
+    if let Some(out) = t.child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if line.contains("Waiting for connections") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+    }
+    // Read as it comes, so a chatty stderr never blocks the plugin.
+    let err = drain(t.child.stderr.take());
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        if rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+            return Ok((t, port));
+        }
+        if let Ok(Some(st)) = t.child.try_wait() {
+            std::thread::sleep(Duration::from_millis(100));
+            let e = err.lock().unwrap().clone();
+            return Err(if e.trim().is_empty() { format!("aws ssm start-session exited ({st})") } else { aws_error(&e, spec) });
+        }
+    }
+    Err(format!("AWS SSM to {target}: the tunnel did not open in 30 s"))
 }
 
 fn tls() -> Result<postgres_native_tls::MakeTlsConnector, String> {
@@ -908,11 +1458,9 @@ fn tls() -> Result<postgres_native_tls::MakeTlsConnector, String> {
 
 /// Connect (through the tunnel when there is one).
 fn connect(spec: &ConnSpec, password: Option<&str>) -> Result<(Client, Option<Tunnel>), String> {
-    let (tunnel, host, port) = if spec.ssh.trim().is_empty() {
-        (None, spec.host.clone(), spec.port)
-    } else {
-        let (t, p) = open_tunnel(spec)?;
-        (Some(t), "127.0.0.1".to_string(), p)
+    let (tunnel, host, port) = match open_tunnel(spec)? {
+        None => (None, spec.host.clone(), spec.port),
+        Some((t, p)) => (Some(t), "127.0.0.1".to_string(), p),
     };
     let mut cfg = Config::new();
     cfg.host(&host).port(port).user(&spec.user).dbname(&spec.database).application_name("wicterm").connect_timeout(Duration::from_secs(10));
@@ -955,7 +1503,85 @@ pub struct Worker {
 }
 
 /// The password to connect with: the spec's own, else a saved one's from the Keychain.
-fn password_of(spec: &ConnSpec) -> Result<Option<String>, String> {
+/// A secret's user and password: its `username` and `password` when it is
+/// JSON (RDS's), else the whole text as the password.
+fn secret_fields(s: &str) -> (Option<String>, String) {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(v) if v.is_object() => (v["username"].as_str().map(String::from), v["password"].as_str().unwrap_or("").to_string()),
+        _ => (None, s.trim().to_string()),
+    }
+}
+
+/// What a password command prints (its last line that is not empty).
+fn command_password(spec: &ConnSpec) -> Result<String, String> {
+    let mut cmd = shell(spec, &spec.password_command, 0);
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("password command: {e}"))?;
+    let (tx, rx) = channel();
+    let id = child.id();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(r) => r.map_err(|e| format!("password command: {e}"))?,
+        Err(_) => {
+            unsafe { libc::kill(id as i32, libc::SIGTERM) };
+            return Err("password command: no answer in 60 s".into());
+        }
+    };
+    if !out.status.success() {
+        let e = tail(&String::from_utf8_lossy(&out.stderr));
+        return Err(format!("password command failed ({}){}", out.status, if e.is_empty() { String::new() } else { format!(": {e}") }));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).last().map(String::from).ok_or_else(|| "password command: it printed nothing".to_string())
+}
+
+/// The password from where `password_from` says (None: the Keychain's or
+/// the form's), with the user and database it brings, else the defaults.
+fn sourced_password(spec: &mut ConnSpec) -> Result<Option<String>, String> {
+    let r = sourced_password_raw(spec);
+    if spec.password_from != PwFrom::Keychain {
+        fill_defaults(spec);
+    }
+    r
+}
+
+fn sourced_password_raw(spec: &mut ConnSpec) -> Result<Option<String>, String> {
+    spec.check()?;
+    match spec.password_from {
+        PwFrom::Keychain => Ok(None),
+        PwFrom::TaskVar => {
+            let var = spec.task_var.trim().to_string();
+            let value = task_env(spec, &var)?;
+            Ok(Some(from_task_value(spec, &value)))
+        }
+        PwFrom::Command => {
+            let value = command_password(spec)?;
+            Ok(Some(from_task_value(spec, &value)))
+        }
+        PwFrom::AwsSecret => {
+            let id = spec.aws_secret.trim().to_string();
+            let text = aws_out(spec, &["secretsmanager", "get-secret-value", "--secret-id", &id, "--query", "SecretString", "--output", "text"])?;
+            // The password is the secret's user's.
+            let (user, pw) = secret_fields(&text);
+            if let Some(u) = user.filter(|u| !u.is_empty()) {
+                spec.user = u;
+            }
+            Ok(Some(pw))
+        }
+        PwFrom::AwsIam => {
+            fill_defaults(spec);
+            let port = spec.port.to_string();
+            let token = aws_out(spec, &["rds", "generate-db-auth-token", "--hostname", &spec.host, "--port", &port, "--username", &spec.user])?;
+            Ok(Some(token))
+        }
+    }
+}
+
+fn password_of(spec: &mut ConnSpec) -> Result<Option<String>, String> {
+    if let Some(p) = sourced_password(spec)? {
+        return Ok(Some(p));
+    }
     match (&spec.password, &spec.source) {
         (Some(p), _) => Ok(Some(p.clone())),
         (None, Source::Saved) => keychain_read(&spec.name),
@@ -968,8 +1594,9 @@ pub fn spawn(id: u64, spec: ConnSpec, proxy: EventLoopProxy<UserEvent>) -> Worke
     let cancel = Canceller::default();
     let c2 = cancel.clone();
     let _ = std::thread::Builder::new().name(format!("db-{id}")).spawn(move || {
+        let mut spec = spec;
         if spec.kind == Kind::Redis {
-            match password_of(&spec) {
+            match password_of(&mut spec) {
                 Ok(pw) => super::redis::work(id, spec, pw, rx, proxy),
                 Err(e) => {
                     let _ = proxy.send_event(UserEvent::Db(DbEvent { conn: id, msg: Msg::Failed(e) }));
@@ -986,6 +1613,15 @@ pub fn spawn(id: u64, spec: ConnSpec, proxy: EventLoopProxy<UserEvent>) -> Worke
 pub fn test(spec: ConnSpec, password: Option<String>, proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         let t0 = Instant::now();
+        let mut spec = spec;
+        let password = match sourced_password(&mut spec) {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => password,
+            Err(e) => {
+                let _ = proxy.send_event(UserEvent::Db(DbEvent { conn: 0, msg: Msg::Tested(Err(e)) }));
+                return;
+            }
+        };
         if spec.kind == Kind::Redis {
             let res = super::redis::test(&spec, password.as_deref());
             let _ = proxy.send_event(UserEvent::Db(DbEvent { conn: 0, msg: Msg::Tested(res) }));
@@ -1086,7 +1722,8 @@ fn run(c: &mut Client, sql: &str) -> Result<Vec<Grid>, String> {
 
 fn work(id: u64, spec: ConnSpec, rx: Receiver<Req>, cancel: Canceller, proxy: EventLoopProxy<UserEvent>) {
     let send = |msg: Msg| proxy.send_event(UserEvent::Db(DbEvent { conn: id, msg })).is_ok();
-    let password = match password_of(&spec) {
+    let mut spec = spec;
+    let password = match password_of(&mut spec) {
         Ok(p) => p,
         Err(e) => {
             send(Msg::Failed(e));
@@ -1165,6 +1802,130 @@ fn work(id: u64, spec: ConnSpec, rx: Receiver<Req>, cancel: Canceller, proxy: Ev
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ecs_task_target_picks_the_container() {
+        let arn = "arn:aws:ecs:eu-west-1:123:task/app-cluster/0abc";
+        let cs = r#"[{"name":"datadog","runtimeId":"0abc-111"},{"name":"web","runtimeId":"0abc-222"}]"#;
+        let web = pick_container("app-cluster", arn, cs, Some("web")).unwrap();
+        assert_eq!((web.ssm_target().as_str(), web.container.as_str()), ("ecs:app-cluster_0abc_0abc-222", "web"));
+        assert_eq!(pick_container("c", arn, cs, None).unwrap().ssm_target(), "ecs:c_0abc_0abc-111");
+        assert!(pick_container("c", arn, cs, Some("api")).unwrap_err().contains("datadog, web"));
+        assert!(pick_container("c", arn, r#"[{"name":"x","runtimeId":null}]"#, None).is_err());
+    }
+
+    #[test]
+    fn ec2_instances_are_targets_as_they_are() {
+        let spec = ConnSpec { via: Via::Ec2, ec2_instance: "i-0123456789abcdef0".into(), ..Default::default() };
+        assert_eq!(ssm_target(&spec).unwrap(), "i-0123456789abcdef0");
+        let bad = ConnSpec { via: Via::Ecs, ecs_cluster: "just-a-cluster".into(), ..Default::default() };
+        assert!(bad.check().unwrap_err().contains("the cluster and the service"));
+    }
+
+    #[test]
+    fn checks_name_what_is_missing() {
+        let ok = ConnSpec { via: Via::Ecs, ecs_cluster: "c".into(), ecs_service: "s".into(), password_from: PwFrom::TaskVar, task_var: "DATABASE_URL".into(), ..Default::default() };
+        assert!(ok.check().is_ok());
+        let ssh = ConnSpec { via: Via::Ssh, ..Default::default() };
+        assert!(ssh.check().unwrap_err().contains("SSH"));
+        let task = ConnSpec { password_from: PwFrom::TaskVar, task_var: "X".into(), ..Default::default() };
+        assert!(task.check().unwrap_err().contains("AWS ECS"));
+        let iam = ConnSpec { kind: Kind::Redis, password_from: PwFrom::AwsIam, ..Default::default() };
+        assert!(iam.check().is_err());
+    }
+
+    #[test]
+    fn labels_are_free_text() {
+        assert!(Env("production".into()).is_production() && Env("eu-prod".into()).is_production());
+        assert!(!Env("dev".into()).is_production());
+        assert_eq!((Env("prod".into()).ansi(), Env("stage".into()).ansi(), Env("dev".into()).ansi(), Env::default().ansi()), (1, 3, 4, 2));
+        let c: Store = toml::from_str("[[connection]]\nname = \"a\"\nenv = \"staging\"\nssh = \"me@bastion\"\n").unwrap();
+        assert_eq!(c.conns[0].env.label(), "staging");
+        let mut a = c.conns[0].clone();
+        a.normalize();
+        assert_eq!(a.via, Via::Ssh);
+        let c: Store = toml::from_str("[[connection]]\nname = \"b\"\nenv = \"qa-eu\"\n").unwrap();
+        assert_eq!(c.conns[0].env.label(), "qa-eu");
+    }
+
+    #[test]
+    fn scripts_are_a_tunnel_or_a_step_before() {
+        // Listens on the port it is given: the tunnel.
+        let srv = "exec python3 -c \"import socket,time;s=socket.socket();s.bind(('127.0.0.1',$WICTERM_LOCAL_PORT));s.listen();time.sleep(30)\"";
+        let spec = ConnSpec { host: "db.internal".into(), port: 5432, via: Via::Script, script: srv.into(), ..Default::default() };
+        let (t, port) = open_tunnel(&spec).unwrap().expect("a tunnel");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let pid = t.child.id() as i32;
+        drop(t);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(unsafe { libc::kill(pid, 0) } != 0, "the script is gone");
+        // Ends well: a step before, the host itself.
+        let step = ConnSpec { via: Via::Script, script: "test \"$WICTERM_DB_HOST:$WICTERM_DB_PORT\" = db.internal:5432".into(), host: "db.internal".into(), port: 5432, ..Default::default() };
+        assert!(open_tunnel(&step).unwrap().is_none());
+        let bad = ConnSpec { via: Via::Script, script: "echo nope >&2; exit 3".into(), ..Default::default() };
+        let e = open_tunnel(&bad).err().unwrap();
+        assert!(e.contains("nope") && e.contains("3"), "{e}");
+    }
+
+    #[test]
+    fn password_commands_give_password_or_url() {
+        let mut s = ConnSpec { password_from: PwFrom::Command, password_command: "echo noise >&2; printf 'x\\npostgres://app:pw@h/appdb\\n'".into(), ..Default::default() };
+        assert_eq!(sourced_password(&mut s).unwrap().as_deref(), Some("pw"));
+        assert_eq!((s.user.as_str(), s.database.as_str()), ("app", "appdb"));
+        let mut s = ConnSpec { password_from: PwFrom::Command, password_command: "echo secret".into(), ..Default::default() };
+        assert_eq!(sourced_password(&mut s).unwrap().as_deref(), Some("secret"));
+        assert_eq!(s.user, "postgres");
+        let mut s = ConnSpec { password_from: PwFrom::Command, password_command: "exit 1".into(), ..Default::default() };
+        assert!(sourced_password(&mut s).is_err());
+    }
+
+    #[test]
+    fn exec_output_is_what_the_command_printed() {
+        let raw = "\r\nThe Session Manager plugin was installed successfully. Use the AWS CLI to start a session.\r\n\r\n\r\nStarting session with SessionId: ecs-execute-command-0abc\r\n\x1b[?2004hpostgres://app:p%40ss@db.internal:5432/app\r\n\r\n\r\nExiting session with sessionId: ecs-execute-command-0abc.\r\n\r\n";
+        assert_eq!(exec_output(raw).as_deref(), Some("postgres://app:p%40ss@db.internal:5432/app"));
+        assert_eq!(exec_output("Starting session with SessionId: x\r\n\r\nExiting session with sessionId: x.\r\n").as_deref(), Some(""));
+        assert_eq!(exec_output("An error occurred (AccessDeniedException) when calling the ExecuteCommand operation"), None);
+    }
+
+    #[test]
+    fn task_values_give_password_user_and_database() {
+        let mut s = ConnSpec { kind: Kind::Postgres, ..Default::default() };
+        assert_eq!(from_task_value(&mut s, "postgres://app:p%40ss@db.internal:5432/appdb"), "p@ss");
+        assert_eq!((s.user.as_str(), s.database.as_str()), ("app", "appdb"));
+        let mut s = ConnSpec { kind: Kind::Postgres, user: "postgres".into(), database: "x".into(), ..Default::default() };
+        assert_eq!(from_task_value(&mut s, "postgres://app:pw@h/appdb"), "pw");
+        assert_eq!((s.user.as_str(), s.database.as_str()), ("app", "x"));
+        let mut s = ConnSpec { kind: Kind::Postgres, ..Default::default() };
+        assert_eq!(from_task_value(&mut s, "just-a-password"), "just-a-password");
+        fill_defaults(&mut s);
+        assert_eq!((s.user.as_str(), s.database.as_str()), ("postgres", "postgres"));
+        assert!(task_env(&s, "BAD;rm").unwrap_err().contains("not a variable name"));
+    }
+
+    #[test]
+    fn secrets_give_user_and_password() {
+        assert_eq!(secret_fields(r#"{"engine":"postgres","username":"app","password":"p@ss","host":"h"}"#), (Some("app".into()), "p@ss".into()));
+        assert_eq!(secret_fields("plain-secret\n"), (None, "plain-secret".into()));
+    }
+
+    #[test]
+    fn aws_errors_say_what_to_do() {
+        let spec = ConnSpec { aws_profile: "staging".into(), ..Default::default() };
+        let e = aws_error("Error when retrieving token from sso: Token has expired and refresh failed", &spec);
+        assert!(e.contains("aws sso login --profile staging"), "{e}");
+        assert!(aws_error("SessionManagerPlugin is not found. Please refer to …", &spec).contains("brew install --cask session-manager-plugin"));
+    }
+
+    #[test]
+    fn aws_settings_round_trip() {
+        let spec = ConnSpec { name: "aurora".into(), host: "db.cluster-x.eu-west-1.rds.amazonaws.com".into(), port: 5432, via: Via::Ecs, ecs_cluster: "app-cluster".into(), ecs_service: "app-web".into(), ecs_container: "web".into(), aws_profile: "staging".into(), ..Default::default() };
+        assert!(spec.target().ends_with(" · ecs"));
+        let text = toml::to_string(&Store { conns: vec![spec.clone()] }).unwrap();
+        let back: Store = toml::from_str(&text).unwrap();
+        assert_eq!(back.conns[0], spec);
+        assert!(text.contains("via = \"ecs\"") && !text.contains("password_from"), "{text}");
+        assert_eq!(back.conns[0].aws_profile, "staging");
+    }
+
     use super::*;
 
     #[test]

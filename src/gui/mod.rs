@@ -29,6 +29,7 @@ mod icons;
 mod nicons;
 mod input;
 mod render;
+mod scroll;
 mod textfield;
 mod outline;
 mod gotodef;
@@ -3135,7 +3136,7 @@ impl App {
         // Scrolled: rows go up past the list's top, cut there.
         let list_top = y;
         y -= self.tabs_scroll;
-        r.clip_top = Some(list_top);
+        let prev_clip = r.clip_to([f32::MIN, list_top, f32::MAX, f32::MAX]);
         let hits_from = self.hits.len();
         let ic = self.icons(r);
         let inset = (6.0 * l.scale).round();
@@ -3352,7 +3353,7 @@ impl App {
             self.hits.push((rect, Hit::NewSession));
             y += row_h;
         }
-        r.clip_top = None;
+        r.set_clip(prev_clip);
         // Rows above the top take no clicks; the cut ones only below it.
         let mut kept = self.hits.split_off(hits_from);
         kept.retain_mut(|(rc, _)| {
@@ -4340,6 +4341,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.logs_tick();
             self.tests_tick();
             self.docker_tick();
+            self.db_tick();
             // Keep the file tree fresh even when nothing else happens.
             if self.show_files && self.sidebar_visible {
                 self.redraw();

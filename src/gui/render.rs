@@ -45,8 +45,9 @@ pub struct Renderer {
     pub glyphs: Glyphs,
     /// Family of interface text (`ui_text`); None: the cell grid's font.
     pub ui_family: Option<String>,
-    /// While set, nothing is drawn above this y (a scrolled list's top).
-    pub clip_top: Option<f32>,
+    /// While set, nothing is drawn outside this box (x0, y0, x1, y1): a
+    /// scrolled area's view (see scroll.rs).
+    clip: Option<[f32; 4]>,
     pub width: u32,
     pub height: u32,
 }
@@ -226,7 +227,7 @@ impl Renderer {
             fg: Vec::new(),
             overlay: Vec::new(),
             ui_family: None,
-            clip_top: None,
+            clip: None,
             layer: Layer::Base,
             glyphs,
             width: size.width.max(1),
@@ -242,22 +243,62 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// Clip to `b` (x0, y0, x1, y1) within the clip there is; returns that
+    /// one, for `set_clip` to put back.
+    pub fn clip_to(&mut self, b: [f32; 4]) -> Option<[f32; 4]> {
+        let prev = self.clip;
+        self.clip = Some(match prev {
+            Some(p) => [b[0].max(p[0]), b[1].max(p[1]), b[2].min(p[2]), b[3].min(p[3])],
+            None => b,
+        });
+        prev
+    }
+
+    pub fn set_clip(&mut self, c: Option<[f32; 4]>) {
+        self.clip = c;
+    }
+
     fn push(&mut self, bg: bool, mut i: Inst) {
-        // Cut to the clip band: what is above its top is not drawn.
-        if let Some(top) = self.clip_top {
-            let (y, h) = (i.pos[1], i.size[1]);
-            if y + h <= top {
+        // Cut to the clip box: what is outside is not drawn, what crosses
+        // its edges is cut there (glyphs with their texture).
+        if let Some([x0, y0, x1, y1]) = self.clip {
+            let (x, y, w, h) = (i.pos[0], i.pos[1], i.size[0], i.size[1]);
+            if x + w <= x0 || x >= x1 || y + h <= y0 || y >= y1 || w <= 0.0 || h <= 0.0 {
                 return;
             }
-            if y < top && h > 0.0 {
-                let cut = top - y;
-                if i.kind != 0 {
-                    let k = i.uv[3] / h;
-                    i.uv[1] += cut * k;
-                    i.uv[3] -= cut * k;
+            let (kx, ky) = (i.uv[2] / w, i.uv[3] / h);
+            let textured = i.kind != 0;
+            if y < y0 {
+                let cut = y0 - y;
+                if textured {
+                    i.uv[1] += cut * ky;
+                    i.uv[3] -= cut * ky;
                 }
-                i.pos[1] = top;
-                i.size[1] = h - cut;
+                i.pos[1] = y0;
+                i.size[1] -= cut;
+            }
+            if i.pos[1] + i.size[1] > y1 {
+                let cut = i.pos[1] + i.size[1] - y1;
+                if textured {
+                    i.uv[3] -= cut * ky;
+                }
+                i.size[1] -= cut;
+            }
+            if x < x0 {
+                let cut = x0 - x;
+                if textured {
+                    i.uv[0] += cut * kx;
+                    i.uv[2] -= cut * kx;
+                }
+                i.pos[0] = x0;
+                i.size[0] -= cut;
+            }
+            if i.pos[0] + i.size[0] > x1 {
+                let cut = i.pos[0] + i.size[0] - x1;
+                if textured {
+                    i.uv[2] -= cut * kx;
+                }
+                i.size[0] -= cut;
             }
         }
         match (self.layer, bg) {

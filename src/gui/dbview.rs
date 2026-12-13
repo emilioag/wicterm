@@ -7,7 +7,8 @@
 //! ⇧⌘B shows it in place of the terminal. Sizes come from `Style`, so the
 //! theme decides how roomy the tables are.
 
-use super::db::{self, ConnSpec, Env, Grid, Kind, Msg, Obj, Req, Source, Ssl, Structure, Worker};
+use super::scroll::Scroll;
+use super::db::{self, ConnSpec, Env, Grid, Kind, Msg, Obj, PwFrom, Req, Source, Ssl, Structure, Via, Worker};
 use super::redis::{self, KeyInfo};
 use super::*;
 use std::collections::{BTreeSet, HashMap};
@@ -15,8 +16,12 @@ use std::collections::{BTreeSet, HashMap};
 /// Rows a table tab fetches per page.
 const PAGE: usize = 300;
 /// The connection form's text fields.
-const FORM: [&str; 7] = ["Name", "Host", "Port", "User", "Password", "Database", "SSH tunnel"];
+const FORM: [&str; 18] = [
+    "Name", "Host", "Port", "User", "Password", "Database", "Label", "Bastion", "Instance", "Cluster", "Service", "Container", "AWS profile", "Region", "Script",
+    "Secret", "Variable", "Command",
+];
 const F_PASSWORD: usize = 4;
+const F_LABEL: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DbHit {
@@ -29,7 +34,10 @@ pub enum DbHit {
     Close,
     Filter,
     FormField(usize),
-    FormEnv(Env),
+    /// A label offered under the form's Label field.
+    FormLabel(String),
+    FormVia(Via),
+    FormPw(PwFrom),
     FormSsl,
     FormReadonly,
     FormTest,
@@ -324,27 +332,97 @@ struct Form {
     editing: Option<usize>,
     kind: Kind,
     fields: Vec<TextField>,
-    env: Env,
+    via: Via,
+    pw_from: PwFrom,
     ssl: Ssl,
     readonly: bool,
     status: Option<Result<String, String>>,
     testing: bool,
+    /// Its body, under the title, when taller than the panel.
+    scroll: Scroll,
+    /// From the last frame: each field's top and bottom in the content.
+    field_pos: Vec<(usize, f32, f32)>,
 }
 
 impl Form {
     fn from(spec: &ConnSpec, editing: Option<usize>, password: String) -> Self {
         let port = if spec.port == 0 { spec.kind.port().to_string() } else { spec.port.to_string() };
-        let vals = [spec.name.clone(), spec.host.clone(), port, spec.user.clone(), password, spec.database.clone(), spec.ssh.clone()];
+        let vals = [
+            &spec.name, &spec.host, &port, &spec.user, &password, &spec.database, &spec.env.0, &spec.ssh, &spec.ec2_instance, &spec.ecs_cluster, &spec.ecs_service,
+            &spec.ecs_container, &spec.aws_profile, &spec.aws_region, &spec.script, &spec.aws_secret, &spec.task_var, &spec.password_command,
+        ];
         Form {
             editing,
             kind: spec.kind,
             fields: vals.iter().map(|v| TextField::new(v)).collect(),
-            env: spec.env,
+            via: spec.via,
+            pw_from: spec.password_from,
             ssl: spec.ssl,
             readonly: spec.readonly,
             status: None,
             testing: false,
+            scroll: Scroll::default(),
+            field_pos: Vec::new(),
         }
+    }
+
+    /// Scroll so that field `i` shows whole.
+    fn reveal(&mut self, i: usize) {
+        if let Some((_, top, bottom)) = self.field_pos.iter().find(|p| p.0 == i) {
+            self.scroll.reveal(*top, *bottom);
+        }
+    }
+
+    /// The fields of the Via choice.
+    fn via_fields(&self) -> &'static [usize] {
+        match self.via {
+            Via::Direct => &[],
+            Via::Ssh => &[7],
+            Via::Ec2 => &[8],
+            Via::Ecs => &[9, 10, 11],
+            Via::Script => &[14],
+        }
+    }
+
+    /// The fields of the password choice.
+    fn pw_fields(&self) -> &'static [usize] {
+        match self.pw_from {
+            PwFrom::Keychain => &[F_PASSWORD],
+            PwFrom::AwsSecret => &[15],
+            PwFrom::AwsIam => &[],
+            PwFrom::TaskVar => &[16],
+            PwFrom::Command => &[17],
+        }
+    }
+
+    fn aws(&self) -> bool {
+        self.via.aws() || self.pw_from.aws()
+    }
+
+    /// The fields shown, in the order ⇥ goes through them.
+    fn order(&self) -> Vec<usize> {
+        let mut o = vec![0, F_LABEL, 1, 2, 3, 5];
+        o.extend_from_slice(self.via_fields());
+        if self.via.aws() {
+            o.extend([12, 13]);
+        }
+        o.extend_from_slice(self.pw_fields());
+        if self.pw_from.aws() && !self.via.aws() {
+            o.extend([12, 13]);
+        }
+        o
+    }
+
+    /// The password choices for this kind and way in.
+    fn pw_choices(&self) -> Vec<PwFrom> {
+        PwFrom::ALL
+            .into_iter()
+            .filter(|p| match p {
+                PwFrom::AwsIam => self.kind == Kind::Postgres,
+                PwFrom::TaskVar => self.via == Via::Ecs || self.pw_from == PwFrom::TaskVar,
+                _ => true,
+            })
+            .collect()
     }
 
     fn spec(&self) -> Result<(ConnSpec, String), String> {
@@ -355,6 +433,9 @@ impl Form {
         }
         let port = if f(2).is_empty() { self.kind.port() } else { f(2).parse().map_err(|_| "the port is a number".to_string())? };
         let redis = self.kind == Kind::Redis;
+        // User and database left empty: the password's source may give them
+        // (a URL, a secret), else the defaults.
+        let sourced = matches!(self.pw_from, PwFrom::AwsSecret | PwFrom::TaskVar | PwFrom::Command);
         if redis && !f(5).is_empty() && f(5).parse::<u32>().is_err() {
             return Err("the Redis database is a number (0, 1…)".into());
         }
@@ -363,20 +444,35 @@ impl Form {
             kind: self.kind,
             host: if f(1).is_empty() { "localhost".into() } else { f(1) },
             port,
-            user: if f(3).is_empty() && !redis { "postgres".into() } else { f(3) },
+            user: if f(3).is_empty() && !redis && !sourced { "postgres".into() } else { f(3) },
             database: match (redis, f(5).is_empty()) {
+                (false, true) if sourced => String::new(),
                 (true, true) => "0".into(),
                 (false, true) => if f(3).is_empty() { "postgres".into() } else { f(3) },
                 _ => f(5),
             },
-            env: self.env,
+            env: Env(f(F_LABEL)),
             readonly: self.readonly,
             ssl: if redis && self.ssl == Ssl::Prefer { Ssl::Disable } else { self.ssl },
-            ssh: f(6),
+            via: self.via,
+            ssh: f(7),
+            ec2_instance: f(8),
+            ecs_cluster: f(9),
+            ecs_service: f(10),
+            ecs_container: f(11),
+            aws_profile: f(12),
+            aws_region: f(13),
+            script: self.fields[14].text().trim().to_string(),
+            password_from: self.pw_from,
+            aws_secret: f(15),
+            task_var: f(16),
+            password_command: self.fields[17].text().trim().to_string(),
             password: None,
             source: Source::Saved,
         };
-        Ok((spec, self.fields[F_PASSWORD].text()))
+        spec.check()?;
+        let password = if self.pw_from == PwFrom::Keychain { self.fields[F_PASSWORD].text() } else { String::new() };
+        Ok((spec, password))
     }
 
     /// Switch PostgreSQL / Redis, moving the defaults along.
@@ -474,10 +570,15 @@ pub struct DbView {
     /// The project's connections, then the saved ones.
     specs: Vec<ConnSpec>,
     specs_root: Option<Option<PathBuf>>,
+    /// When the files the list came from were last changed (`db::sources`).
+    specs_stamp: Vec<Option<std::time::SystemTime>>,
     pub conns: Vec<Conn>,
     /// The connection shown (its id); None: the connections screen.
     active: Option<u64>,
     list_sel: usize,
+    /// The connections list, and where each row was (content y).
+    list_scroll: Scroll,
+    list_pos: Vec<(usize, f32, f32)>,
     form: Option<Form>,
     pub focus: Focus,
     pub filter: TextField,
@@ -545,7 +646,7 @@ impl DbView {
         (0..self.specs.len())
             .filter(|i| {
                 let s = &self.specs[*i];
-                q.is_empty() || s.name.to_lowercase().contains(&q) || s.target().to_lowercase().contains(&q) || s.env.label().contains(&q)
+                q.is_empty() || s.name.to_lowercase().contains(&q) || s.target().to_lowercase().contains(&q) || s.env.label().to_lowercase().contains(&q)
             })
             .collect()
     }
@@ -796,6 +897,15 @@ impl App {
         self.redraw();
     }
 
+    /// Every second while the panel is open: pick up connections added to
+    /// db.toml (or the project's files) by hand. Not while the form is open:
+    /// it edits a connection by its place in the list.
+    pub(super) fn db_tick(&mut self) {
+        if self.db.open && self.db.form.is_none() && self.db_load_specs(false) {
+            self.redraw();
+        }
+    }
+
     fn db_show(&mut self) {
         if self.terminal_hidden && !self.files.is_empty() {
             self.toggle_terminal();
@@ -806,19 +916,23 @@ impl App {
         self.db_load_specs(false);
     }
 
-    /// Read the project's and the saved connections (again when the project changed).
-    fn db_load_specs(&mut self, force: bool) {
+    /// Read the project's and the saved connections (again when the project
+    /// or one of the files they come from changed).
+    fn db_load_specs(&mut self, force: bool) -> bool {
         let root = self.project.clone();
-        if !force && self.db.specs_root.as_ref() == Some(&root) {
-            return;
+        let stamp: Vec<_> = db::sources(root.as_deref()).iter().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).collect();
+        if !force && self.db.specs_root.as_ref() == Some(&root) && self.db.specs_stamp == stamp {
+            return false;
         }
+        self.db.specs_stamp = stamp;
         let mut specs = root.as_deref().map(db::detect).unwrap_or_default();
         let saved = db::load_saved();
-        specs.retain(|d| !saved.iter().any(|s| s.host == d.host && s.port == d.port && s.database == d.database && s.ssh == d.ssh));
+        specs.retain(|d| !saved.iter().any(|s| s.host == d.host && s.port == d.port && s.database == d.database && s.via == d.via));
         specs.extend(saved);
         self.db.specs = specs;
         self.db.specs_root = Some(root);
         self.db.list_sel = self.db.list_sel.min(self.db.specs.len().saturating_sub(1));
+        true
     }
 
     /// Open (or show) the connection of a spec.
@@ -1181,7 +1295,7 @@ impl App {
             }
         };
         let Some(c) = self.db.conn() else { return };
-        if c.spec.env == Env::Production {
+        if c.spec.env.is_production() {
             let n = t.pending();
             if !self.confirm(&format!("Commit {n} change(s) to production?"), &format!("{}:\n\n{}", c.spec.name, fit(&sql, 600)), "Commit") {
                 return;
@@ -1667,11 +1781,32 @@ impl App {
             DbHit::Close => self.toggle_db(),
             DbHit::Filter => self.db.focus = Focus::Filter,
             DbHit::FormField(i) => self.db.focus = Focus::Form(i),
-            DbHit::FormEnv(e) => {
+            DbHit::FormLabel(l) => {
                 if let Some(f) = &mut self.db.form {
-                    f.env = e;
-                    if e == Env::Production {
+                    if Env(l.clone()).is_production() {
                         f.readonly = true;
+                    }
+                    f.fields[F_LABEL] = TextField::new(&l);
+                }
+            }
+            DbHit::FormVia(via) => {
+                if let Some(f) = &mut self.db.form {
+                    f.via = via;
+                    if f.pw_from == PwFrom::TaskVar && via != Via::Ecs {
+                        f.pw_from = PwFrom::Keychain;
+                    }
+                    f.status = None;
+                    if let Some(i) = f.via_fields().first() {
+                        self.db.focus = Focus::Form(*i);
+                    }
+                }
+            }
+            DbHit::FormPw(p) => {
+                if let Some(f) = &mut self.db.form {
+                    f.pw_from = p;
+                    f.status = None;
+                    if let Some(i) = f.pw_fields().first() {
+                        self.db.focus = Focus::Form(*i);
                     }
                 }
             }
@@ -1884,6 +2019,10 @@ impl App {
         if !self.db_area().is_some_and(|a| a.contains(x, y)) {
             return false;
         }
+        if self.db.form.as_mut().is_some_and(|f| f.scroll.wheel(x, y, n)) || (self.db.active.is_none() && self.db.list_scroll.wheel(x, y, n)) {
+            self.redraw();
+            return true;
+        }
         let shift = self.mods.shift_key();
         let over_objs = matches!(self.sidebar_hit(x, y), Some(Hit::Db(DbHit::Obj(_)))) || self.db.objs_rect.contains(x, y);
         if let Some(c) = self.db.conn_mut() {
@@ -1979,8 +2118,14 @@ impl App {
                         self.db.focus = Focus::None;
                     }
                     Key::Named(NamedKey::Tab) => {
-                        let n = FORM.len();
-                        self.db.focus = Focus::Form(if shift { (i + n - 1) % n } else { (i + 1) % n });
+                        let order = self.db.form.as_ref().map(|f| f.order()).unwrap_or_default();
+                        let n = order.len().max(1);
+                        let at = order.iter().position(|x| *x == i).unwrap_or(0);
+                        let next = order.get(if shift { (at + n - 1) % n } else { (at + 1) % n }).copied().unwrap_or(0);
+                        self.db.focus = Focus::Form(next);
+                        if let Some(f) = &mut self.db.form {
+                            f.reveal(next);
+                        }
                     }
                     Key::Named(NamedKey::Enter) => self.db_form_save(true),
                     _ => return !cmd,
@@ -2055,7 +2200,9 @@ impl App {
                 match key {
                     _ if ch("n") => self.db_form_new(),
                     _ if ch("f") => self.db.focus = Focus::Filter,
-                    _ if ch("r") => self.db_load_specs(true),
+                    _ if ch("r") => {
+                        self.db_load_specs(true);
+                    }
                     Key::Named(NamedKey::Backspace) => {
                         let i = self.db.list_sel;
                         self.db_delete_spec(i);
@@ -2198,6 +2345,10 @@ impl App {
             None => 0,
         };
         self.db.list_sel = v[to];
+        let sel = self.db.list_sel;
+        if let Some(&(_, top, bottom)) = self.db.list_pos.iter().find(|p| p.0 == sel) {
+            self.db.list_scroll.reveal(top, bottom);
+        }
     }
 
     fn db_move_obj(&mut self, d: i64) {
@@ -2279,7 +2430,7 @@ impl App {
             self.toast("the connection is read-only");
             return;
         }
-        if c.spec.env == Env::Production {
+        if c.spec.env.is_production() {
             let text: Vec<String> = cmds.iter().map(|a| a.iter().map(|x| redis::show(x)).collect::<Vec<_>>().join(" ")).collect();
             if !self.confirm("Change Redis in production?", &format!("{}:\n\n{}", c.spec.name, fit(&text.join("\n"), 600)), "Run") {
                 return;
@@ -2813,7 +2964,11 @@ impl App {
         let wt = cols.saturating_sub(4 + wn + we + ws + wsrc + 5).max(8);
         let col_x = [0usize, 4, 5 + wn, 6 + wn + wt, 7 + wn + wt + we, 8 + wn + wt + we + ws];
         let cx = |i: usize| lx + col_x[i] as f32 * cw;
-        let mut yy = body.y + (ch * 0.4).round();
+        let mut scroll = v.list_scroll;
+        let view = Rect { x: area.x, y: body.y, w: lw, h: body.h.max(0.0) };
+        let mut yy = scroll.begin(r, view, ui.rh) + (ch * 0.4).round();
+        let first_hit = hits.len();
+        let mut list_pos = Vec::new();
         let mut last_group: Option<bool> = None;
         let project = self.project.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         for i in vis {
@@ -2831,10 +2986,13 @@ impl App {
                 ui.text(r, lx + n + 2.0 * cw, yy, &sub, ui.muted, false, cols as f32 * cw - n - 2.0 * cw);
                 yy += ch * 1.4;
             }
-            if yy + ui.rh > body.y + body.h {
-                break;
-            }
             let rect = Rect { x: area.x, y: yy, w: lw, h: ui.rh };
+            list_pos.push((i, scroll.content_y(yy), scroll.content_y(yy + ui.rh)));
+            // Off the view: only its place counts.
+            if yy > view.y + view.h || yy + ui.rh < view.y {
+                yy += ui.rh;
+                continue;
+            }
             let sel = v.list_sel == i;
             let hover = rect.contains(ui.mx, ui.my);
             if sel {
@@ -2884,6 +3042,9 @@ impl App {
             }
             yy += ui.rh;
         }
+        scroll.end(r, yy + (ch * 0.4).round(), hits, first_hit, with_alpha(th.fg, 0.25));
+        v.list_scroll = scroll;
+        v.list_pos = list_pos;
     }
 
     fn draw_db_form(&self, r: &mut Renderer, fr: Rect, v: &mut DbView, ui: &Ui, hits: &mut Vec<(Rect, Hit)>) {
@@ -2894,32 +3055,20 @@ impl App {
         let x0 = fr.x + pad;
         let w = fr.w - 2.0 * pad;
         let cols = (w / cw) as usize;
-        let mut y = fr.y + ch * 0.6;
-        let title = if f.editing.is_some() { "Edit connection".to_string() } else { format!("New connection · {}", f.kind.label()) };
-        let title = title.as_str();
-        // Buttons on the title row, right-aligned.
-        let mut bx = x0 + w;
-        for (label, hit, on) in [("Cancel", DbHit::FormCancel, false), ("Save ↵", DbHit::FormSave, true), ("Test", DbHit::FormTest, false)] {
-            bx -= ui.width(r, label);
-            ui.button(r, hits, bx, y, label, on, hit, th.accent);
-            bx -= cw * 0.4;
-        }
-        let tn = ((bx - x0) / cw).max(0.0) as usize;
-        ui.text(r, x0, ui.ty(y, ui.bh), &title, th.fg, true, tn as f32 * ui.cw);
-        y += ui.bh + (ch * 0.3).round();
-        // Status.
+        // The status line under the title, if any.
         let status: Option<(String, Rgba)> = match (&f.status, f.testing) {
             (_, true) => Some(("Connecting…".into(), th.ansi[3])),
             (Some(Ok(m)), _) => Some((format!("✓ {m}"), th.ansi[2])),
             (Some(Err(e)), _) => Some((format!("✗ {}", e.lines().next().unwrap_or("")), th.ansi[1])),
             _ => None,
         };
-        if let Some((m, c)) = status {
-            ui.text(r, x0, y, &m, c, false, cols as f32 * ui.cw);
-            y += ch * 1.3;
-        } else {
-            y += (ch * 0.4).round();
-        }
+        // The body scrolls under the title (and status), drawn over it last.
+        let body_top = (fr.y + ch * 0.6 + ui.bh + (ch * 0.3).round() + if status.is_some() { ch * 1.3 } else { (ch * 0.4).round() }).round();
+        let mut scroll = f.scroll;
+        let view = Rect { x: fr.x, y: body_top, w: fr.w, h: (fr.y + fr.h - body_top).max(0.0) };
+        let mut y = scroll.begin(r, view, (ch * 1.2).round());
+        let first_hit = hits.len();
+        let pos = std::cell::RefCell::new(Vec::<(usize, f32, f32)>::new());
         // Label on the left, fields on the right; host:port and user/password share a row.
         let lw = cw * 11.0;
         let fx = x0 + lw;
@@ -2934,16 +3083,12 @@ impl App {
         }
         y += ui.bh + gap;
         let redis = f.kind == Kind::Redis;
-        for row in [&[0usize][..], &[1, 2], &[3, 4], &[5], &[6]] {
-            let label = match row[0] {
-                5 if redis => "DB index",
-                3 if redis => "User",
-                i => FORM[i],
-            };
+        // A row: its label, then its fields (index, placeholder) side by side.
+        let row = |r: &mut Renderer, hits: &mut Vec<(Rect, Hit)>, y: f32, label: &str, cells: &[(usize, &str)]| {
             ui.text(r, x0, ui.ty(y, ui.bh), label, ui.muted, false, 10.0 * ui.cw);
             let mut x = fx;
-            for (k, i) in row.iter().enumerate() {
-                let (label_w, width) = match (row.len(), k) {
+            for (k, (i, ph)) in cells.iter().enumerate() {
+                let (label_w, width) = match (cells.len(), k) {
                     (1, _) => (0.0, fw),
                     (_, 0) if *i == 1 => (0.0, fw - cw * 13.0),
                     (_, 1) if *i == 2 => (cw * 2.0, cw * 11.0),
@@ -2951,39 +3096,158 @@ impl App {
                     _ => (cw * 10.0, fw * 0.55 - cw * 10.0),
                 };
                 if k > 0 {
-                    let label = if *i == 2 { ":" } else { FORM[*i] };
-                    ui.text(r, x + cw * 0.6, ui.ty(y, ui.bh), label, ui.muted, false, 9.0 * ui.cw);
+                    let l = match i {
+                        2 => ":",
+                        5 if redis => "DB index",
+                        i => FORM[*i],
+                    };
+                    ui.text(r, x + cw * 0.6, ui.ty(y, ui.bh), l, ui.muted, false, 9.0 * ui.cw);
                 }
                 let rect = Rect { x: x + label_w, y, w: width - cw * 0.2, h: ui.bh };
-                let ph = match i {
-                    3 if redis => "optional (ACL)",
-                    4 => "Keychain",
-                    6 => "user@bastion[:port], optional",
-                    _ => "",
-                };
+                pos.borrow_mut().push((*i, rect.y, rect.y + rect.h));
                 ui.field(r, rect, "", &f.fields[*i], v.focus == Focus::Form(*i), ph, *i == F_PASSWORD);
                 hits.push((rect, Hit::Db(DbHit::FormField(*i))));
                 x += label_w + width;
             }
-            y += ui.bh + gap;
+            y + ui.bh + gap
+        };
+        // A choice: segments on as many lines as they need.
+        let choice = |r: &mut Renderer, hits: &mut Vec<(Rect, Hit)>, mut y: f32, label: &str, items: Vec<(&str, bool, DbHit)>| {
+            ui.text(r, x0, ui.ty(y, ui.bh), label, ui.muted, false, 10.0 * ui.cw);
+            let mut line: Vec<(&str, bool, DbHit)> = Vec::new();
+            let mut used = 0.0;
+            for it in items {
+                let w = (r.ui_width(it.0, false) + 2.0 * ui.pad()).round();
+                if !line.is_empty() && used + w > fw {
+                    ui.segmented(r, hits, fx, y, &line);
+                    y += ui.bh + gap * 0.5;
+                    line.clear();
+                    used = 0.0;
+                }
+                used += w;
+                line.push(it);
+            }
+            ui.segmented(r, hits, fx, y, &line);
+            y + ui.bh + gap
+        };
+        // Muted lines under a field.
+        let note = |r: &mut Renderer, mut y: f32, text: &str| {
+            for l in wrap(text, (fw / cw) as usize) {
+                ui.text(r, fx, y, &l, ui.muted, false, fw);
+                y += ch * 1.15;
+            }
+            y + gap * 0.5
+        };
+        y = row(r, hits, y, FORM[0], &[(0, "")]);
+        // Label: free text, with the usual ones and those in use to pick.
+        let label_w = (cw * 13.0).min(fw * 0.4);
+        ui.text(r, x0, ui.ty(y, ui.bh), FORM[F_LABEL], ui.muted, false, 10.0 * ui.cw);
+        let rect = Rect { x: fx, y, w: label_w, h: ui.bh };
+        pos.borrow_mut().push((F_LABEL, rect.y, rect.y + rect.h));
+        ui.field(r, rect, "", &f.fields[F_LABEL], v.focus == Focus::Form(F_LABEL), "dev, staging, prod…", false);
+        hits.push((rect, Hit::Db(DbHit::FormField(F_LABEL))));
+        let current = f.fields[F_LABEL].text().trim().to_lowercase();
+        let mut labels: Vec<String> = Env::SUGGESTED.iter().map(|s| s.to_string()).collect();
+        for s in &v.specs {
+            let l = s.env.label();
+            if !l.is_empty() && !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                labels.push(l.to_string());
+            }
         }
-        // Environment, SSL and read-only (on one row when it fits).
-        ui.text(r, x0, ui.ty(y, ui.bh), "Env", ui.muted, false, 10.0 * ui.cw);
-        let mut bx = fx;
-        for e in Env::ALL {
-            let b = ui.button(r, hits, bx, y, e.label(), f.env == e, DbHit::FormEnv(e), th.ansi[e.ansi()]);
-            bx = b.x + b.w + cw * 0.4;
+        let mut bx = fx + label_w + cw * 0.6;
+        for l in labels {
+            let bw = ui.width(r, &l);
+            if bx + bw > x0 + w {
+                break;
+            }
+            let b = ui.button(r, hits, bx, y, &l, l.to_lowercase() == current, DbHit::FormLabel(l.clone()), th.ansi[Env(l.clone()).ansi()]);
+            bx = b.x + b.w + cw * 0.3;
         }
+        y += ui.bh + gap;
+        y = row(r, hits, y, FORM[1], &[(1, ""), (2, "")]);
+        y = row(r, hits, y, FORM[3], &[(3, if redis { "optional (ACL)" } else if f.pw_from != PwFrom::Keychain && f.pw_from != PwFrom::AwsIam { "from the source" } else { "" }), (5, "")]);
+
+        // ---- how the host is reached
+        r.rect(x0, y - gap * 0.5, w, ui.line, ui.border);
+        y += gap * 0.5;
+        let vias = Via::ALL.iter().map(|x| (x.label(), *x == f.via, DbHit::FormVia(*x))).collect();
+        y = choice(r, hits, y, "Via", vias);
+        match f.via {
+            Via::Direct => y = note(r, y, "Straight to Host:Port."),
+            Via::Ssh => y = row(r, hits, y, FORM[7], &[(7, "user@bastion[:port]")]),
+            Via::Ec2 => y = row(r, hits, y, FORM[8], &[(8, "i-0abc…: SSM forwards to Host from it")]),
+            Via::Ecs => {
+                y = row(r, hits, y, FORM[9], &[(9, ""), (10, "")]);
+                y = row(r, hits, y, FORM[11], &[(11, "else the first running one")]);
+            }
+            Via::Script => {
+                y = row(r, hits, y, FORM[14], &[(14, "a command, run with sh -c")]);
+                y = note(
+                    r,
+                    y,
+                    "Gets $WICTERM_DB_HOST, $WICTERM_DB_PORT, $WICTERM_LOCAL_PORT. Listening on the local port: the tunnel. Ending well: a step, then Host:Port.",
+                );
+            }
+        }
+        if f.via.aws() {
+            y = row(r, hits, y, "AWS", &[(12, "profile (else default)"), (13, "profile's")]);
+        }
+
+        // ---- the password
+        r.rect(x0, y - gap * 0.5, w, ui.line, ui.border);
+        y += gap * 0.5;
+        let pws = f.pw_choices().into_iter().map(|p| (p.label(), p == f.pw_from, DbHit::FormPw(p))).collect();
+        y = choice(r, hits, y, "Password", pws);
+        match f.pw_from {
+            PwFrom::Keychain => y = row(r, hits, y, "", &[(F_PASSWORD, "kept in the Keychain")]),
+            PwFrom::AwsSecret => y = row(r, hits, y, FORM[15], &[(15, "id or ARN (JSON: username, password)")]),
+            PwFrom::AwsIam => y = note(r, y, "An IAM token for User (aws rds generate-db-auth-token)."),
+            PwFrom::TaskVar => {
+                y = row(r, hits, y, FORM[16], &[(16, "a variable of the task")]);
+                y = note(r, y, "Read with ECS Exec: a password, or a URL (user and database too).");
+            }
+            PwFrom::Command => {
+                y = row(r, hits, y, FORM[17], &[(17, "run with sh -c")]);
+                y = note(r, y, "Its last line: a password, or a URL (user and database too).");
+            }
+        }
+        if f.aws() && !f.via.aws() {
+            y = row(r, hits, y, "AWS", &[(12, "profile (else default)"), (13, "profile's")]);
+        }
+
+        // SSL and read-only.
+        r.rect(x0, y - gap * 0.5, w, ui.line, ui.border);
+        y += gap * 0.5;
         let ssl = format!("SSL: {}", f.ssl.label());
         let ro = if f.readonly { "☑ Read-only" } else { "☐ Read-only" };
-        if bx + cw + ui.width(r, &ssl) + ui.width(r, ro) + cw * 0.4 > x0 + w {
-            y += ui.bh + gap;
-            bx = fx;
-        } else {
-            bx += cw;
-        }
-        let b = ui.button(r, hits, bx, y, &ssl, false, DbHit::FormSsl, th.accent);
+        let b = ui.button(r, hits, fx, y, &ssl, false, DbHit::FormSsl, th.accent);
         ui.button(r, hits, b.x + b.w + cw * 0.4, y, ro, f.readonly, DbHit::FormReadonly, th.ansi[1]);
+        y += ui.bh + ch;
+        let field_pos = pos.into_inner().into_iter().map(|(i, t, b)| (i, scroll.content_y(t), scroll.content_y(b))).collect();
+        scroll.end(r, y, hits, first_hit, with_alpha(th.fg, 0.25));
+        if scroll.offset > 0.0 {
+            r.rect(fr.x + ui.line, body_top - ui.line, fr.w - ui.line, ui.line, ui.border);
+        }
+        let mut y = fr.y + ch * 0.6;
+        let title = if f.editing.is_some() { "Edit connection".to_string() } else { format!("New connection · {}", f.kind.label()) };
+        let title = title.as_str();
+        // Buttons on the title row, right-aligned.
+        let mut bx = x0 + w;
+        for (label, hit, on) in [("Cancel", DbHit::FormCancel, false), ("Save ↵", DbHit::FormSave, true), ("Test", DbHit::FormTest, false)] {
+            bx -= ui.width(r, label);
+            ui.button(r, hits, bx, y, label, on, hit, th.accent);
+            bx -= cw * 0.4;
+        }
+        let tn = ((bx - x0) / cw).max(0.0) as usize;
+        ui.text(r, x0, ui.ty(y, ui.bh), &title, th.fg, true, tn as f32 * ui.cw);
+        y += ui.bh + (ch * 0.3).round();
+        if let Some((m, c)) = status {
+            ui.text(r, x0, y, &m, c, false, cols as f32 * ui.cw);
+        }
+        if let Some(f) = &mut v.form {
+            f.scroll = scroll;
+            f.field_pos = field_pos;
+        }
     }
 
     // ------------------------------------------------ an open connection
@@ -4003,13 +4267,3 @@ mod tests {
         assert_eq!(joined, vec!["abc", "def", "gh"]);
     }
 }
-
-
-
-
-
-
-
-
-
-
