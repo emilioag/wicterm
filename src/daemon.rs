@@ -211,6 +211,10 @@ struct Session {
 struct Client {
     tx: SyncSender<ServerMsg>,
     attached: Option<SessionId>,
+    /// The protocol agreed in Hello (4 until then).
+    version: u32,
+    /// The last frame this client got, for FrameDiffs (protocol 5).
+    last: Option<Frame>,
 }
 
 struct State {
@@ -382,7 +386,7 @@ fn mark_active_dirty(st: &mut State, sid: SessionId) {
 fn handle(st: &mut State, msg: Hub) {
     match msg {
         Hub::NewClient(id, tx) => {
-            st.clients.insert(id, Client { tx, attached: None });
+            st.clients.insert(id, Client { tx, attached: None, version: PROTOCOL_VERSION, last: None });
         }
         Hub::ClientGone(id) => {
             if let Some(c) = st.clients.remove(&id) {
@@ -541,8 +545,23 @@ fn unique_name(st: &State, wanted: Option<String>) -> String {
 fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
     let attached = st.clients.get(&cid).and_then(|c| c.attached);
     match msg {
-        ClientMsg::Hello { .. } => {
-            send(st, cid, ServerMsg::Hello { version: PROTOCOL_VERSION, pid: std::process::id() })
+        ClientMsg::Hello { version } => {
+            let version = proto::negotiate(version);
+            if let Some(c) = st.clients.get_mut(&cid) {
+                c.version = version;
+            }
+            send(st, cid, ServerMsg::Hello { version, pid: std::process::id() })
+        }
+        ClientMsg::Resync => {
+            if let Some(c) = st.clients.get_mut(&cid) {
+                c.last = None;
+            }
+            if let Some(tab) = attached.and_then(|s| st.sessions.iter_mut().find(|x| x.id == s)).and_then(|s| {
+                let a = s.active;
+                s.tabs.iter_mut().find(|t| Some(t.id) == a)
+            }) {
+                tab.dirty = true;
+            }
         }
         ClientMsg::ListSessions => {
             let list = all_sessions(st);
@@ -1051,14 +1070,25 @@ fn flush_frames(st: &mut State) {
     }
     for (cid, frame, extra) in out {
         let tab = frame.tab;
-        if let Some(c) = st.clients.get(&cid) {
-            match c.tx.try_send(ServerMsg::Frame(frame)) {
+        if let Some(c) = st.clients.get_mut(&cid) {
+            // Only what changed since the last frame this client got, when
+            // it can take that.
+            let diff = if c.version >= 5 { c.last.as_ref().and_then(|l| l.diff(&frame)) } else { None };
+            let msg = match diff {
+                Some(d) => ServerMsg::FrameDiff(d),
+                None => ServerMsg::Frame(frame.clone()),
+            };
+            match c.tx.try_send(msg) {
                 Ok(()) => {
+                    if c.version >= 5 {
+                        c.last = Some(frame);
+                    }
                     if let Some(x) = extra {
                         let _ = c.tx.try_send(ServerMsg::FrameExtra(x));
                     }
                 }
-                // Client is behind: drop this frame and retry next tick.
+                // Client is behind: drop this frame and retry next tick (the
+                // next diff is from the last frame it did get).
                 Err(TrySendError::Full(_)) => {
                     if let Some((si, ti)) = find_tab(st, tab) {
                         st.sessions[si].tabs[ti].dirty = true;

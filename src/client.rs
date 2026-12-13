@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub struct Conn {
     pub reader: BufReader<UnixStream>,
     pub writer: BufWriter<UnixStream>,
+    /// The last frame, to rebuild frames sent as diffs.
+    pub frames: proto::FrameBase,
 }
 
 impl Conn {
@@ -17,8 +19,15 @@ impl Conn {
         proto::write_msg(&mut self.writer, msg)
     }
 
+    /// The next message; a FrameDiff comes back as the whole Frame.
     pub fn recv(&mut self) -> std::io::Result<ServerMsg> {
-        proto::read_msg(&mut self.reader)
+        loop {
+            let msg = proto::read_msg(&mut self.reader)?;
+            match self.frames.take(msg) {
+                Ok(m) => return Ok(m),
+                Err(()) => self.send(&ClientMsg::Resync)?,
+            }
+        }
     }
 
     /// Send a request and wait for the first reply that is not a frame/update.
@@ -52,13 +61,16 @@ impl Conn {
 fn try_connect() -> std::io::Result<Conn> {
     let s = UnixStream::connect(proto::socket_path())?;
     let w = s.try_clone()?;
-    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w) };
-    c.send(&ClientMsg::Hello { version: proto::PROTOCOL_VERSION })?;
+    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
+    // Ask for the newest version; the daemon answers the one both speak
+    // (an older daemon always answers its own).
+    c.send(&ClientMsg::Hello { version: proto::PROTOCOL_LATEST })?;
     match c.recv()? {
-        ServerMsg::Hello { version, .. } if version == proto::PROTOCOL_VERSION => Ok(c),
+        ServerMsg::Hello { version, .. } if (proto::PROTOCOL_VERSION..=proto::PROTOCOL_LATEST).contains(&version) => Ok(c),
         ServerMsg::Hello { version, .. } => Err(std::io::Error::other(format!(
-            "daemon speaks protocol v{version}, client v{}; run `wicterm kill-server`",
-            proto::PROTOCOL_VERSION
+            "daemon speaks protocol v{version}, client v{}–v{}; run `wicterm kill-server`",
+            proto::PROTOCOL_VERSION,
+            proto::PROTOCOL_LATEST
         ))),
         _ => Err(std::io::Error::other("bad handshake")),
     }
@@ -70,7 +82,7 @@ pub fn daemon_pid() -> Option<u32> {
     let s = UnixStream::connect(proto::socket_path()).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let w = s.try_clone().ok()?;
-    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w) };
+    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
     c.send(&ClientMsg::Hello { version: proto::PROTOCOL_VERSION }).ok()?;
     match c.recv().ok()? {
         ServerMsg::Hello { pid, .. } => Some(pid),
@@ -124,4 +136,94 @@ fn spawn_daemon() -> anyhow::Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Frame;
+
+    /// A real daemon (in a temporary runtime dir), a client of protocol 4
+    /// (whole frames) and one of 5 (diffs) attached to the same session:
+    /// both end with the same screen, and the second got diffs.
+    /// `cargo test --bin wicterm diffs_end_to_end -- --ignored`
+    #[test]
+    #[ignore]
+    fn diffs_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("wicterm-diff-test-{}", std::process::id()));
+        unsafe { std::env::set_var("WICTERM_RUNTIME_DIR", &dir) };
+        std::thread::spawn(|| crate::daemon::run(true));
+        let open = |version: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let s = loop {
+                match UnixStream::connect(proto::socket_path()) {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let w = s.try_clone().unwrap();
+            let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
+            c.send(&ClientMsg::Hello { version }).unwrap();
+            match proto::read_msg::<_, ServerMsg>(&mut c.reader).unwrap() {
+                ServerMsg::Hello { version: v, .. } => assert_eq!(v, version),
+                m => panic!("{m:?}"),
+            }
+            c
+        };
+        let mut old = open(4);
+        let mut new = open(5);
+        old.send(&ClientMsg::CreateSession { name: Some("diff".into()), cwd: None, attach: true }).unwrap();
+        let sid = loop {
+            if let ServerMsg::Attached(s) = proto::read_msg::<_, ServerMsg>(&mut old.reader).unwrap() {
+                break s.id;
+            }
+        };
+        new.send(&ClientMsg::Attach { session: sid }).unwrap();
+        old.send(&ClientMsg::Resize { cols: 80, rows: 24, cell_w: 8, cell_h: 16 }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let tab = loop {
+            if let ServerMsg::Attached(s) = proto::read_msg::<_, ServerMsg>(&mut new.reader).unwrap() {
+                break s.active_tab.unwrap();
+            }
+        };
+        let input = b"for i in $(seq 1 60); do echo line $i; sleep 0.01; done; printf 'done\\n'\r".to_vec();
+        old.send(&ClientMsg::Input { tab, data: input }).unwrap();
+        // Read both until quiet; count what the new one got.
+        let drain = |c: &mut Conn, count: &mut (usize, usize, usize)| -> Option<Frame> {
+            let mut last = None;
+            let quiet = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < quiet {
+                let Ok(msg) = proto::read_msg::<_, ServerMsg>(&mut c.reader) else { continue };
+                let bytes = postcard::to_stdvec(&msg).map(|b| b.len()).unwrap_or(0);
+                match &msg {
+                    ServerMsg::Frame(_) => (count.0, count.2) = (count.0 + 1, count.2 + bytes),
+                    ServerMsg::FrameDiff(_) => (count.1, count.2) = (count.1 + 1, count.2 + bytes),
+                    _ => {}
+                }
+                if let Ok(ServerMsg::Frame(f)) = c.frames.take(msg) {
+                    last = Some(f);
+                }
+            }
+            last
+        };
+        let (mut co, mut cn) = ((0, 0, 0), (0, 0, 0));
+        let h = std::thread::spawn(move || {
+            let f = drain(&mut old, &mut co);
+            (f, co, old)
+        });
+        let fnew = drain(&mut new, &mut cn).expect("frames");
+        let (fold, co, mut old) = h.join().unwrap();
+        let fold = fold.expect("frames");
+        let text = |f: &Frame| f.cells.iter().map(|c| c.c).collect::<String>();
+        assert!(text(&fnew).contains("line 60"), "{}", text(&fnew));
+        assert_eq!(fold.cells, fnew.cells);
+        assert_eq!(co.1, 0, "protocol 4 got diffs");
+        assert!(cn.1 > 0, "protocol 5 got no diffs: {cn:?}");
+        eprintln!("protocol 4: {co:?} (frames, diffs, bytes); protocol 5: {cn:?}");
+        let _ = old.send(&ClientMsg::KillSession { session: sid });
+        let _ = old.send(&ClientMsg::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -307,4 +307,4 @@ accent = "#7aa2f7"
 
 ## Pendiente para próximas versiones
 
-Splits de paneles; diffs de frames en lugar de snapshots completos; sesiones que sobrevivan a un reinicio del daemon.
+Splits de paneles; sesiones que sobrevivan a un reinicio del daemon.

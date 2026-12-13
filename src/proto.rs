@@ -6,7 +6,18 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
+/// The oldest version this build still speaks: a window and a daemon
+/// meet if their ranges overlap.
 pub const PROTOCOL_VERSION: u32 = 4;
+/// The newest version this build speaks. 5: frames can come as `FrameDiff`
+/// (only the rows that changed) and the client can ask for `Resync`.
+pub const PROTOCOL_LATEST: u32 = 5;
+
+/// The version a daemon speaks with a client that asked for `asked` (what
+/// it sends back in Hello). Daemons before 0.1.29 always answer 4.
+pub fn negotiate(asked: u32) -> u32 {
+    if asked < PROTOCOL_VERSION { PROTOCOL_LATEST } else { asked.min(PROTOCOL_LATEST) }
+}
 
 pub type SessionId = u64;
 pub type TabId = u64;
@@ -107,6 +118,9 @@ pub enum ClientMsg {
     /// Find `query` in the tab's scrollback and screen (smart case: case
     /// sensitive once it has an uppercase letter).
     Search { tab: TabId, query: String },
+    /// The client could not apply a FrameDiff: send the next frame whole
+    /// (protocol 5).
+    Resync,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +154,30 @@ pub enum ServerMsg {
     /// Where `query` is, oldest first, in scrollback coordinates (line 0 =
     /// the oldest kept), with the history size they were found at.
     SearchHits { tab: TabId, query: String, history: u32, hits: Vec<SearchHit>, more: bool },
+    /// The next frame as a change to the previous one sent on this
+    /// connection (only to a client that spoke protocol 5 in Hello).
+    FrameDiff(FrameDiff),
+}
+
+/// A frame as the rows that changed since the previous one (same tab and
+/// size), after moving them up by `scroll` rows, as output scrolling does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FrameDiff {
+    pub tab: TabId,
+    pub cols: u16,
+    pub rows: u16,
+    /// Rows the old screen moves up before the changed rows are written
+    /// (the rows it uncovers at the bottom are always among them).
+    pub scroll: u16,
+    /// (row, its `cols` cells).
+    pub lines: Vec<(u16, Vec<Cell>)>,
+    pub cursor: (u16, u16),
+    pub cursor_shape: CursorShape,
+    pub mode: u32,
+    pub display_offset: u32,
+    pub history: u32,
+    pub marks: Vec<Mark>,
+    pub edit: Option<(u32, u32)>,
 }
 
 /// A match: its first and last cell, (column, scrollback line), inclusive.
@@ -285,6 +323,118 @@ pub struct Frame {
     pub edit: Option<(u32, u32)>,
 }
 
+impl Frame {
+    fn row(&self, i: usize) -> &[Cell] {
+        let c = self.cols as usize;
+        &self.cells[i * c..(i + 1) * c]
+    }
+
+    /// `new` as a change to this frame; None when it is another tab or
+    /// size, or when every row changed (the whole frame is as small).
+    pub fn diff(&self, new: &Frame) -> Option<FrameDiff> {
+        if self.tab != new.tab || self.cols != new.cols || self.rows != new.rows || new.cells.len() != self.cells.len() {
+            return None;
+        }
+        let rows = new.rows as usize;
+        if rows == 0 || new.cols == 0 {
+            return None;
+        }
+        // Rows of `new` equal to row `i + k` of the old screen.
+        let same = |k: usize| (0..rows - k).filter(|&i| new.row(i) == self.row(i + k)).count();
+        // Did the screen scroll? Try the first few places where the old
+        // screen has the new top row, and keep the one that matches most.
+        let mut scroll = 0;
+        let mut best = same(0);
+        if best < rows {
+            let top = new.row(0);
+            for k in (1..rows).filter(|&k| self.row(k) == top).take(4) {
+                let n = same(k);
+                if n > best {
+                    (scroll, best) = (k, n);
+                }
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        let lines = (0..rows)
+            .filter(|&i| i + scroll >= rows || new.row(i) != self.row(i + scroll))
+            .map(|i| (i as u16, new.row(i).to_vec()))
+            .collect();
+        Some(FrameDiff {
+            tab: new.tab,
+            cols: new.cols,
+            rows: new.rows,
+            scroll: scroll as u16,
+            lines,
+            cursor: new.cursor,
+            cursor_shape: new.cursor_shape,
+            mode: new.mode,
+            display_offset: new.display_offset,
+            history: new.history,
+            marks: new.marks.clone(),
+            edit: new.edit,
+        })
+    }
+
+    /// Apply `d` to this frame; false (and unchanged) when it does not fit.
+    pub fn apply(&mut self, d: FrameDiff) -> bool {
+        let (cols, rows) = (d.cols as usize, d.rows as usize);
+        if self.tab != d.tab || self.cols != d.cols || self.rows != d.rows || self.cells.len() != cols * rows {
+            return false;
+        }
+        if rows > 0 && d.scroll as usize >= rows {
+            return false;
+        }
+        if d.lines.iter().any(|(r, cells)| *r as usize >= rows || cells.len() != cols) {
+            return false;
+        }
+        self.cells.rotate_left(d.scroll as usize * cols);
+        for (r, cells) in d.lines {
+            let at = r as usize * cols;
+            for (slot, c) in self.cells[at..at + cols].iter_mut().zip(cells) {
+                *slot = c;
+            }
+        }
+        self.cursor = d.cursor;
+        self.cursor_shape = d.cursor_shape;
+        self.mode = d.mode;
+        self.display_offset = d.display_offset;
+        self.history = d.history;
+        self.marks = d.marks;
+        self.edit = d.edit;
+        true
+    }
+}
+
+/// A client's copy of the last frame the daemon sent on its connection, to
+/// turn FrameDiffs back into frames.
+#[derive(Default)]
+pub struct FrameBase(Option<Frame>);
+
+impl FrameBase {
+    /// `msg` as the client should see it: a FrameDiff becomes the whole
+    /// Frame. Err(()) when a diff does not fit the last frame (send Resync).
+    pub fn take(&mut self, msg: ServerMsg) -> Result<ServerMsg, ()> {
+        match msg {
+            ServerMsg::Frame(f) => {
+                self.0 = Some(f.clone());
+                Ok(ServerMsg::Frame(f))
+            }
+            ServerMsg::FrameDiff(d) => {
+                if let Some(base) = &mut self.0
+                    && base.apply(d)
+                {
+                    return Ok(ServerMsg::Frame(base.clone()));
+                }
+                self.0 = None;
+                Err(())
+            }
+            other => Ok(other),
+        }
+    }
+}
+
 pub fn write_msg<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
     let bytes = postcard::to_stdvec(msg).map_err(|e| io::Error::other(e.to_string()))?;
     w.write_all(&(bytes.len() as u32).to_le_bytes())?;
@@ -316,4 +466,101 @@ pub fn runtime_dir() -> PathBuf {
 
 pub fn socket_path() -> PathBuf {
     runtime_dir().join("wicterm.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(c: char) -> Cell {
+        Cell { c, fg: WColor::Fg, bg: WColor::Bg, flags: 0, extra: None }
+    }
+
+    /// A frame whose row `i` reads `text(i)`.
+    fn frame(cols: u16, rows: u16, text: impl Fn(usize) -> String) -> Frame {
+        let mut cells = Vec::new();
+        for r in 0..rows as usize {
+            let t: Vec<char> = text(r).chars().collect();
+            cells.extend((0..cols as usize).map(|c| cell(*t.get(c).unwrap_or(&' '))));
+        }
+        Frame {
+            tab: 1,
+            cols,
+            rows,
+            cells,
+            cursor: (0, 0),
+            cursor_shape: CursorShape::Block,
+            mode: 0,
+            display_offset: 0,
+            history: 0,
+            marks: vec![],
+            edit: None,
+        }
+    }
+
+    fn size(m: &ServerMsg) -> usize {
+        postcard::to_stdvec(m).unwrap().len()
+    }
+
+    fn round_trip(old: &Frame, new: &Frame) -> FrameDiff {
+        let d = old.diff(new).expect("a diff");
+        let mut base = FrameBase::default();
+        base.take(ServerMsg::Frame(old.clone())).unwrap();
+        match base.take(ServerMsg::FrameDiff(d.clone())).unwrap() {
+            ServerMsg::Frame(f) => assert_eq!(f.cells, new.cells),
+            _ => panic!(),
+        }
+        d
+    }
+
+    #[test]
+    fn a_typed_character_sends_one_row() {
+        let old = frame(80, 24, |r| format!("line {r}"));
+        let mut new = old.clone();
+        new.cells[5 * 80 + 10] = cell('x');
+        new.cursor = (11, 5);
+        let d = round_trip(&old, &new);
+        assert_eq!((d.scroll, d.lines.len()), (0, 1));
+        assert!(size(&ServerMsg::FrameDiff(d)) * 10 < size(&ServerMsg::Frame(new)));
+    }
+
+    #[test]
+    fn scrolling_output_sends_the_new_rows() {
+        let old = frame(80, 24, |r| format!("output {r}"));
+        let new = frame(80, 24, |r| format!("output {}", r + 3));
+        let d = round_trip(&old, &new);
+        assert_eq!(d.scroll, 3);
+        assert_eq!(d.lines.iter().map(|l| l.0).collect::<Vec<_>>(), [21, 22, 23]);
+        // Blank rows match anywhere: still found with blank lines around.
+        let old = frame(40, 10, |r| if r % 2 == 0 { String::new() } else { format!("o{r}") });
+        let new = frame(40, 10, |r| if (r + 1) % 2 == 0 { String::new() } else { format!("o{}", r + 1) });
+        assert_eq!(round_trip(&old, &new).scroll, 1);
+    }
+
+    #[test]
+    fn no_diff_across_tabs_or_sizes() {
+        let old = frame(80, 24, |r| format!("{r}"));
+        let mut other = old.clone();
+        other.tab = 2;
+        assert!(old.diff(&other).is_none());
+        assert!(old.diff(&frame(81, 24, |r| format!("{r}"))).is_none());
+        // Everything changed: the whole frame is as small.
+        assert!(old.diff(&frame(80, 24, |r| format!("other {r}"))).is_none());
+        // A diff that does not fit is refused, and the base forgotten.
+        let mut base = FrameBase::default();
+        let d = old.diff(&{
+            let mut f = old.clone();
+            f.cells[0] = cell('z');
+            f
+        });
+        assert!(base.take(ServerMsg::FrameDiff(d.unwrap())).is_err());
+    }
+
+    #[test]
+    fn versions_meet() {
+        assert_eq!(negotiate(4), 4);
+        assert_eq!(negotiate(5), 5);
+        assert_eq!(negotiate(9), PROTOCOL_LATEST);
+        assert_eq!(negotiate(0), PROTOCOL_LATEST);
+    }
 }

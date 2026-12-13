@@ -77,6 +77,8 @@ pub enum UserEvent {
     /// The hang watchdog checking the UI thread still answers (see `watchdog`).
     Ping(u64),
     Server(ServerMsg),
+    /// A frame diff from the daemon did not fit: ask for a whole frame.
+    Resync,
     Disconnected,
     Lsp(lsp::LspEvent),
     /// A request from a coding agent (see agent.rs).
@@ -873,13 +875,19 @@ impl App {
             Target::Attach(name) => ClientMsg::Attach { session: conn.find(&name)?.id },
         };
         conn.send(&first)?;
-        let client::Conn { mut reader, writer } = conn;
+        let client::Conn { mut reader, writer, mut frames } = conn;
         let proxy = self.proxy.clone();
         std::thread::Builder::new().name("daemon-reader".into()).spawn(move || {
             loop {
                 match proto::read_msg::<_, ServerMsg>(&mut reader) {
                     Ok(msg) => {
-                        if proxy.send_event(UserEvent::Server(msg)).is_err() {
+                        // A diff becomes the whole frame here; one that does
+                        // not fit asks for the next frame whole.
+                        let ev = match frames.take(msg) {
+                            Ok(msg) => UserEvent::Server(msg),
+                            Err(()) => UserEvent::Resync,
+                        };
+                        if proxy.send_event(ev).is_err() {
                             break;
                         }
                     }
@@ -2272,6 +2280,8 @@ impl App {
                 }
             }
             ServerMsg::SearchHits { tab, query, history, hits, more } => self.on_search_hits(tab, query, history, hits, more),
+            // Turned into a Frame by the reader thread.
+            ServerMsg::FrameDiff(_) => {}
             ServerMsg::FrameExtra(x) => {
                 self.daemon_has_search = true;
                 if self.frame.as_ref().is_some_and(|f| f.tab == x.tab) {
@@ -4427,6 +4437,7 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            UserEvent::Resync => self.send(ClientMsg::Resync),
             UserEvent::Disconnected => {
                 self.fatal = Some("lost connection to the wicterm daemon".into());
                 el.exit();
