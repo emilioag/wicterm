@@ -335,9 +335,9 @@ impl Glyphs {
     fn rasterize(&mut self, text: &str, style: u8, scale: f32) -> Vec<Piece> {
         let mut one = text.chars();
         if let (Some(c), None) = (one.next(), one.next())
-            && let Some(spec) = super::nicons::spec(c)
+            && let Some((spec, sketch)) = super::nicons::spec(c)
         {
-            return self.icon(spec, scale);
+            return self.icon(spec, sketch, scale);
         }
         let family = self.faces[self.cur].spec.family.clone();
         let size = self.faces[self.cur].spec.size_px * scale;
@@ -414,7 +414,8 @@ impl Glyphs {
     /// A "nativo" icon, drawn here: a line icon is a mask (it takes the
     /// text colour), a badge a colour picture. Square, about the font's size,
     /// centred in 1.5 cells (where Nerd Font icons sit) and in the line.
-    fn icon(&mut self, spec: &super::nicons::Spec, scale: f32) -> Vec<Piece> {
+    /// `sketch`: drawn by hand (the "boceto" set, `sketch`).
+    fn icon(&mut self, spec: &super::nicons::Spec, sketch: bool, scale: f32) -> Vec<Piece> {
         use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
         // Callers enlarge Nerd Font icons (`file_icon_scale`, the panel bar)
         // because those glyphs sit small in their em; these fill theirs, so
@@ -453,7 +454,21 @@ impl Glyphs {
         };
         let white = |a: u8| tiny_skia::Color::from_rgba8(255, 255, 255, a);
         let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let seed = super::sketch::seed(spec.name);
         match spec.badge {
+            None if sketch => {
+                let k = sf / 24.0;
+                super::sketch::lines(&mut pm, spec.d, seed, (255, 255, 255), k, (0.0, 0.0), (1.6 * k).max(1.15), None);
+            }
+            Some(rgb) if sketch => {
+                let c = ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+                if spec.mono.is_empty() {
+                    super::sketch::badge_symbol(&mut pm, spec.d, seed, c);
+                } else {
+                    let hand = self.pick_family(&["Chalkboard SE", "Noteworthy", "Marker Felt", ""]);
+                    self.badge_text(&mut pm, spec.mono, c, (!hand.is_empty()).then_some(hand.as_str()));
+                }
+            }
             None => {
                 let Some(p) = path(spec.d) else { return Vec::new() };
                 let k = sf / 24.0;
@@ -489,7 +504,7 @@ impl Glyphs {
                         pm.stroke_path(&p, &paint, &stroke, Transform::from_row(k, 0.0, 0.0, k, off, off), None);
                     }
                 } else {
-                    self.badge_text(&mut pm, spec.mono, ink);
+                    self.badge_text(&mut pm, spec.mono, ink, None);
                 }
             }
         }
@@ -521,12 +536,14 @@ impl Glyphs {
         }]
     }
 
-    /// A badge's monogram (bold, in the cell font), centred by its ink.
-    fn badge_text(&mut self, pm: &mut tiny_skia::Pixmap, text: &str, ink: (u8, u8, u8)) {
+    /// A badge's monogram (bold, in the cell font or `family`), centred by its ink.
+    fn badge_text(&mut self, pm: &mut tiny_skia::Pixmap, text: &str, ink: (u8, u8, u8), family: Option<&str>) {
         let sf = pm.width() as f32;
         let n = text.chars().count();
-        let size = sf * if n > 2 { 0.36 } else if n == 2 { 0.44 } else { 0.56 };
-        let family = self.faces[self.cur].spec.family.clone();
+        // A sketch's monogram has no square around it: it can be bigger.
+        let big = if family.is_some() { 1.3 } else { 1.0 };
+        let size = sf * big * if n > 2 { 0.36 } else if n == 2 { 0.44 } else { 0.56 };
+        let family = family.map(str::to_string).unwrap_or_else(|| self.faces[self.cur].spec.family.clone());
         let (keys, _, _) = self.shape(&family, text, STYLE_BOLD, size);
         let mut imgs = Vec::new();
         let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);

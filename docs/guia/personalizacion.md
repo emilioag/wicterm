@@ -61,19 +61,25 @@ tamaño de todas a la vez.
 
 ```toml
 [icons]
-set = "auto"   # "wicterm" | "devicons" | "material" | "vscode" | "unicode"
+set = "auto"   # "wicterm" | "nativo" | "boceto" | "devicons" | "material" | "vscode" | "unicode"
 ```
 
 El mismo set en árbol de archivos, pestañas, paneles y barra de título:
 
 - `wicterm`: iconos de línea redondeada, como los IDE modernos.
+- `nativo`: iconos de línea finos y archivos como insignias de color, dibujados
+  por wicterm (no hace falta Nerd Font).
+- `boceto` (o `sketch`): los iconos de `nativo` dibujados a mano alzada, como un
+  wireframe en papel: trazo doble que tiembla y se pasa en los extremos, e
+  insignias con el contorno a mano y sombreado de rayas.
 - `devicons`: logos de los lenguajes.
 - `material`: Material Design.
 - `vscode`: Seti y Codicons.
 - `unicode`: símbolos normales, sin Nerd Font.
 
-`auto` usa devicons si hay una Nerd Font instalada; sin ella, cualquier set se
-dibuja como `unicode`. `[sidebar] file_icon_scale` y `panel_icon_scale` cambian
+`auto` usa `nativo` con el tema «nativo» y si no devicons si hay una Nerd Font
+instalada; sin ella, los sets de Nerd Font se dibujan como `unicode` (`nativo`
+y `boceto` no la necesitan). `[sidebar] file_icon_scale` y `panel_icon_scale` cambian
 su tamaño.
 
 ## Icono de la app

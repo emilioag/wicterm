@@ -19,6 +19,8 @@ pub enum Set {
     Wicterm,
     Unicode,
     Nativo,
+    /// The "nativo" icons, sketched by hand.
+    Boceto,
 }
 
 /// Glyph of each icon in the Nerd Font sets: [devicons, material, vscode, wicterm].
@@ -118,6 +120,7 @@ impl Icons {
     pub fn new(want: IconSet, nerd_font: bool, nativo_theme: bool) -> Self {
         let set = match want {
             IconSet::Nativo => Set::Nativo,
+            IconSet::Boceto => Set::Boceto,
             IconSet::Auto if nativo_theme => Set::Nativo,
             _ if !nerd_font => Set::Unicode,
             IconSet::Auto | IconSet::Devicons => Set::Devicons,
@@ -134,10 +137,25 @@ impl Icons {
         self.set != Set::Unicode
     }
 
+    /// Whether the icons are drawn by wicterm ("nativo" or "boceto") rather
+    /// than taken from a font.
+    pub fn drawn(&self) -> bool {
+        matches!(self.set, Set::Nativo | Set::Boceto)
+    }
+
+    /// The character of drawn icon `name` (`nicons`), plain or sketched.
+    fn draw(&self, name: &str) -> Option<&'static str> {
+        match self.set {
+            Set::Nativo => super::nicons::glyph(name),
+            Set::Boceto => super::nicons::sketch_glyph(name),
+            _ => None,
+        }
+    }
+
     /// Icon `key` in this set; `plain` in the Unicode one.
     fn g(&self, key: &str, plain: &'static str) -> &'static str {
         let col = match self.set {
-            Set::Nativo => return super::nicons::glyph(nativo_name(key)).unwrap_or(plain),
+            Set::Nativo | Set::Boceto => return self.draw(nativo_name(key)).unwrap_or(plain),
             Set::Devicons => 0,
             Set::Material => 1,
             Set::Vscode => 2,
@@ -234,7 +252,7 @@ impl Icons {
         if !self.nerd() {
             return (if is_shell(&n) { "›" } else { "◆" }, None);
         }
-        if self.set == Set::Nativo {
+        if self.drawn() {
             // Monochrome line icons: the tab's colour, not the program's.
             let key = match n.as_str() {
                 s if is_shell(s) => "proc_shell",
@@ -285,9 +303,9 @@ impl Icons {
             return ("·", None);
         }
         let (key, color) = file_kind(name);
-        if self.set == Set::Nativo {
+        if self.drawn() {
             // A badge: it carries its own colour.
-            let badge = super::nicons::glyph(&format!("f_{key}")).or_else(|| super::nicons::glyph("f_file"));
+            let badge = self.draw(&format!("f_{key}")).or_else(|| self.draw("f_file"));
             return (badge.unwrap_or("·"), None);
         }
         (self.g(key, "·"), color)
@@ -296,10 +314,10 @@ impl Icons {
     /// The badge of a database object (relkind: r table, v view, m
     /// materialized view, p partitioned, f foreign); None outside "nativo".
     pub fn db_object(&self, kind: char) -> Option<&'static str> {
-        if self.set != Set::Nativo {
+        if !self.drawn() {
             return None;
         }
-        super::nicons::glyph(match kind {
+        self.draw(match kind {
             'v' => "db_view",
             'm' => "db_matview",
             'p' => "db_partition",
@@ -311,7 +329,7 @@ impl Icons {
     /// The "nativo" icon of a button by its label, and the label to show
     /// after it (the leading symbol the label had for the other sets goes).
     pub fn for_label<'a>(&self, label: &'a str) -> Option<(&'static str, &'a str)> {
-        if self.set != Set::Nativo {
+        if !self.drawn() {
             return None;
         }
         // A leading symbol replaced by the icon.
@@ -322,13 +340,13 @@ impl Icons {
             ("▼ ", "down"), ("⤓ ", "download"), ("✎ ", "editor"),
         ];
         if label == "‹" || label == "›" {
-            return super::nicons::glyph(if label == "‹" { "back" } else { "next" }).map(|g| (g, ""));
+            return self.draw(if label == "‹" { "back" } else { "next" }).map(|g| (g, ""));
         }
         for (lead, name) in LEAD {
             if label.starts_with(lead) {
                 let sym = lead.split(' ').next().unwrap_or(lead);
                 let rest = label[sym.len()..].trim_start();
-                return super::nicons::glyph(name).map(|g| (g, rest));
+                return self.draw(name).map(|g| (g, rest));
             }
         }
         // A word: the icon goes before it.
@@ -338,12 +356,13 @@ impl Icons {
             ("Force Remove", "trash"), ("Containers", "container"), ("Images", "layers"), ("Volumes", "volume"),
             ("Networks", "network"), ("Edit connection", "editor"), ("Retry", "refresh"),
         ];
-        WORD.iter().find(|(w, _)| label.starts_with(w)).and_then(|(_, name)| super::nicons::glyph(name)).map(|g| (g, label))
+        WORD.iter().find(|(w, _)| label.starts_with(w)).and_then(|(_, name)| self.draw(name)).map(|g| (g, label))
     }
 
-    /// A drawn "nativo" icon by name (`nicons`); None in the other sets.
+    /// A drawn "nativo" icon by name (`nicons`), sketched in "boceto"; None
+    /// in the other sets.
     pub fn nativo(&self, name: &str) -> Option<&'static str> {
-        if self.set == Set::Nativo { super::nicons::glyph(name) } else { None }
+        self.draw(name)
     }
 }
 
@@ -496,6 +515,12 @@ mod tests {
         assert!(ic.nerd() && ic.db_object('v').is_some());
         assert_ne!(ic.file("a.rs").0, ic.file("b.py").0);
         assert!(Icons::new(IconSet::Auto, true, false).db_object('r').is_none());
+        let sk = Icons::new(IconSet::Boceto, false, false);
+        assert!(sk.drawn() && sk.db_object('v').is_some());
+        assert_ne!(sk.file("a.rs").0, ic.file("a.rs").0);
+        assert_ne!(sk.panel_git(), ic.panel_git());
+        let c = sk.file("a.rs").0.chars().next().unwrap();
+        assert!(matches!(super::super::nicons::spec(c), Some((s, true)) if s.name == "f_rust"));
     }
 
     #[test]

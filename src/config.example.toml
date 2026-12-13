@@ -90,7 +90,7 @@ command = ""           # or your own command: prompt on stdin, answer on stdout 
 language = "auto"      # language of the explanations ("auto" = the system's)
 
 [icons]                # one set everywhere: file tree, tabs, panels, title bar
-set = "auto"           # "auto" (nativo with the "nativo" theme, else devicons with a Nerd Font, else unicode) | "nativo" (drawn line icons and colour badges, no Nerd Font needed) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
+set = "auto"           # "auto" (nativo with the "nativo" theme, else devicons with a Nerd Font, else unicode) | "nativo" (drawn line icons and colour badges, no Nerd Font needed) | "boceto" (the nativo icons hand-drawn, like a sketch; alias: sketch) | "wicterm" (rounded line icons) | "devicons" | "material" | "vscode" | "unicode"
 
 [files]                # what the file tree and ⌘P leave out (a project's .wicterm/settings.toml adds its own)
 exclude = []           # glob patterns: "*.pyc", "__pycache__", "node_modules", "docs/build" (with "/": from the project root)

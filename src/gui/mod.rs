@@ -27,6 +27,7 @@ mod workspace;
 mod glyphs;
 mod icons;
 mod nicons;
+mod sketch;
 mod input;
 mod render;
 mod termfind;

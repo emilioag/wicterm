@@ -111,6 +111,10 @@ pub enum IconSet {
     /// database objects); no Nerd Font needed. `auto` picks it with the
     /// "nativo" theme.
     Nativo,
+    /// The "nativo" icons drawn by hand, like a sketch or a wireframe on
+    /// paper (wobbly double strokes, hatched badges); no Nerd Font needed.
+    #[serde(alias = "sketch")]
+    Boceto,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1031,7 +1035,7 @@ mod tests {
         assert!(keys.iter().all(|k| k.section != "keybindings" && !k.value.contains("00000")));
         assert!(sections.iter().any(|s| s.name == "font.files"));
         let set = get("icons", "set").unwrap();
-        assert_eq!(set.values, ["\"auto\"", "\"nativo\"", "\"wicterm\"", "\"devicons\"", "\"material\"", "\"vscode\"", "\"unicode\""]);
+        assert_eq!(set.values, ["\"auto\"", "\"nativo\"", "\"boceto\"", "\"wicterm\"", "\"devicons\"", "\"material\"", "\"vscode\"", "\"unicode\""]);
         assert_eq!(get("sidebar", "visible").unwrap().values, ["true", "false"]);
         assert_eq!(get("sidebar", "position").unwrap().values, ["\"left\"", "\"right\""]);
         assert!(get("sidebar", "panel").unwrap().values.contains(&"\"usages\"".to_string()));
