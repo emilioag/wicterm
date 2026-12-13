@@ -23,6 +23,8 @@ pub struct TextField {
     anchor: Option<usize>,
     /// Several lines: ↵ breaks the line, ↑↓ move between lines.
     multiline: bool,
+    /// Where the caret was last drawn (the IME's text being composed goes there).
+    caret_px: std::cell::Cell<Option<(f32, f32, usize)>>,
 }
 
 fn is_word(c: char) -> bool {
@@ -30,10 +32,15 @@ fn is_word(c: char) -> bool {
 }
 
 impl TextField {
+    /// Where the caret was last drawn, and in which font face.
+    pub fn caret_px(&self) -> Option<(f32, f32, usize)> {
+        self.caret_px.get()
+    }
+
     pub fn new(s: &str) -> Self {
         let chars: Vec<char> = s.chars().collect();
         let cursor = chars.len();
-        TextField { chars, cursor, anchor: None, multiline: false }
+        TextField { chars, cursor, anchor: None, multiline: false, caret_px: Default::default() }
     }
 
     /// A text area of several lines, the caret at the start.
@@ -348,6 +355,7 @@ impl TextField {
         let used = r.text(x, y, &visible, fg, bold, max_cells);
         let cx = x + (caret - base) as f32 * cw;
         r.rect_top(cx, y + ch * 0.1, (cw * 0.12).max(1.5).round(), ch * 0.8, accent);
+        self.caret_px.set(Some((cx, y, r.glyphs.cur)));
         used
     }
 }
@@ -405,6 +413,7 @@ impl TextField {
             let cx = x + (ccol - view.1) as f32 * cw;
             let cy = y + (cline - view.0) as f32 * line_h;
             r.rect_top(cx, cy + ch * 0.1, (cw * 0.12).max(1.5).round(), ch * 0.8, accent);
+            self.caret_px.set(Some((cx, cy, r.glyphs.cur)));
         }
     }
 }

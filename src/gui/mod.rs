@@ -654,6 +654,14 @@ struct App {
     scroll_accum: f32,
     focused: bool,
     bell_until: Option<Instant>,
+    /// Text the input method is composing (a dead key's accent, kana…) and
+    /// its caret (a byte offset), drawn where the typing goes until committed.
+    preedit: Option<(String, Option<usize>)>,
+    /// Where the terminal's and the editor's carets were drawn this frame.
+    /// (x, y, font face of the glyphs there.)
+    ime_spots: (Option<(f32, f32, usize)>, Option<(f32, f32, usize)>),
+    /// The spot last given to the input method (for its candidate window).
+    ime_area: Option<(f32, f32, usize)>,
     /// The active tab's hyperlinks and cursor blinking (with its frame).
     frame_extra: Option<proto::FrameExtra>,
     /// When the cursor last moved: blinking starts from it, on.
@@ -789,6 +797,9 @@ impl App {
             scroll_accum: 0.0,
             focused: true,
             bell_until: None,
+            preedit: None,
+            ime_spots: (None, None),
+            ime_area: None,
             frame_extra: None,
             blink_from: Instant::now(),
             blink_shown: true,
@@ -2228,20 +2239,7 @@ impl App {
                     {
                         self.selection = Some((a, self.to_abs(c)));
                     }
-                    if let (Some(w), Some(l), Some(fr)) = (&self.window, self.layout(), &self.frame) {
-                        let r = self.r.as_ref().unwrap();
-                        let (cw, ch) = r.cell(FontArea::Terminal);
-                        w.set_ime_cursor_area(
-                            PhysicalPosition::new(
-                                l.grid_x + fr.cursor.0 as f32 * cw,
-                                self.row_ys
-                                    .get(fr.cursor.1 as usize)
-                                    .copied()
-                                    .unwrap_or(l.grid_y + fr.cursor.1 as f32 * ch),
-                            ),
-                            PhysicalSize::new(cw, ch),
-                        );
-                    }
+                    // The input method's window follows the caret (draw_preedit).
                 }
             }
             ServerMsg::Bell { tab } => {
@@ -2417,6 +2415,50 @@ impl App {
         }
     }
 
+    /// Where typed text goes now: a focused field's caret, the editor's or
+    /// the terminal's.
+    fn typing_spot(&mut self) -> Option<(f32, f32, usize)> {
+        if let Some(f) = self.focused_field() {
+            return f.caret_px();
+        }
+        if self.editor_focused() { self.ime_spots.1 } else { self.ime_spots.0 }
+    }
+
+    /// The input method's text being composed, underlined over where it
+    /// will go; its candidate window is placed under it.
+    fn draw_preedit(&mut self, r: &mut Renderer) {
+        let spot = self.typing_spot();
+        let Some((x, y, face)) = spot else { return };
+        let prev = r.glyphs.cur;
+        r.glyphs.select(face);
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        if spot != self.ime_area
+            && let Some(w) = &self.window
+        {
+            w.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(cw, ch));
+            self.ime_area = spot;
+        }
+        if let Some((text, caret)) = &self.preedit {
+            self.draw_preedit_text(r, x, y, text, *caret);
+        }
+        r.glyphs.select(prev);
+    }
+
+    fn draw_preedit_text(&self, r: &mut Renderer, x: f32, y: f32, text: &str, caret: Option<usize>) {
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let cells = |s: &str| s.chars().map(|c| render::char_width(c).max(1)).sum::<usize>();
+        let n = cells(text);
+        let th = &self.theme;
+        let line = (r.height as f32 / 800.0).max(1.0).round();
+        r.rect(x, y, n as f32 * cw, ch, mix(th.bg, th.fg, 0.10));
+        r.text(x, y, text, th.fg, false, n);
+        r.rect(x, y + ch - line, n as f32 * cw, line, th.accent);
+        if let Some(c) = caret.filter(|c| *c < text.len() && text.is_char_boundary(*c)) {
+            let cx = x + cells(&text[..c]) as f32 * cw;
+            r.rect(cx, y + ch * 0.1, (cw * 0.12).max(1.5).round(), ch * 0.8, th.cursor);
+        }
+    }
+
     fn draw(&mut self) {
         let Some(l) = self.layout() else { return };
         let mut r = self.r.take().unwrap();
@@ -2426,6 +2468,7 @@ impl App {
         self.files_rect = Rect::default();
         r.layer = Layer::Base;
         r.set_ui_font(self.style.proportional);
+        self.ime_spots = (None, None);
 
         self.draw_terminal(&mut r, &l);
         self.draw_editor(&mut r, &l);
@@ -2456,6 +2499,7 @@ impl App {
         self.draw_run_dialog(&mut r, &l);
         self.draw_status(&mut r, &l);
         self.draw_menu(&mut r, &l);
+        self.draw_preedit(&mut r);
         if self.bell_until.is_some_and(|t| Instant::now() < t) {
             // Visual bell: tint the whole window briefly.
             r.rect(0.0, 0.0, r.width as f32, r.height as f32, with_alpha(self.theme.fg, 0.07));
@@ -2562,6 +2606,9 @@ impl App {
         }
 
         self.draw_blocks(r, l, &f, rows, &ys);
+        if cx < cols && cy < rows && visible(ys[cy as usize]) {
+            self.ime_spots.0 = Some((l.grid_x + cx as f32 * cw, ys[cy as usize], r.glyphs.cur));
+        }
 
         // Cursor shapes other than a focused block.
         if cursor_visible && cx < cols && cy < rows && visible(ys[cy as usize]) {
@@ -4441,7 +4488,16 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw(); // the ⌘ link underline
                 }
             }
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                self.preedit = (!text.is_empty()).then(|| (text, cursor.map(|c| c.1)));
+                self.redraw();
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.preedit = None;
+                self.redraw();
+            }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                self.preedit = None;
                 if self.field_insert(&text) || self.overlay.is_some() {
                 } else if self.editor_focused() {
                     self.editor_insert(&text);

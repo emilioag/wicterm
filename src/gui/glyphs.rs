@@ -78,7 +78,7 @@ pub struct Glyphs {
     fallbacks: Vec<String>,
     family_ids: HashMap<String, HashSet<fontdb::ID>>,
     faces: Vec<Face>,
-    cur: usize,
+    pub cur: usize,
     /// Metrics of the selected face (see `select`).
     pub cell_w: f32,
     pub cell_h: f32,

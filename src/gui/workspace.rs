@@ -1645,6 +1645,9 @@ impl App {
                 let y = text.y + (line - ed.scroll_y) as f32 * ch;
                 let c = if focused { th.cursor } else { with_alpha(muted, 0.6) };
                 r.rect_top(x0 + dc * cw, y, (2.0 * l.scale).round(), ch, c);
+                if caret == ed.cursor {
+                    self.ime_spots.1 = Some((x0 + dc * cw, y, r.glyphs.cur));
+                }
             }
         }
         // Footer: position, language, server, diagnostic under the cursor.
