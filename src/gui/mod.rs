@@ -29,6 +29,7 @@ mod icons;
 mod nicons;
 mod input;
 mod render;
+mod termfind;
 mod scroll;
 mod textfield;
 mod outline;
@@ -260,6 +261,8 @@ enum Hit {
     Quick(usize),
     /// Part of the find bar (see find::F_*).
     Find(u8),
+    /// The terminal's find bar (termfind.rs).
+    TermFind(u8),
     /// Accept / reject button of an agent's proposed change.
     Review(u8),
     /// Something in the git panel.
@@ -654,6 +657,10 @@ struct App {
     scroll_accum: f32,
     focused: bool,
     bell_until: Option<Instant>,
+    /// Find in the terminal (⌘F there).
+    tfind: Option<termfind::TermFind>,
+    /// The daemon knows ClientMsg::Search (it sends FrameExtra).
+    daemon_has_search: bool,
     /// Text the input method is composing (a dead key's accent, kana…) and
     /// its caret (a byte offset), drawn where the typing goes until committed.
     preedit: Option<(String, Option<usize>)>,
@@ -797,6 +804,8 @@ impl App {
             scroll_accum: 0.0,
             focused: true,
             bell_until: None,
+            tfind: None,
+            daemon_has_search: false,
             preedit: None,
             ime_spots: (None, None),
             ime_area: None,
@@ -1111,8 +1120,11 @@ impl App {
             "new_file" => self.new_file(),
             "save_file" => self.save_file(),
             "save_as" => self.save_file_as(),
+            "find" if !self.editor_focused() && !self.db.open && !self.dock.open => self.open_term_find(),
             "find" => self.open_find(false),
             "replace" => self.open_find(true),
+            "find_next" if self.tfind.is_some() && !self.editor_focused() => self.term_find_step(true),
+            "find_prev" if self.tfind.is_some() && !self.editor_focused() => self.term_find_step(false),
             "find_next" => self.find_step(true),
             "find_prev" => self.find_step(false),
             "goto_definition" => {
@@ -1911,7 +1923,7 @@ impl App {
             CursorIcon::Text
         } else if let Some(h) = self.sidebar_hit(x, y) {
             match h {
-                Hit::Find(0 | 1) | Hit::Log(logs::LogHit::Search) => CursorIcon::Text,
+                Hit::Find(0 | 1) | Hit::Log(logs::LogHit::Search) | Hit::TermFind(termfind::TF_FIELD) => CursorIcon::Text,
                 Hit::Docker(dockerview::DockHit::Filter | dockerview::DockHit::Cmd) => CursorIcon::Text,
                 Hit::Db(dbview::DbHit::Filter | dbview::DbHit::Search | dbview::DbHit::Where | dbview::DbHit::FormField(_) | dbview::DbHit::Area) => CursorIcon::Text,
                 Hit::Divider => CursorIcon::RowResize,
@@ -2016,6 +2028,7 @@ impl App {
             }
             Hit::FileTabClose(i) => self.close_file(i),
             Hit::Find(c) => self.click_find(c),
+            Hit::TermFind(c) => self.click_term_find(c),
             Hit::Review(c) => self.review_decide(c == agent::R_ACCEPT),
             Hit::Git(h) => self.git_click(h, double),
             Hit::Pr(h) => self.pr_click(h),
@@ -2257,7 +2270,9 @@ impl App {
                     h.sel = 0;
                 }
             }
+            ServerMsg::SearchHits { tab, query, history, hits, more } => self.on_search_hits(tab, query, history, hits, more),
             ServerMsg::FrameExtra(x) => {
+                self.daemon_has_search = true;
                 if self.frame.as_ref().is_some_and(|f| f.tab == x.tab) {
                     self.frame_extra = Some(x);
                 }
@@ -2487,6 +2502,9 @@ impl App {
         r.layer = Layer::Overlay;
         // Above the terminal's text (base text is drawn after base rects).
         self.draw_pr_view(&mut r, &l);
+        if self.tfind.is_some() && !self.db.open && !self.dock.open {
+            self.draw_term_find(&mut r, &l);
+        }
         if self.overlay.is_some() {
             self.draw_overlay(&mut r, &l);
         }
@@ -2553,6 +2571,10 @@ impl App {
         let line = l.scale.round().max(1.0);
         let mut text = String::new();
         let ys = self.row_positions(&f, l, ch, rows);
+        // Find in the terminal: its matches on these rows.
+        let marks = self.term_find_marks(&f);
+        let mark_at = |col: u16, row: u16| marks.iter().find(|m| m.0 == row && col >= m.1 && col <= m.2).map(|m| m.3);
+        let (match_bg, cur_bg) = (self.theme.ansi[3], self.theme.ansi[3]);
         let max_y = r.height as f32;
         let visible = |y: f32| y >= l.grid_y - 0.5 && y + ch <= max_y;
 
@@ -2576,6 +2598,14 @@ impl App {
                 }
                 if cell.flags & flags::DIM != 0 {
                     fg = mix(fg, bg, 0.4);
+                }
+                match mark_at(col, row) {
+                    Some(true) => {
+                        bg = cur_bg;
+                        fg = self.theme.bg;
+                    }
+                    Some(false) => bg = mix(bg, match_bg, 0.35),
+                    None => {}
                 }
                 if self.is_selected(sel, col, row) {
                     bg = self.theme.selection;
@@ -3563,6 +3593,11 @@ impl App {
                 }
             }
         }
+        if !editor_focused && !self.db.open && !self.dock.open && self.overlay.is_none() {
+            if let Some(f) = self.tfind.as_mut().filter(|f| f.focus) {
+                return Some(&mut f.query);
+            }
+        }
         if self.db.open && !editor_focused && self.overlay.is_none() {
             if let Some(f) = self.db.field() {
                 return Some(f);
@@ -3595,6 +3630,7 @@ impl App {
             }
             self.quick_query_changed();
             self.find_changed();
+            self.term_find_changed();
             self.logs_query_changed();
             self.docker_query_changed();
         }
@@ -3613,6 +3649,7 @@ impl App {
         }
         self.quick_query_changed();
         self.find_changed();
+        self.term_find_changed();
         self.redraw();
         true
     }
@@ -4440,6 +4477,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = self.blink_tick() {
             next = next.min(t);
         }
+        if let Some(t) = self.term_find_tick() {
+            next = next.min(t);
+        }
         if let Some(t) = self.outline_tick() {
             next = next.min(t);
         }
@@ -4513,6 +4553,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // A focused text field gets editing keys (and ⌘A/C/X/V) first.
                 if self.field_key(&event) {
+                    return;
+                }
+                if self.overlay.is_none() && self.quick.is_none() && self.term_find_key(&event) {
                     return;
                 }
                 if self.run_dialog.is_some() {
@@ -4749,6 +4792,20 @@ impl ApplicationHandler<UserEvent> for App {
                     self.mouse_buttons |= 1 << bcode;
                 } else {
                     self.mouse_buttons &= !(1 << bcode);
+                }
+                // The terminal's find bar takes its clicks; a click elsewhere
+                // gives the keyboard back.
+                if pressed && let Some(f) = &mut self.tfind {
+                    if f.rect.contains(x, y) && self.overlay.is_none() && self.menu.is_none() {
+                        if let Some(Hit::TermFind(c)) = self.sidebar_hit(x, y) {
+                            self.click_term_find(c);
+                        }
+                        return;
+                    }
+                    if f.focus {
+                        f.focus = false;
+                        self.redraw();
+                    }
                 }
                 // A selection dragged out of the terminal ends wherever the
                 // button comes up (title bar, sidebar, editor…).

@@ -792,6 +792,14 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
             };
             send(st, cid, reply);
         }
+        ClientMsg::Search { tab, query } => {
+            let Some((si, ti)) = find_tab(st, tab) else { return };
+            let term = st.sessions[si].tabs[ti].term.lock();
+            let history = term.grid().history_size() as u32;
+            let (hits, more) = search(&term, &query, 20_000);
+            drop(term);
+            send(st, cid, ServerMsg::SearchHits { tab, query, history, hits, more });
+        }
         ClientMsg::ReadTab { tab, lines } => {
             let Some((si, ti)) = find_tab(st, tab) else {
                 return send(st, cid, ServerMsg::Error("no such tab".into()));
@@ -1192,7 +1200,9 @@ fn snapshot(tab: &Tab) -> (Frame, Option<FrameExtra>) {
     };
     let mode = mode_bits(content.mode);
     let blink = shape != CursorShape::Hidden && term.cursor_style().blinking;
-    let extra = (blink || !links.runs.is_empty()).then(|| FrameExtra { tab: tab.id, links: links.runs, blink });
+    // Always sent: it also tells the client this daemon knows the newer
+    // messages (Search).
+    let extra = Some(FrameExtra { tab: tab.id, links: links.runs, blink });
 
     let frame = Frame {
         tab: tab.id,
@@ -1407,6 +1417,55 @@ fn line_text<T>(term: &Term<T>, l: i32) -> (String, bool) {
         s.truncate(t);
     }
     (s, wrapped)
+}
+
+/// Where `query` is in the scrollback and on the screen, oldest first, at
+/// most `max` (and whether there were more). A line wrapped onto the next is
+/// one line, so a match can go over the wrap. Smart case.
+fn search<T>(term: &Term<T>, query: &str, max: usize) -> (Vec<SearchHit>, bool) {
+    let q: Vec<char> = query.chars().collect();
+    if q.is_empty() {
+        return (Vec::new(), false);
+    }
+    let case = q.iter().any(|c| c.is_uppercase());
+    let fold = |c: char| if case { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let q: Vec<char> = q.into_iter().map(fold).collect();
+    let history = term.grid().history_size() as i64;
+    let cols = term.columns();
+    let last = term.screen_lines() as i64 - 1;
+    let mut hits = Vec::new();
+    // One logical line: its characters and the cell each one starts at.
+    let mut chars: Vec<char> = Vec::new();
+    let mut at: Vec<(u16, i64)> = Vec::new();
+    for abs in 0..=history + last {
+        let row = &term.grid()[Line((abs - history) as i32)];
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            chars.push(fold(cell.c));
+            at.push((c as u16, abs));
+        }
+        if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) && abs < history + last {
+            continue;
+        }
+        let mut i = 0;
+        while i + q.len() <= chars.len() {
+            if chars[i..i + q.len()] == q[..] {
+                if hits.len() == max {
+                    return (hits, true);
+                }
+                hits.push(SearchHit { start: at[i], end: at[i + q.len() - 1] });
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+        chars.clear();
+        at.clear();
+    }
+    (hits, false)
 }
 
 /// Text of a selection in scrollback coordinates (line 0 = the oldest line
@@ -1630,6 +1689,23 @@ mod mode_tests {
         }
         let got: Vec<_> = links.runs.iter().map(|h| (h.row, h.start, h.end, h.group, h.uri.as_str())).collect();
         assert_eq!(got, vec![(0, 2, 10, 0, "https://ex.com/x"), (1, 0, 2, 0, "https://ex.com/x"), (1, 3, 5, 1, "file:///tmp/a")]);
+    }
+
+    #[test]
+    fn search_finds_matches_across_wraps_in_smart_case() {
+        let mut term = Term::new(Config::default(), &TermSize::new(10, 3), VoidListener);
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        // "0123456789abc" wraps; the screen keeps the last 3 rows.
+        p.advance(&mut term, b"Error one\r\nerror two\r\n012345678ERror\r\nlast");
+        let (hits, more) = search(&term, "error", 100);
+        let at: Vec<_> = hits.iter().map(|h| (h.start, h.end)).collect();
+        // Line 2 wraps onto line 3: the third one goes over the wrap.
+        assert_eq!(at, vec![((0, 0), (4, 0)), ((0, 1), (4, 1)), ((9, 2), (3, 3))]);
+        assert!(!more);
+        assert_eq!(search(&term, "Error", 100).0.len(), 1);
+        let (hits, more) = search(&term, "e", 2);
+        assert_eq!((hits.len(), more), (2, true));
+        assert!(search(&term, "", 10).0.is_empty());
     }
 
     #[test]

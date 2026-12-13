@@ -101,6 +101,12 @@ pub enum ClientMsg {
     /// A fixed name for a tab (a run configuration's), shown instead of the
     /// title programs set; None goes back to their title.
     SetTabName { tab: TabId, name: Option<String> },
+    // New messages go last. Send them only to a daemon that has them: one
+    // that sends FrameExtra after its frames (an older one drops the
+    // connection on a message it does not know).
+    /// Find `query` in the tab's scrollback and screen (smart case: case
+    /// sensitive once it has an uppercase letter).
+    Search { tab: TabId, query: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +137,16 @@ pub enum ServerMsg {
     FrameExtra(FrameExtra),
     /// A program in a tab copied text (OSC 52).
     SetClipboard(String),
+    /// Where `query` is, oldest first, in scrollback coordinates (line 0 =
+    /// the oldest kept), with the history size they were found at.
+    SearchHits { tab: TabId, query: String, history: u32, hits: Vec<SearchHit>, more: bool },
+}
+
+/// A match: its first and last cell, (column, scrollback line), inclusive.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct SearchHit {
+    pub start: (u16, i64),
+    pub end: (u16, i64),
 }
 
 /// A frame's hyperlinks (OSC 8) and cursor blinking.
