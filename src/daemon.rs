@@ -12,7 +12,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{self, Color, NamedColor};
 use std::collections::HashMap;
@@ -50,6 +50,8 @@ enum PaneEvent {
         started: Option<u64>,
     },
     BlockEnd { id: BlockId, exit: Option<i32> },
+    /// OSC 52: a program copied this.
+    Copy(String),
     Exit,
 }
 
@@ -76,11 +78,14 @@ impl EventListener for Proxy {
             Event::Bell => PaneEvent::Bell,
             Event::PtyWrite(s) => PaneEvent::PtyWrite(s),
             Event::Exit | Event::ChildExit(_) => PaneEvent::Exit,
+            Event::ClipboardStore(_, text) => PaneEvent::Copy(text),
+            // The frame says whether it blinks.
+            Event::CursorBlinkingChange => PaneEvent::Wakeup,
             Event::ColorRequest(idx, f) => PaneEvent::PtyWrite(f(default_rgb(idx))),
             Event::TextAreaSizeRequest(f) => {
                 PaneEvent::PtyWrite(f(*self.size.lock().unwrap()))
             }
-            // Clipboard over OSC 52 and the rest are ignored in v1.
+            // Reading the clipboard (OSC 52 paste) is never allowed.
             _ => return,
         };
         let _ = self.tx.send(Hub::Pane(self.tab, ev));
@@ -413,6 +418,16 @@ fn handle_pane(st: &mut State, tab: TabId, ev: PaneEvent) {
             let t = &mut st.sessions[si].tabs[ti];
             t.title = t.process.clone().unwrap_or_else(|| "shell".into());
             broadcast_session(st, sid);
+        }
+        PaneEvent::Copy(text) => {
+            // From any tab of the session: the viewers' clipboard.
+            const MAX: usize = 8 << 20;
+            if text.len() <= MAX {
+                let targets: Vec<_> = st.clients.iter().filter(|(_, c)| c.attached == Some(sid)).map(|(id, _)| *id).collect();
+                for c in targets {
+                    send(st, c, ServerMsg::SetClipboard(text.clone()));
+                }
+            }
         }
         PaneEvent::Bell => {
             let is_active = st.sessions[si].active == Some(tab);
@@ -930,7 +945,15 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
     let size = Arc::new(Mutex::new(ws));
     let proxy = Proxy { tab: id, tx: st.hub_tx.clone(), size: size.clone() };
     // kitty_keyboard: programs that ask for it (Claude Code…) tell Shift+Enter from Enter.
-    let tcfg = TermConfig { scrolling_history: cfg.terminal.scrollback, kitty_keyboard: true, ..Default::default() };
+    // The cursor blinks by default or not in the GUI ([terminal]
+    // cursor_blink): frames say whether the program asked for it.
+    let tcfg = TermConfig {
+        scrolling_history: cfg.terminal.scrollback,
+        kitty_keyboard: true,
+        osc52: if cfg.terminal.osc52 { Osc52::OnlyCopy } else { Osc52::Disabled },
+        ..Default::default()
+    };
+
     let term = Term::new(
         tcfg,
         &TermSize { cols: ws.num_cols as usize, lines: ws.num_lines as usize },
@@ -996,7 +1019,7 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
 }
 
 fn flush_frames(st: &mut State) {
-    let mut out: Vec<(ClientId, Frame)> = Vec::new();
+    let mut out: Vec<(ClientId, Frame, Option<FrameExtra>)> = Vec::new();
     for s in &mut st.sessions {
         let viewers: Vec<ClientId> = st
             .clients
@@ -1013,16 +1036,20 @@ fn flush_frames(st: &mut State) {
             continue;
         }
         tab.dirty = false;
-        let frame = snapshot(tab);
+        let (frame, extra) = snapshot(tab);
         for v in viewers {
-            out.push((v, frame.clone()));
+            out.push((v, frame.clone(), extra.clone()));
         }
     }
-    for (cid, frame) in out {
+    for (cid, frame, extra) in out {
         let tab = frame.tab;
         if let Some(c) = st.clients.get(&cid) {
             match c.tx.try_send(ServerMsg::Frame(frame)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(x) = extra {
+                        let _ = c.tx.try_send(ServerMsg::FrameExtra(x));
+                    }
+                }
                 // Client is behind: drop this frame and retry next tick.
                 Err(TrySendError::Full(_)) => {
                     if let Some((si, ti)) = find_tab(st, tab) {
@@ -1085,7 +1112,7 @@ fn mode_bits(m: TermMode) -> u32 {
     mode
 }
 
-fn snapshot(tab: &Tab) -> Frame {
+fn snapshot(tab: &Tab) -> (Frame, Option<FrameExtra>) {
     let term = tab.term.lock();
     let cols = term.columns();
     let rows = term.screen_lines();
@@ -1094,6 +1121,7 @@ fn snapshot(tab: &Tab) -> Frame {
     let blank = proto::Cell { c: ' ', fg: WColor::Fg, bg: WColor::Bg, flags: 0, extra: None };
     let mut cells = vec![blank; cols * rows];
     let mut marks = Vec::new();
+    let mut links = Links::default();
     for ind in content.display_iter {
         let line = ind.point.line.0 + offset;
         if line < 0 || line as usize >= rows {
@@ -1133,6 +1161,9 @@ fn snapshot(tab: &Tab) -> Frame {
         if f.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             fl |= flags::WIDE_SPACER;
         }
+        if let Some(h) = cell.hyperlink() {
+            links.add(line as u16, col as u16, h.id(), h.uri());
+        }
         cells[line as usize * cols + col] = proto::Cell {
             c: cell.c,
             fg: conv_color(cell.fg),
@@ -1160,8 +1191,10 @@ fn snapshot(tab: &Tab) -> Frame {
         _ => CursorShape::Block,
     };
     let mode = mode_bits(content.mode);
+    let blink = shape != CursorShape::Hidden && term.cursor_style().blinking;
+    let extra = (blink || !links.runs.is_empty()).then(|| FrameExtra { tab: tab.id, links: links.runs, blink });
 
-    Frame {
+    let frame = Frame {
         tab: tab.id,
         cols: cols as u16,
         rows: rows as u16,
@@ -1177,6 +1210,37 @@ fn snapshot(tab: &Tab) -> Frame {
         } else {
             wpty::decode_edit(tab.edit.load(Ordering::Relaxed))
         },
+    };
+    (frame, extra)
+}
+
+/// The hyperlinks of a screen, as runs of cells (built cell by cell, in order).
+#[derive(Default)]
+struct Links {
+    runs: Vec<Hyperlink>,
+    /// (id, uri) of each group.
+    groups: Vec<(String, String)>,
+}
+
+impl Links {
+    fn add(&mut self, row: u16, col: u16, id: &str, uri: &str) {
+        if let Some(r) = self.runs.last_mut()
+            && r.row == row
+            && r.end == col
+            && self.groups[r.group as usize].0 == id
+            && r.uri == uri
+        {
+            r.end = col + 1;
+            return;
+        }
+        let group = match self.groups.iter().position(|(i, u)| i == id && u == uri) {
+            Some(g) => g,
+            None => {
+                self.groups.push((id.to_string(), uri.to_string()));
+                self.groups.len() - 1
+            }
+        };
+        self.runs.push(Hyperlink { row, start: col, end: col + 1, group: group as u16, uri: uri.to_string() });
     }
 }
 
@@ -1550,6 +1614,62 @@ mod mode_tests {
         assert_ne!(m & proto::mode::SGR_MOUSE, 0);
         p.advance(&mut term, b"\x1b[?1003l");
         assert_eq!(mode_bits(*term.mode()) & proto::mode::MOUSE_ANY, 0);
+    }
+
+    #[test]
+    fn hyperlinks_are_runs_of_cells() {
+        let mut term = Term::new(Config::default(), &TermSize::new(10, 3), VoidListener);
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        // A link wrapped over two rows, plain text, then another link.
+        p.advance(&mut term, b"ab\x1b]8;id=1;https://ex.com/x\x1b\\0123456789\x1b]8;;\x1b\\ \x1b]8;;file:///tmp/a\x07ls\x1b]8;;\x07");
+        let mut links = Links::default();
+        for ind in term.renderable_content().display_iter {
+            if let Some(h) = ind.cell.hyperlink() {
+                links.add(ind.point.line.0 as u16, ind.point.column.0 as u16, h.id(), h.uri());
+            }
+        }
+        let got: Vec<_> = links.runs.iter().map(|h| (h.row, h.start, h.end, h.group, h.uri.as_str())).collect();
+        assert_eq!(got, vec![(0, 2, 10, 0, "https://ex.com/x"), (1, 0, 2, 0, "https://ex.com/x"), (1, 3, 5, 1, "file:///tmp/a")]);
+    }
+
+    #[test]
+    fn programs_ask_for_a_blinking_cursor() {
+        let mut term = Term::new(Config::default(), &TermSize::new(10, 3), VoidListener);
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        assert!(!term.cursor_style().blinking);
+        p.advance(&mut term, b"\x1b[5 q");
+        assert!(term.cursor_style().blinking);
+        p.advance(&mut term, b"\x1b[6 q");
+        assert!(!term.cursor_style().blinking);
+        let mut cfg = Config::default();
+        cfg.default_cursor_style.blinking = true;
+        assert!(Term::new(cfg, &TermSize::new(10, 3), VoidListener).cursor_style().blinking);
+    }
+
+    #[test]
+    fn osc52_copies_and_never_pastes() {
+        #[derive(Clone)]
+        struct Got(Arc<Mutex<Vec<String>>>);
+        impl EventListener for Got {
+            fn send_event(&self, e: Event) {
+                let s = match e {
+                    Event::ClipboardStore(_, t) => format!("store {t}"),
+                    Event::ClipboardLoad(..) => "load".into(),
+                    _ => return,
+                };
+                self.0.lock().unwrap().push(s);
+            }
+        }
+        let got = Got(Arc::new(Mutex::new(Vec::new())));
+        let cfg = Config { osc52: Osc52::OnlyCopy, ..Default::default() };
+        let mut term = Term::new(cfg, &TermSize::new(10, 3), got.clone());
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        // "hola" in base64, then a request to read the clipboard.
+        p.advance(&mut term, b"\x1b]52;c;aG9sYQ==\x07\x1b]52;c;?\x07");
+        assert_eq!(*got.0.lock().unwrap(), vec!["store hola".to_string()]);
+        let mut term = Term::new(Config { osc52: Osc52::Disabled, ..Default::default() }, &TermSize::new(10, 3), got.clone());
+        p.advance(&mut term, b"\x1b]52;c;aG9sYQ==\x07");
+        assert_eq!(got.0.lock().unwrap().len(), 1);
     }
 
     #[test]

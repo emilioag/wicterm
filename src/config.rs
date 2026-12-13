@@ -309,6 +309,10 @@ pub struct TerminalConfig {
     pub block_spacing: f32,
     /// Draw the app icon's mountain at the top of every new tab.
     pub banner: bool,
+    /// Blink the cursor by default (programs can still turn it on or off).
+    pub cursor_blink: bool,
+    /// Programs may copy to the clipboard (OSC 52: vim, tmux, over ssh).
+    pub osc52: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,7 +481,7 @@ impl Default for ShellConfig {
 
 impl Default for TerminalConfig {
     fn default() -> Self {
-        Self { scrollback: 10_000, scroll_multiplier: 3.0, block_spacing: 0.8, banner: true }
+        Self { scrollback: 10_000, scroll_multiplier: 3.0, block_spacing: 0.8, banner: true, cursor_blink: false, osc52: true }
     }
 }
 

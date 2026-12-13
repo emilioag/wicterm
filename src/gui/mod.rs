@@ -654,6 +654,12 @@ struct App {
     scroll_accum: f32,
     focused: bool,
     bell_until: Option<Instant>,
+    /// The active tab's hyperlinks and cursor blinking (with its frame).
+    frame_extra: Option<proto::FrameExtra>,
+    /// When the cursor last moved: blinking starts from it, on.
+    blink_from: Instant,
+    /// Whether the last drawn frame showed a blinking cursor.
+    blink_shown: bool,
     status: Option<(String, Instant)>,
 }
 
@@ -783,6 +789,9 @@ impl App {
             scroll_accum: 0.0,
             focused: true,
             bell_until: None,
+            frame_extra: None,
+            blink_from: Instant::now(),
+            blink_shown: true,
             status: None,
             cfg,
         }
@@ -2205,6 +2214,11 @@ impl App {
                     if self.expected_cursor.is_some_and(|(want, _)| edit::cursor(&f) == want) {
                         self.expected_cursor = None;
                     }
+                    // Its extra, if any, comes right after it.
+                    self.frame_extra = None;
+                    if self.frame.as_ref().is_none_or(|old| old.cursor != f.cursor || old.tab != f.tab) {
+                        self.blink_from = Instant::now();
+                    }
                     self.frame = Some(f);
                     // Dragging a selection with the wheel turning: it follows
                     // the text now under the pointer.
@@ -2243,6 +2257,18 @@ impl App {
                     h.entries = entries;
                     h.loaded = true;
                     h.sel = 0;
+                }
+            }
+            ServerMsg::FrameExtra(x) => {
+                if self.frame.as_ref().is_some_and(|f| f.tab == x.tab) {
+                    self.frame_extra = Some(x);
+                }
+            }
+            ServerMsg::SetClipboard(text) => {
+                let n = text.lines().count().max(1);
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => self.toast(format!("copied by the program ({n} line{})", if n == 1 { "" } else { "s" })),
+                    Err(e) => self.toast(format!("clipboard: {e}")),
                 }
             }
             ServerMsg::Clipboard(text) => {
@@ -2477,7 +2503,9 @@ impl App {
         let cols = f.cols.min(l.cols);
         let rows = f.rows.min(l.rows);
         let (cx, cy) = f.cursor;
-        let cursor_visible = f.cursor_shape != proto::CursorShape::Hidden;
+        let blink_on = self.cursor_blink_on();
+        self.blink_shown = blink_on;
+        let cursor_visible = f.cursor_shape != proto::CursorShape::Hidden && blink_on;
         let line = l.scale.round().max(1.0);
         let mut text = String::new();
         let ys = self.row_positions(&f, l, ch, rows);
@@ -4360,6 +4388,9 @@ impl ApplicationHandler<UserEvent> for App {
             next = next.min(*t + Duration::from_millis(3050));
         }
         if let Some(t) = self.hover_tick() {
+            next = next.min(t);
+        }
+        if let Some(t) = self.blink_tick() {
             next = next.min(t);
         }
         if let Some(t) = self.outline_tick() {

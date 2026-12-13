@@ -76,6 +76,9 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 - **Histórico de comandos**: el panel HISTORY del sidebar (⌘Y) lista los comandos de la tab con su estado y duración; clic salta al bloque y doble clic lo reescribe en el prompt. ⌘R abre un buscador global, persistente en disco (`history.jsonl`) y compartido por todas las sesiones, con cwd, sesión, duración y código de salida. Enter inserta el comando.
 - **Edición del comando con ratón y teclado** (zsh): clic para mover el cursor, doble clic selecciona palabra, triple clic el comando, ⇧+clic extiende; escribir, ⌫ o pegar sobre una selección la reemplaza. La integración de zsh informa a wicterm de la posición del cursor y la longitud del comando (`OSC 133;X`), así que el borrado es exacto. En bash/fish solo funciona clic para mover.
 - **Los mismos atajos de edición en todos los campos de texto** (renombrar sesión en el sidebar o en ⌘O, búsqueda de ⌘R): ⌥←/→, ⌘←/→, ⇧ para seleccionar, ⌥⌫/⌘⌫, ⌘A/C/X/V, y Ctrl-A/E/U/K/W como en el shell. Al renombrar, el nombre aparece seleccionado.
+- **Enlaces en el terminal**: con ⌘ pulsado, los enlaces se subrayan al pasar el ratón y ⌘-clic los abre: las URL en el navegador y las rutas (con `:línea:columna`, como las imprimen compiladores y tests) en el editor. También los **hipervínculos OSC 8** que marcan los programas (`ls --hyperlink`, `gcc`, `cargo`, `git`, `delta`…), aunque el texto visible no sea la dirección; los `file://` abren el archivo en el editor.
+- **Copiar desde los programas (OSC 52)**: vim/neovim, tmux, Helix o un shell remoto por **SSH** pueden copiar al portapapeles del Mac. Solo copiar: ningún programa puede leer tu portapapeles. Se desactiva con `[terminal] osc52 = false`.
+- **Cursor parpadeante**: parpadea cuando el programa lo pide (vim en modo inserción, por ejemplo) o siempre con `[terminal] cursor_blink = true` (se aplica al guardar la config, también a las pestañas abiertas). Se queda fijo al escribir y tras 30 s sin moverse, y en segundo plano.
 
 ### Barra lateral
 
@@ -302,4 +305,4 @@ accent = "#7aa2f7"
 
 ## Pendiente para próximas versiones
 
-Splits de paneles; diffs de frames en lugar de snapshots completos; búsqueda en el scrollback; hipervínculos OSC 8; portapapeles OSC 52; cursor parpadeante; preedit visible del IME; sesiones que sobrevivan a un reinicio del daemon.
+Splits de paneles; diffs de frames en lugar de snapshots completos; búsqueda en el scrollback; preedit visible del IME; sesiones que sobrevivan a un reinicio del daemon.

@@ -6,6 +6,10 @@
 use super::*;
 use std::path::Path;
 
+/// Half a blink of the cursor, and how long it blinks after it last moved.
+const BLINK: Duration = Duration::from_millis(530);
+const BLINK_FOR: Duration = Duration::from_secs(30);
+
 /// What a ⌘-click on the terminal reaches.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Link {
@@ -94,6 +98,47 @@ fn token(chars: &[char], i: usize) -> Option<(usize, usize)> {
     (i >= s && i < e).then_some((s, e))
 }
 
+/// The OSC 8 link under `cell` and all its cells (a wrapped one included).
+fn hyperlink_at(links: &[proto::Hyperlink], cell: (u16, u16)) -> Option<(Link, Vec<(u16, u16)>)> {
+    let h = links.iter().find(|h| h.row == cell.1 && (h.start..h.end).contains(&cell.0))?;
+    let cells = links.iter().filter(|o| o.group == h.group).flat_map(|o| (o.start..o.end).map(move |c| (c, o.row))).collect();
+    Some((uri_link(&h.uri)?, cells))
+}
+
+/// A hyperlink's target: a file (file://host/path, as `ls --hyperlink`
+/// prints them; a line after `:` or `#` as some tools add) or a URL.
+fn uri_link(uri: &str) -> Option<Link> {
+    let Some(rest) = uri.strip_prefix("file://") else {
+        return (!uri.trim().is_empty()).then(|| Link::Url(uri.to_string()));
+    };
+    // The host part, then the path; only this machine's files.
+    let path = &rest[rest.find('/')?..];
+    let (path, line) = match path.rsplit_once('#').or_else(|| path.rsplit_once(':')) {
+        Some((p, n)) if n.parse::<u32>().is_ok() => (p, n.parse().ok()),
+        _ => (path, None),
+    };
+    Some(Link::Path(percent_decode(path), line, None))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("x"), 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn classify(t: &str) -> Option<Link> {
     for scheme in ["https://", "http://", "file://", "mailto:", "ftp://"] {
         if let Some(k) = t.find(scheme) {
@@ -136,6 +181,10 @@ impl App {
         }
         let (x, y) = self.mouse;
         let cell = self.cell_at(x, y)?;
+        // A link the program marked (OSC 8) wins over the text.
+        if let Some((link, cells)) = self.frame_extra.as_ref().and_then(|x| hyperlink_at(&x.links, cell)) {
+            return Some((link, cells));
+        }
         let (link, cells) = link_at(self.frame.as_ref()?, cell)?;
         match &link {
             Link::Url(_) => Some((link, cells)),
@@ -163,6 +212,40 @@ impl App {
         // git diff prints a/… and b/… for the same file.
         let bare = path.strip_prefix("a").or_else(|_| path.strip_prefix("b")).ok().map(Path::to_path_buf);
         bases.iter().flat_map(|b| std::iter::once(b.join(&path)).chain(bare.iter().map(|q| b.join(q)))).find(|q| q.exists())
+    }
+
+    /// Whether the cursor blinks: `[terminal] cursor_blink`, or the program
+    /// asked for it. Decided here, so the setting applies at once, to every
+    /// tab, whatever daemon runs them.
+    fn cursor_blinks(&self) -> bool {
+        self.focused && (self.cfg.terminal.cursor_blink || self.frame_extra.as_ref().is_some_and(|x| x.blink))
+    }
+
+    /// Whether the cursor shows now: always, unless it blinks (on 530 ms,
+    /// off 530 ms from its last move; steady after a while still, and while
+    /// the window is in the background).
+    pub(super) fn cursor_blink_on(&self) -> bool {
+        if !self.cursor_blinks() {
+            return true;
+        }
+        let t = self.blink_from.elapsed();
+        t >= BLINK_FOR || (t.as_millis() / BLINK.as_millis()) % 2 == 0
+    }
+
+    /// When the blinking cursor next changes (redrawing it if it did already).
+    pub(super) fn blink_tick(&mut self) -> Option<Instant> {
+        if !self.cursor_blinks() {
+            return None;
+        }
+        if self.cursor_blink_on() != self.blink_shown {
+            self.redraw();
+        }
+        let t = self.blink_from.elapsed();
+        if t >= BLINK_FOR {
+            return None;
+        }
+        let n = t.as_millis() / BLINK.as_millis() + 1;
+        Some(self.blink_from + BLINK * n as u32)
     }
 
     /// ⌘-click on the terminal: true when it opened a link.
@@ -204,6 +287,19 @@ mod tests {
         assert_eq!(tok("(https://en.wikipedia.org/wiki/Foo_(bar))", 5).as_deref(), Some("https://en.wikipedia.org/wiki/Foo_(bar)"));
         assert_eq!(tok("at src/main.rs:12:5:", 6).as_deref(), Some("src/main.rs:12:5"));
         assert_eq!(tok("a b", 1), None);
+    }
+
+    #[test]
+    fn hyperlinks() {
+        let h = |row, start, end, group, uri: &str| proto::Hyperlink { row, start, end, group, uri: uri.into() };
+        let links = vec![h(0, 5, 10, 0, "https://ex.com"), h(1, 0, 3, 0, "https://ex.com"), h(1, 4, 6, 1, "file://mac.local/tmp/a%20b.rs#12")];
+        let (l, cells) = hyperlink_at(&links, (1, 1)).unwrap();
+        assert_eq!(l, Link::Url("https://ex.com".into()));
+        assert_eq!(cells.len(), 8);
+        assert_eq!(hyperlink_at(&links, (5, 1)).unwrap().0, Link::Path("/tmp/a b.rs".into(), Some(12), None));
+        assert!(hyperlink_at(&links, (3, 1)).is_none());
+        assert_eq!(uri_link("file:///Users/x/src"), Some(Link::Path("/Users/x/src".into(), None, None)));
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
     }
 
     #[test]

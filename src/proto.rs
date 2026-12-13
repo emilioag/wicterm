@@ -124,6 +124,33 @@ pub enum ServerMsg {
     TabCreated(TabId),
     /// Reply to LogLines. `first` is the oldest line the daemon still keeps.
     LogLines { tab: TabId, first: u64, lines: Vec<LogLine> },
+    // New messages go last: a client reads the ones before from an older
+    // daemon of the same protocol version.
+    /// What the last frame of `tab` has beyond its cells (sent after it when
+    /// there is any; a frame without one has none).
+    FrameExtra(FrameExtra),
+    /// A program in a tab copied text (OSC 52).
+    SetClipboard(String),
+}
+
+/// A frame's hyperlinks (OSC 8) and cursor blinking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FrameExtra {
+    pub tab: TabId,
+    pub links: Vec<Hyperlink>,
+    /// The program asked for a blinking cursor.
+    pub blink: bool,
+}
+
+/// A run of cells on a screen row that link to `uri` (end exclusive). Runs
+/// of the same link (one wrapped over rows) share `group`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hyperlink {
+    pub row: u16,
+    pub start: u16,
+    pub end: u16,
+    pub group: u16,
+    pub uri: String,
 }
 
 /// One line a tab's programs printed, escape sequences removed.
