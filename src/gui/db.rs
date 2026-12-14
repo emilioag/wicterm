@@ -1063,8 +1063,48 @@ pub struct Tunnel {
     group: bool,
 }
 
+/// The tunnels open now (pid, whether it leads its own process group), for
+/// `close_tunnels` at exit: the worker threads that own them do not get to
+/// drop them when the process ends.
+static OPEN_TUNNELS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+impl Tunnel {
+    fn new(child: Child, group: bool) -> Tunnel {
+        OPEN_TUNNELS.lock().unwrap().push((child.id(), group));
+        Tunnel { child, group }
+    }
+}
+
+/// Ends every tunnel still open (when wicterm quits): a SIGTERM to each (its
+/// group, when it has one), up to 3 s to clean up, then a SIGKILL.
+pub fn close_tunnels() {
+    let open = std::mem::take(&mut *OPEN_TUNNELS.lock().unwrap());
+    if open.is_empty() {
+        return;
+    }
+    let target = |&(pid, group): &(u32, bool)| if group { -(pid as i32) } else { pid as i32 };
+    for t in &open {
+        unsafe { libc::kill(target(t), libc::SIGTERM) };
+    }
+    // Reaped here: the threads that own them will not wait for them.
+    let gone = |pid: u32| unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) } != 0;
+    let mut left = open;
+    let until = Instant::now() + Duration::from_secs(3);
+    while !left.is_empty() && Instant::now() < until {
+        left.retain(|&(pid, _)| !gone(pid));
+        if !left.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    for t in &left {
+        unsafe { libc::kill(target(t), libc::SIGKILL) };
+    }
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        let pid = self.child.id();
+        OPEN_TUNNELS.lock().unwrap().retain(|&(p, _)| p != pid);
         if self.group {
             unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
             // A moment to clean up (`docker run` stops its container) before
@@ -1146,7 +1186,7 @@ fn open_script(spec: &ConnSpec) -> Result<Option<(Tunnel, u16)>, String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("script: {e}"))?;
-    let mut t = Tunnel { child, group: true };
+    let mut t = Tunnel::new(child, true);
     let err = drain(t.child.stderr.take());
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().map_err(|_| "bad port".to_string())?;
     let listening = || TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
@@ -1185,7 +1225,7 @@ fn open_ssh(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("ssh: {e}"))?;
-    let mut t = Tunnel { child, group: false };
+    let mut t = Tunnel::new(child, false);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().map_err(|_| "bad port".to_string())?;
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
@@ -1458,7 +1498,7 @@ fn open_ssm(spec: &ConnSpec) -> Result<(Tunnel, u16), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "The AWS CLI is not installed: `brew install awscli`.".to_string() } else { format!("aws: {e}") })?;
-    let mut t = Tunnel { child, group: true };
+    let mut t = Tunnel::new(child, true);
     // The plugin says when it listens: no probe connection, which some
     // agents count as the session's only one.
     let (tx, rx) = channel::<()>();
@@ -1886,6 +1926,22 @@ mod tests {
         assert_eq!(a.via, Via::Ssh);
         let c: Store = toml::from_str("[[connection]]\nname = \"b\"\nenv = \"qa-eu\"\n").unwrap();
         assert_eq!(c.conns[0].env.label(), "qa-eu");
+    }
+
+    #[test]
+    fn tunnels_still_open_are_closed_at_exit() {
+        // A script that ignores SIGTERM, with a child: the whole group goes.
+        let srv = "trap '' TERM; sleep 60 & exec python3 -c \"import signal,socket,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);s=socket.socket();s.bind(('127.0.0.1',$WICTERM_LOCAL_PORT));s.listen();time.sleep(60)\"";
+        let spec = ConnSpec { host: "db.internal".into(), port: 5432, via: Via::Script, script: srv.into(), ..Default::default() };
+        let (t, port) = open_tunnel(&spec).unwrap().expect("a tunnel");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let pid = t.child.id();
+        assert!(OPEN_TUNNELS.lock().unwrap().iter().any(|&(p, _)| p == pid));
+        // Its worker thread never drops it: the process ends first.
+        std::mem::forget(t);
+        close_tunnels();
+        assert!(unsafe { libc::kill(-(pid as i32), 0) } != 0, "the group is gone");
+        assert!(!OPEN_TUNNELS.lock().unwrap().iter().any(|&(p, _)| p == pid));
     }
 
     #[test]

@@ -128,7 +128,11 @@ pub fn run(target: Target) -> anyhow::Result<()> {
     let proxy = event_loop.create_proxy();
     watchdog(proxy.clone());
     let mut app = App::new(target, proxy);
-    event_loop.run_app(&mut app)?;
+    let res = event_loop.run_app(&mut app);
+    // The database connections' tunnels (ssh, aws ssm, scripts) run in their
+    // own process groups: without this they outlive wicterm.
+    db::close_tunnels();
+    res?;
     if let Some(e) = app.fatal.take() {
         anyhow::bail!(e);
     }
