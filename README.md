@@ -76,6 +76,8 @@ Es un proyecto joven (v0.1): se usa a diario, pero aún faltan cosas (ver [Pendi
 - **Histórico de comandos**: el panel HISTORY del sidebar (⌘Y) lista los comandos de la tab con su estado y duración; clic salta al bloque y doble clic lo reescribe en el prompt. ⌘R abre un buscador global, persistente en disco (`history.jsonl`) y compartido por todas las sesiones, con cwd, sesión, duración y código de salida. Enter inserta el comando.
 - **Edición del comando con ratón y teclado** (zsh): clic para mover el cursor, doble clic selecciona palabra, triple clic el comando, ⇧+clic extiende; escribir, ⌫ o pegar sobre una selección la reemplaza. La integración de zsh informa a wicterm de la posición del cursor y la longitud del comando (`OSC 133;X`), así que el borrado es exacto. En bash/fish solo funciona clic para mover.
 - **Los mismos atajos de edición en todos los campos de texto** (renombrar sesión en el sidebar o en ⌘O, búsqueda de ⌘R): ⌥←/→, ⌘←/→, ⇧ para seleccionar, ⌥⌫/⌘⌫, ⌘A/C/X/V, y Ctrl-A/E/U/K/W como en el shell. Al renombrar, el nombre aparece seleccionado.
+- **Menú con el botón derecho**: en el terminal, *Copy* (con texto seleccionado), *Paste*, *Split Right* / *Split Down*, *Close Pane* (o *Close Tab*), *New Tab*, *Find…*, *Copy Output of Last Command* y *Clear Scrollback*; en un panel sin foco, primero le da el foco. En el editor, *Undo* / *Redo*, *Cut* / *Copy* / *Paste*, *Select All*, *Go to Definition*, *Find Usages*, *Toggle Comment*, *Find…* y *Replace…*; el cursor va donde se hace clic, salvo dentro de la selección. Cada opción muestra su atajo. Si el programa del terminal usa el ratón (vim, htop), el clic derecho es para él: ⇧+clic derecho abre el menú.
+- **Paneles divididos**: ⌘⌥V divide el terminal en dos, uno al lado del otro, con una pestaña nueva en la misma carpeta; ⌘⌥S, uno encima del otro. Cada panel se puede volver a dividir, en cualquier dirección. Un clic en un panel, o ⌘⌥←→↑↓, le da el foco: el que no lo tiene se ve atenuado y la rueda del ratón desplaza el panel que está debajo. Arrastrando un divisor se cambia el reparto. ⌘W cierra el panel con foco y su espacio pasa al de al lado. Cada panel es una pestaña de la sesión, con su propio tamaño, y la disposición la guarda el daemon: sigue igual al cerrar y reabrir la ventana. Necesita el daemon de esta versión.
 - **Buscar en el terminal** (⌘F con el foco en el terminal): una barra en la esquina busca en todo el historial de la pestaña (scrollback y pantalla), también texto partido entre dos líneas. Resalta las coincidencias, dice «3 of 12» y Enter / ↑ van a la anterior (más antigua) y ⇧Enter / ↓ a la siguiente, desplazando el terminal hasta ella; ⌘G / ⇧⌘G también. Mayúsculas inteligentes, como en el editor: distingue mayúsculas en cuanto la búsqueda lleva alguna. La selección de una línea se busca al abrirla, sigue buscando mientras llega salida, y Esc la cierra. Necesita el daemon de esta versión.
 - **Enlaces en el terminal**: con ⌘ pulsado, los enlaces se subrayan al pasar el ratón y ⌘-clic los abre: las URL en el navegador y las rutas (con `:línea:columna`, como las imprimen compiladores y tests) en el editor. También los **hipervínculos OSC 8** que marcan los programas (`ls --hyperlink`, `gcc`, `cargo`, `git`, `delta`…), aunque el texto visible no sea la dirección; los `file://` abren el archivo en el editor.
 - **Copiar desde los programas (OSC 52)**: vim/neovim, tmux, Helix o un shell remoto por **SSH** pueden copiar al portapapeles del Mac. Solo copiar: ningún programa puede leer tu portapapeles. Se desactiva con `[terminal] osc52 = false`.
@@ -183,7 +185,9 @@ wicterm icon [list | NOMBRE TAMAÑO salida.png]
 
 | Atajo | Acción |
 |---|---|
-| ⌘T / ⌘W | nueva tab / cerrar tab |
+| ⌘T / ⌘W | nueva tab / cerrar tab (o el panel con foco) |
+| ⌘⌥V / ⌘⌥S | dividir el panel: al lado / debajo |
+| ⌘⌥← ⌘⌥→ ⌘⌥↑ ⌘⌥↓ | foco al panel de al lado |
 | ⌘1…⌘9, ⌘⇧[ ⌘⇧], ⌃Tab | cambiar de tab |
 | ⌘B | mostrar u ocultar el sidebar |
 | ⌘E | panel de ficheros en el sidebar |
@@ -307,4 +311,4 @@ accent = "#7aa2f7"
 
 ## Pendiente para próximas versiones
 
-Splits de paneles; sesiones que sobrevivan a un reinicio del daemon.
+Sesiones que sobrevivan a un reinicio del daemon.

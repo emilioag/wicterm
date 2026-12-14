@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 pub struct Conn {
     pub reader: BufReader<UnixStream>,
     pub writer: BufWriter<UnixStream>,
-    /// The last frame, to rebuild frames sent as diffs.
+    /// The last frame of each tab, to rebuild frames sent as diffs.
     pub frames: proto::FrameBase,
+    /// The protocol the daemon agreed to in Hello.
+    pub version: u32,
 }
 
 impl Conn {
@@ -61,12 +63,15 @@ impl Conn {
 fn try_connect() -> std::io::Result<Conn> {
     let s = UnixStream::connect(proto::socket_path())?;
     let w = s.try_clone()?;
-    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
+    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default(), version: proto::PROTOCOL_VERSION };
     // Ask for the newest version; the daemon answers the one both speak
     // (an older daemon always answers its own).
     c.send(&ClientMsg::Hello { version: proto::PROTOCOL_LATEST })?;
     match c.recv()? {
-        ServerMsg::Hello { version, .. } if (proto::PROTOCOL_VERSION..=proto::PROTOCOL_LATEST).contains(&version) => Ok(c),
+        ServerMsg::Hello { version, .. } if (proto::PROTOCOL_VERSION..=proto::PROTOCOL_LATEST).contains(&version) => {
+            c.version = version;
+            Ok(c)
+        }
         ServerMsg::Hello { version, .. } => Err(std::io::Error::other(format!(
             "daemon speaks protocol v{version}, client v{}–v{}; run `wicterm kill-server`",
             proto::PROTOCOL_VERSION,
@@ -82,7 +87,7 @@ pub fn daemon_pid() -> Option<u32> {
     let s = UnixStream::connect(proto::socket_path()).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let w = s.try_clone().ok()?;
-    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
+    let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default(), version: proto::PROTOCOL_VERSION };
     c.send(&ClientMsg::Hello { version: proto::PROTOCOL_VERSION }).ok()?;
     match c.recv().ok()? {
         ServerMsg::Hello { pid, .. } => Some(pid),
@@ -164,7 +169,7 @@ mod tests {
             };
             s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
             let w = s.try_clone().unwrap();
-            let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default() };
+            let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default(), version: proto::PROTOCOL_VERSION };
             c.send(&ClientMsg::Hello { version }).unwrap();
             match proto::read_msg::<_, ServerMsg>(&mut c.reader).unwrap() {
                 ServerMsg::Hello { version: v, .. } => assert_eq!(v, version),
@@ -224,6 +229,87 @@ mod tests {
         eprintln!("protocol 4: {co:?} (frames, diffs, bytes); protocol 5: {cn:?}");
         let _ = old.send(&ClientMsg::KillSession { session: sid });
         let _ = old.send(&ClientMsg::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Split panes with a real daemon: a protocol-6 client splits a tab and
+    /// gets the layout and frames of both panes, each tab at its pane's
+    /// size; a protocol-4 client on the same session only gets the active
+    /// tab. `cargo test --bin wicterm splits_end_to_end -- --ignored`
+    #[test]
+    #[ignore]
+    fn splits_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("wicterm-split-test-{}", std::process::id()));
+        unsafe { std::env::set_var("WICTERM_RUNTIME_DIR", &dir) };
+        std::thread::spawn(|| crate::daemon::run(true));
+        let open = |version: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let s = loop {
+                match UnixStream::connect(proto::socket_path()) {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let w = s.try_clone().unwrap();
+            let mut c = Conn { reader: BufReader::new(s), writer: BufWriter::new(w), frames: Default::default(), version };
+            c.send(&ClientMsg::Hello { version }).unwrap();
+            let _ = proto::read_msg::<_, ServerMsg>(&mut c.reader).unwrap();
+            c
+        };
+        let mut new = open(6);
+        new.send(&ClientMsg::CreateSession { name: Some("split".into()), cwd: None, attach: true }).unwrap();
+        let (sid, first) = loop {
+            if let Ok(ServerMsg::Attached(s)) = proto::read_msg::<_, ServerMsg>(&mut new.reader) {
+                break (s.id, s.active_tab.unwrap());
+            }
+        };
+        let mut old = open(4);
+        old.send(&ClientMsg::Attach { session: sid }).unwrap();
+        new.send(&ClientMsg::Resize { cols: 81, rows: 24, cell_w: 8, cell_h: 16 }).unwrap();
+        new.send(&ClientMsg::SplitTab { tab: first, vertical: true }).unwrap();
+        // Read until quiet: the layout and the last frame of each tab.
+        let read = |c: &mut Conn| {
+            let mut layout = None;
+            let mut frames: HashMap<u64, (u16, u16)> = HashMap::new();
+            let quiet = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < quiet {
+                let Ok(msg) = proto::read_msg::<_, ServerMsg>(&mut c.reader) else { continue };
+                match c.frames.take(msg) {
+                    Ok(ServerMsg::Layout { groups, .. }) => layout = Some(groups),
+                    Ok(ServerMsg::Frame(f)) => {
+                        frames.insert(f.tab, (f.cols, f.rows));
+                    }
+                    _ => {}
+                }
+            }
+            (layout, frames)
+        };
+        use std::collections::HashMap;
+        let h = std::thread::spawn(move || {
+            let r = read(&mut old);
+            (r, old)
+        });
+        let (layout, frames) = read(&mut new);
+        let ((old_layout, old_frames), mut old) = h.join().unwrap();
+        let groups = layout.expect("a layout");
+        assert_eq!(groups.len(), 1);
+        let tabs = groups[0].tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0], first);
+        assert_eq!(frames.get(&tabs[0]), Some(&(40, 24)), "{frames:?}");
+        assert_eq!(frames.get(&tabs[1]), Some(&(40, 24)), "{frames:?}");
+        // The old client knows nothing of panes: no layout, the active tab only.
+        assert!(old_layout.is_none());
+        assert!(old_frames.keys().all(|t| *t == tabs[1]), "{old_frames:?}");
+        // Closing a pane gives the whole width back to the other.
+        new.send(&ClientMsg::CloseTab { tab: tabs[1] }).unwrap();
+        let (layout, frames) = read(&mut new);
+        assert_eq!(layout, Some(vec![]));
+        assert_eq!(frames.get(&first), Some(&(81, 24)), "{frames:?}");
+        let _ = old.send(&ClientMsg::KillSession { session: sid });
+        let _ = new.send(&ClientMsg::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,30 @@ Desde ahí te adjuntas, creas, renombras o matas sesiones. ++cmd+shift+n++ crea
 una sesión nueva. ++cmd+d++ (con el terminal enfocado), ++cmd+q++ o cerrar la ventana
 te desconecta: la sesión sigue viva.
 
+## Paneles divididos
+
+++cmd+alt+v++ divide el terminal en dos paneles, uno al lado del otro; ++cmd+alt+s++,
+uno encima del otro. El panel nuevo es una pestaña nueva de la sesión, en la
+misma carpeta, y cada panel se puede volver a dividir.
+
+- Un clic en un panel, o ++cmd+alt+left++ ++cmd+alt+right++ ++cmd+alt+up++
+  ++cmd+alt+down++, le da el foco. Los demás se ven atenuados.
+- La rueda del ratón desplaza el panel que está debajo, tenga o no el foco.
+- Arrastra un divisor para cambiar el reparto.
+- ++cmd+w++ cierra el panel con foco: su espacio pasa al de al lado.
+- En el sidebar, los paneles aparecen como pestañas normales. Al elegir una que
+  está en un grupo se ve el grupo entero, con el foco en ella.
+
+El clic derecho en el terminal abre un menú con *Split Right*, *Split Down* y
+*Close Pane*, además de copiar, pegar, buscar, copiar la salida del último
+comando y limpiar el scrollback. Si el programa usa el ratón (vim, htop), el
+clic derecho es para él; con ++shift++ se abre el menú.
+
+Cada panel tiene su propio tamaño. La disposición la guarda el daemon, así que
+sigue igual al cerrar y reabrir la ventana. Hace falta el daemon de la misma
+versión: con uno anterior, wicterm avisa de que hay que reiniciarlo
+(`wicterm kill-server`, que cierra los shells).
+
 ## Bloques por comando
 
 Con la *shell integration* (zsh, bash y fish; se inyecta automáticamente,

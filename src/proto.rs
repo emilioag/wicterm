@@ -11,7 +11,9 @@ use std::path::PathBuf;
 pub const PROTOCOL_VERSION: u32 = 4;
 /// The newest version this build speaks. 5: frames can come as `FrameDiff`
 /// (only the rows that changed) and the client can ask for `Resync`.
-pub const PROTOCOL_LATEST: u32 = 5;
+/// 6: split panes (`SplitTab`, `SetLayout`, `Layout`), frames of every
+/// visible pane.
+pub const PROTOCOL_LATEST: u32 = 6;
 
 /// The version a daemon speaks with a client that asked for `asked` (what
 /// it sends back in Hello). Daemons before 0.1.29 always answer 4.
@@ -121,6 +123,13 @@ pub enum ClientMsg {
     /// The client could not apply a FrameDiff: send the next frame whole
     /// (protocol 5).
     Resync,
+    /// Split `tab`'s pane in two with a new tab (in its folder), side by
+    /// side (`vertical`: the divider is vertical) or one above the other.
+    /// The new tab becomes the active one (protocol 6).
+    SplitTab { tab: TabId, vertical: bool },
+    /// A group's new layout (dividers moved): the same tabs as a group of
+    /// the attached session (protocol 6).
+    SetLayout { tree: PaneTree },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +166,145 @@ pub enum ServerMsg {
     /// The next frame as a change to the previous one sent on this
     /// connection (only to a client that spoke protocol 5 in Hello).
     FrameDiff(FrameDiff),
+    /// The split panes of the attached session (sent on attach and when
+    /// they change; protocol 6). The tabs of the group with the active tab
+    /// are on screen together; a tab in no group is shown alone.
+    Layout { session: SessionId, groups: Vec<PaneTree> },
+}
+
+/// Tabs shown together: a tab, or a pane split in two.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum PaneTree {
+    Tab(TabId),
+    Split {
+        /// Side by side, with a vertical divider (else one above the other).
+        vertical: bool,
+        /// The first pane's share, in thousandths.
+        ratio: u16,
+        a: Box<PaneTree>,
+        b: Box<PaneTree>,
+    },
+}
+
+/// A rectangle of cells: column, row, width, height.
+pub type CellRect = (u16, u16, u16, u16);
+
+/// A divider between two panes, for drawing and dragging it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Divider {
+    /// Which split: from the root, false = first pane, true = second.
+    pub path: Vec<bool>,
+    pub vertical: bool,
+    /// The whole split's cells (both panes and the divider).
+    pub area: CellRect,
+    /// The divider's own cells (one column or row).
+    pub at: CellRect,
+}
+
+impl PaneTree {
+    pub fn tabs(&self) -> Vec<TabId> {
+        let mut v = Vec::new();
+        self.each(&mut |t| v.push(t));
+        v
+    }
+
+    fn each(&self, f: &mut impl FnMut(TabId)) {
+        match self {
+            PaneTree::Tab(t) => f(*t),
+            PaneTree::Split { a, b, .. } => {
+                a.each(f);
+                b.each(f);
+            }
+        }
+    }
+
+    pub fn contains(&self, tab: TabId) -> bool {
+        self.tabs().contains(&tab)
+    }
+
+    /// `tab`'s pane split with `new` after it.
+    pub fn split(&mut self, tab: TabId, new: TabId, vertical: bool) -> bool {
+        match self {
+            PaneTree::Tab(t) if *t == tab => {
+                *self = PaneTree::Split {
+                    vertical,
+                    ratio: 500,
+                    a: Box::new(PaneTree::Tab(tab)),
+                    b: Box::new(PaneTree::Tab(new)),
+                };
+                true
+            }
+            PaneTree::Tab(_) => false,
+            PaneTree::Split { a, b, .. } => a.split(tab, new, vertical) || b.split(tab, new, vertical),
+        }
+    }
+
+    /// The tree without `tab` (its sibling takes the space); None when
+    /// nothing is left.
+    pub fn remove(self, tab: TabId) -> Option<PaneTree> {
+        match self {
+            PaneTree::Tab(t) if t == tab => None,
+            PaneTree::Tab(_) => Some(self),
+            PaneTree::Split { vertical, ratio, a, b } => match (a.remove(tab), b.remove(tab)) {
+                (Some(a), Some(b)) => Some(PaneTree::Split { vertical, ratio, a: Box::new(a), b: Box::new(b) }),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+        }
+    }
+
+    /// Each tab's cells inside `area`, a one-cell divider between panes.
+    pub fn rects(&self, area: CellRect) -> Vec<(TabId, CellRect)> {
+        let mut v = Vec::new();
+        self.layout(area, &mut Vec::new(), &mut v, &mut Vec::new());
+        v
+    }
+
+    /// The dividers inside `area`.
+    pub fn dividers(&self, area: CellRect) -> Vec<Divider> {
+        let mut v = Vec::new();
+        self.layout(area, &mut Vec::new(), &mut Vec::new(), &mut v);
+        v
+    }
+
+    fn layout(&self, (x, y, w, h): CellRect, path: &mut Vec<bool>, out: &mut Vec<(TabId, CellRect)>, divs: &mut Vec<Divider>) {
+        match self {
+            PaneTree::Tab(t) => out.push((*t, (x, y, w, h))),
+            PaneTree::Split { vertical, ratio, a, b } => {
+                let len = if *vertical { w } else { h };
+                let avail = len.saturating_sub(1);
+                let first = if avail < 2 {
+                    avail
+                } else {
+                    ((avail as u32 * (*ratio).min(1000) as u32 + 500) / 1000).clamp(1, avail as u32 - 1) as u16
+                };
+                let second = avail - first;
+                let (ra, at, rb) = if *vertical {
+                    ((x, y, first, h), (x + first, y, len.min(1), h), (x + first + 1, y, second, h))
+                } else {
+                    ((x, y, w, first), (x, y + first, w, len.min(1)), (x, y + first + 1, w, second))
+                };
+                divs.push(Divider { path: path.clone(), vertical: *vertical, area: (x, y, w, h), at });
+                path.push(false);
+                a.layout(ra, path, out, divs);
+                path.pop();
+                path.push(true);
+                b.layout(rb, path, out, divs);
+                path.pop();
+            }
+        }
+    }
+
+    /// Set the ratio of the split at `path`.
+    pub fn set_ratio(&mut self, path: &[bool], value: u16) {
+        if let PaneTree::Split { ratio, a, b, .. } = self {
+            match path.split_first() {
+                None => *ratio = value.clamp(50, 950),
+                Some((false, rest)) => a.set_ratio(rest, value),
+                Some((true, rest)) => b.set_ratio(rest, value),
+            }
+        }
+    }
 }
 
 /// A frame as the rows that changed since the previous one (same tab and
@@ -407,10 +555,10 @@ impl Frame {
     }
 }
 
-/// A client's copy of the last frame the daemon sent on its connection, to
-/// turn FrameDiffs back into frames.
+/// A client's copy of the last frame the daemon sent of each tab on its
+/// connection, to turn FrameDiffs back into frames.
 #[derive(Default)]
-pub struct FrameBase(Option<Frame>);
+pub struct FrameBase(std::collections::HashMap<TabId, Frame>);
 
 impl FrameBase {
     /// `msg` as the client should see it: a FrameDiff becomes the whole
@@ -418,17 +566,22 @@ impl FrameBase {
     pub fn take(&mut self, msg: ServerMsg) -> Result<ServerMsg, ()> {
         match msg {
             ServerMsg::Frame(f) => {
-                self.0 = Some(f.clone());
+                self.0.insert(f.tab, f.clone());
                 Ok(ServerMsg::Frame(f))
             }
             ServerMsg::FrameDiff(d) => {
-                if let Some(base) = &mut self.0
+                if let Some(base) = self.0.get_mut(&d.tab)
                     && base.apply(d)
                 {
                     return Ok(ServerMsg::Frame(base.clone()));
                 }
-                self.0 = None;
+                self.0.clear();
                 Err(())
+            }
+            // Closed tabs: forget their frames.
+            ServerMsg::SessionUpdate(info) => {
+                self.0.retain(|t, _| info.tabs.iter().any(|x| x.id == *t));
+                Ok(ServerMsg::SessionUpdate(info))
             }
             other => Ok(other),
         }
@@ -557,9 +710,46 @@ mod tests {
     }
 
     #[test]
+    fn panes_split_and_close() {
+        let mut t = PaneTree::Tab(1);
+        assert!(t.split(1, 2, true));
+        assert!(t.split(2, 3, false));
+        assert_eq!(t.tabs(), [1, 2, 3]);
+        // 81 columns: 40 | divider | 40, the right half 24 rows split 12 | 1 | 11.
+        let r = t.rects((0, 0, 81, 24));
+        assert_eq!(r, [(1, (0, 0, 40, 24)), (2, (41, 0, 40, 12)), (3, (41, 13, 40, 11))]);
+        let d = t.dividers((0, 0, 81, 24));
+        assert_eq!(d[0].at, (40, 0, 1, 24));
+        assert_eq!(d[1].path, [true]);
+        t.set_ratio(&[], 250);
+        assert_eq!(t.rects((0, 0, 81, 24))[0].1, (0, 0, 20, 24));
+        // Closing a pane gives its space to its sibling.
+        let t = t.remove(2).unwrap();
+        assert_eq!(t.rects((0, 0, 81, 24))[1], (3, (21, 0, 60, 24)));
+        assert!(t.remove(3).unwrap().remove(1).is_none());
+    }
+
+    #[test]
+    fn diffs_of_several_tabs_interleaved() {
+        let a = frame(20, 4, |r| format!("a{r}"));
+        let mut b = frame(20, 4, |r| format!("b{r}"));
+        b.tab = 2;
+        let mut base = FrameBase::default();
+        base.take(ServerMsg::Frame(a.clone())).unwrap();
+        base.take(ServerMsg::Frame(b.clone())).unwrap();
+        let mut a2 = a.clone();
+        a2.cells[0] = cell('z');
+        match base.take(ServerMsg::FrameDiff(a.diff(&a2).unwrap())).unwrap() {
+            ServerMsg::Frame(f) => assert_eq!(f.cells, a2.cells),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
     fn versions_meet() {
         assert_eq!(negotiate(4), 4);
         assert_eq!(negotiate(5), 5);
+        assert_eq!(negotiate(6), 6);
         assert_eq!(negotiate(9), PROTOCOL_LATEST);
         assert_eq!(negotiate(0), PROTOCOL_LATEST);
     }

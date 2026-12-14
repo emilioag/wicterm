@@ -31,6 +31,8 @@ mod sketch;
 mod input;
 mod render;
 mod termfind;
+mod panes;
+mod ctxmenu;
 mod scroll;
 mod textfield;
 mod outline;
@@ -320,6 +322,10 @@ enum MenuAction {
     Logs(u8),
     /// Docker view row menu: an action (index into the view's menu).
     Docker(u8),
+    /// An action by name, as a key binding or the palette runs it.
+    Act(&'static str),
+    /// An editor command (see `Editor::command`).
+    Edit(char),
 }
 
 /// Right-click menu in the sidebar.
@@ -357,6 +363,7 @@ impl Rect {
 /// Title bar height (points) when the tabs live in it.
 const TAB_BAR_H: f32 = 38.0;
 
+#[derive(Clone)]
 struct Layout {
     scale: f32,
     top: f32,
@@ -367,10 +374,17 @@ struct Layout {
     divider: Option<Rect>,
     /// The terminal is hidden behind the editor (the divider is a bar to bring it back).
     term_hidden: bool,
+    /// The terminal grid: the focused pane's when the active tab is split.
     grid_x: f32,
     grid_y: f32,
     cols: u16,
     rows: u16,
+    /// The whole terminal grid (x, y, cols, rows): all panes.
+    full: (f32, f32, u16, u16),
+    /// The right edge of the grid's area (the pane's, or the terminal's).
+    right: f32,
+    /// A terminal cell's size.
+    cell: (f32, f32),
 }
 
 struct Overlay {
@@ -512,6 +526,10 @@ struct App {
     session: Option<SessionInfo>,
     frame: Option<Frame>,
     sent_size: (u16, u16),
+    /// Split panes of the attached session (panes.rs).
+    panes: panes::Panes,
+    /// The protocol the daemon agreed to (6: split panes).
+    daemon_version: u32,
 
     sidebar_visible: bool,
     /// The sidebar folded to a column of icons (⌘\).
@@ -708,6 +726,8 @@ impl App {
             session: None,
             frame: None,
             sent_size: (0, 0),
+            panes: Default::default(),
+            daemon_version: proto::PROTOCOL_VERSION,
             sidebar_visible: cfg.sidebar.visible,
             sidebar_rail: cfg.style.sidebar.as_deref() == Some("rail"),
             tabs_scroll: 0.0,
@@ -875,7 +895,8 @@ impl App {
             Target::Attach(name) => ClientMsg::Attach { session: conn.find(&name)?.id },
         };
         conn.send(&first)?;
-        let client::Conn { mut reader, writer, mut frames } = conn;
+        self.daemon_version = conn.version;
+        let client::Conn { mut reader, writer, mut frames, .. } = conn;
         let proxy = self.proxy.clone();
         std::thread::Builder::new().name("daemon-reader".into()).spawn(move || {
             loop {
@@ -959,6 +980,14 @@ impl App {
             )
         };
         let rows = (((term.h - grid_y - pad) / ch).floor() as i32).max(1) as u16;
+        let grid_x = term.x + pad;
+        // Split: the grid is the focused pane's.
+        let pane = self.active_tab().and_then(|a| {
+            let g = self.panes.groups.iter().find(|g| g.contains(a))?;
+            g.rects((0, 0, cols, rows)).into_iter().find(|(t, _)| *t == a).map(|(_, c)| c)
+        });
+        let (px, py, pc, pr) = pane.unwrap_or((0, 0, cols, rows));
+        let right = if pane.is_some() { grid_x + (px + pc) as f32 * cw } else { term.x + term.w };
         Some(Layout {
             scale,
             top,
@@ -967,10 +996,13 @@ impl App {
             editor,
             divider,
             term_hidden,
-            grid_x: term.x + pad,
-            grid_y,
-            cols,
-            rows,
+            grid_x: grid_x + px as f32 * cw,
+            grid_y: grid_y + py as f32 * ch,
+            cols: pc,
+            rows: pr,
+            full: (grid_x, grid_y, cols, rows),
+            right,
+            cell: (cw, ch),
         })
     }
 
@@ -1007,12 +1039,14 @@ impl App {
         if self.session.is_none() || l.term_hidden {
             return;
         }
-        if force || self.sent_size != (l.cols, l.rows) {
-            self.sent_size = (l.cols, l.rows);
+        // The whole grid: the daemon sizes each pane's tab from it.
+        let (cols, rows) = (l.full.2, l.full.3);
+        if force || self.sent_size != (cols, rows) {
+            self.sent_size = (cols, rows);
             let r = self.r.as_ref().unwrap();
             let (cw, ch) = r.cell(FontArea::Terminal);
             let (cw, ch) = (cw as u16, ch as u16);
-            self.send(ClientMsg::Resize { cols: l.cols, rows: l.rows, cell_w: cw, cell_h: ch });
+            self.send(ClientMsg::Resize { cols, rows, cell_w: cw, cell_h: ch });
         }
     }
 
@@ -1122,6 +1156,12 @@ impl App {
         let idx = self.active_tab().and_then(|a| tabs.iter().position(|t| *t == a));
         match name {
             "new_tab" => self.send(ClientMsg::NewTab { cwd: None }),
+            "split_right" => self.split_pane(true),
+            "split_down" => self.split_pane(false),
+            "focus_pane_left" => self.focus_pane(-1, 0),
+            "focus_pane_right" => self.focus_pane(1, 0),
+            "focus_pane_up" => self.focus_pane(0, -1),
+            "focus_pane_down" => self.focus_pane(0, 1),
             "close_tab" if self.editor_focused() => self.close_file(self.active_file),
             "close_file" => self.close_file(self.active_file),
             "close_all_files" => self.close_files(None),
@@ -1734,7 +1774,7 @@ impl App {
         let (cw, ch) = self.r.as_ref()?.cell(FontArea::Terminal);
         let right = l.grid_x + l.cols as f32 * cw - 1.0;
         let bottom = l.grid_y + l.rows as f32 * ch - 1.0;
-        let x = x.clamp(l.grid_x, right.max(l.grid_x)).min(l.term.x + l.term.w - 1.0);
+        let x = x.clamp(l.grid_x, right.max(l.grid_x)).min(l.right - 1.0);
         let y = y.clamp(l.grid_y, bottom.max(l.grid_y)).min(l.term.y + l.term.h - 1.0);
         self.cell_at(x, y)
     }
@@ -1920,8 +1960,11 @@ impl App {
         let l = self.layout();
         let over_divider = l.as_ref().and_then(|l| l.divider).is_some_and(|d| d.contains(x, y));
         let hidden = l.as_ref().is_some_and(|l| l.term_hidden);
+        let pane_div = self.over_pane_divider(x, y);
         let icon = if over_divider && hidden {
             CursorIcon::Pointer
+        } else if let Some(vertical) = pane_div {
+            if vertical { CursorIcon::ColResize } else { CursorIcon::RowResize }
         } else if self.split_drag || over_divider {
             CursorIcon::RowResize
         } else if self.sidebar_drag
@@ -2127,6 +2170,8 @@ impl App {
                     MenuAction::Run(p) => self.run_pick(p),
                     MenuAction::Logs(op) => self.logs_click(if op == 0 { logs::LogHit::CopyRaw } else { logs::LogHit::CopyJson }),
                     MenuAction::Docker(i) => self.docker_menu_pick(i),
+                    MenuAction::Act(a) => self.pending_action = Some(a.to_string()),
+                    MenuAction::Edit(c) => self.editor_command(c),
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -2189,6 +2234,7 @@ impl App {
             ServerMsg::Attached(info) => {
                 self.frame = None;
                 self.selection = None;
+                self.panes = Default::default();
                 let (id, name) = (info.id, info.name.clone());
                 let old = self.session.as_ref().map(|s| s.id);
                 self.session = Some(info);
@@ -2201,7 +2247,13 @@ impl App {
             }
             ServerMsg::SessionUpdate(info) => {
                 if self.session.as_ref().is_some_and(|s| s.id == info.id) {
+                    let split_before = self.pane_group().is_some();
                     self.session = Some(info);
+                    self.pane_focus_changed();
+                    // Focus moved into or out of a split: the grid changed.
+                    if split_before != self.pane_group().is_some() {
+                        self.redraw();
+                    }
                     self.on_session_changed();
                     self.run_session_update();
                 }
@@ -2242,6 +2294,11 @@ impl App {
                     // The selection is in scrollback lines: scrolling keeps it.
                     if self.frame.as_ref().is_some_and(|old| old.tab != f.tab) {
                         self.selection = None;
+                        // The pane that had the focus keeps its last frame.
+                        if let Some(old) = self.frame.take() {
+                            self.pane_frame(old);
+                        }
+                        self.panes.frames.remove(&f.tab);
                     }
                     let scrolled = self.frame.as_ref().is_some_and(|old| old.display_offset != f.display_offset);
                     if self.expected_cursor.is_some_and(|(want, _)| edit::cursor(&f) == want) {
@@ -2262,6 +2319,9 @@ impl App {
                         self.selection = Some((a, self.to_abs(c)));
                     }
                     // The input method's window follows the caret (draw_preedit).
+                } else {
+                    // Another pane of the split, if it is on screen.
+                    self.pane_frame(f);
                 }
             }
             ServerMsg::Bell { tab } => {
@@ -2282,6 +2342,7 @@ impl App {
             ServerMsg::SearchHits { tab, query, history, hits, more } => self.on_search_hits(tab, query, history, hits, more),
             // Turned into a Frame by the reader thread.
             ServerMsg::FrameDiff(_) => {}
+            ServerMsg::Layout { session, groups } => self.on_layout(session, groups),
             ServerMsg::FrameExtra(x) => {
                 self.daemon_has_search = true;
                 if self.frame.as_ref().is_some_and(|f| f.tab == x.tab) {
@@ -2569,15 +2630,26 @@ impl App {
             self.draw_logs(r, l);
             return;
         }
+        self.draw_other_panes(r, l);
+        self.draw_frame(r, l);
+    }
+
+    /// `self.frame` on the grid of `l` (the focused pane, or another pane
+    /// while `panes.inactive`).
+    fn draw_frame(&mut self, r: &mut Renderer, l: &Layout) {
+        let inactive = self.panes.inactive;
         // Before taking the frame: the selection's range is measured on it.
-        let sel = self.sel_range();
+        let sel = if inactive { None } else { self.sel_range() };
         let Some(f) = self.frame.take() else { return };
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
         let cols = f.cols.min(l.cols);
         let rows = f.rows.min(l.rows);
         let (cx, cy) = f.cursor;
-        let blink_on = self.cursor_blink_on();
-        self.blink_shown = blink_on;
+        let blink_on = self.cursor_blink_on() || inactive;
+        if !inactive {
+            self.blink_shown = blink_on;
+        }
+        let focused = self.focused && !inactive;
         let cursor_visible = f.cursor_shape != proto::CursorShape::Hidden && blink_on;
         let line = l.scale.round().max(1.0);
         let mut text = String::new();
@@ -2622,7 +2694,7 @@ impl App {
                     bg = self.theme.selection;
                 }
                 let is_cursor = cursor_visible && col == cx && row == cy;
-                if is_cursor && self.focused && f.cursor_shape == proto::CursorShape::Block {
+                if is_cursor && focused && f.cursor_shape == proto::CursorShape::Block {
                     bg = self.theme.cursor;
                     fg = self.theme.bg;
                 }
@@ -2647,7 +2719,7 @@ impl App {
         }
 
         self.draw_blocks(r, l, &f, rows, &ys);
-        if cx < cols && cy < rows && visible(ys[cy as usize]) {
+        if !inactive && cx < cols && cy < rows && visible(ys[cy as usize]) {
             self.ime_spots.0 = Some((l.grid_x + cx as f32 * cw, ys[cy as usize], r.glyphs.cur));
         }
 
@@ -2657,7 +2729,7 @@ impl App {
             let y = ys[cy as usize];
             let c = self.theme.cursor;
             let t = (2.0 * l.scale).round();
-            if !self.focused {
+            if !focused {
                 r.rect_top(x, y, cw, line, c);
                 r.rect_top(x, y + ch - line, cw, line, c);
                 r.rect_top(x, y, line, ch, c);
@@ -2675,13 +2747,16 @@ impl App {
         if f.display_offset > 0 {
             let label = format!(" ↑ {}/{} ", f.display_offset, f.history);
             let n = label.chars().count() as f32;
-            let x = l.term.x + l.term.w - (n + 1.0) * cw;
+            let x = l.right - (n + 1.0) * cw;
             let y = l.grid_y;
             r.rect_top(x, y, n * cw, ch, self.theme.accent);
             r.text(x, y, &label, self.theme.bg, true, label.len());
         }
         self.row_ys = ys;
         self.frame = Some(f);
+        if inactive {
+            return;
+        }
         // ⌘ over a link: underlined, as it opens on click.
         if let Some((_, cells)) = self.term_link_under_mouse() {
             for (c, rw) in cells {
@@ -2698,7 +2773,8 @@ impl App {
     /// down by the block spacing. If that overflows the window, the view is shifted
     /// up so the content's last line (and the prompt) stay visible.
     fn row_positions(&self, f: &Frame, l: &Layout, ch: f32, rows: u16) -> Vec<f32> {
-        let gap = (self.cfg.terminal.block_spacing.clamp(0.0, 4.0) * ch).round();
+        // Split panes: rows stay on the grid (no room to push them down).
+        let gap = if self.pane_group().is_some() { 0.0 } else { (self.cfg.terminal.block_spacing.clamp(0.0, 4.0) * ch).round() };
         let mut ys = Vec::with_capacity(rows as usize);
         let mut acc = 0.0;
         for row in 0..rows {
@@ -4050,7 +4126,7 @@ impl App {
                 ids.push(m.id);
             }
         }
-        let right = l.term.x + l.term.w - self.cfg.window.padding * l.scale;
+        let right = if self.pane_group().is_some() { l.right } else { l.right - self.cfg.window.padding * l.scale };
         for id in ids {
             let start = f.marks.iter().find(|m| m.id == id && !m.end).map(|m| m.row);
             let end = f.marks.iter().filter(|m| m.id == id && m.end).map(|m| m.row).max();
@@ -4726,6 +4802,8 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     p.bar_drag(self.mouse.1);
                     self.redraw();
+                } else if self.panes.drag.is_some() {
+                    self.pane_drag_to(self.mouse.0, self.mouse.1);
                 } else if self.split_drag {
                     if let Some(l) = self.layout() {
                         let avail = (l.term.h - l.top).max(1.0);
@@ -4917,6 +4995,32 @@ impl ApplicationHandler<UserEvent> for App {
                     self.editor_selecting = false;
                     return;
                 }
+                // Split panes: dragging a divider, a click on another pane.
+                if bcode == 0 && !pressed && self.pane_release() {
+                    return;
+                }
+                if bcode == 0
+                    && pressed
+                    && self.pane_group().is_some()
+                    && self.layout().is_some_and(|l| {
+                        let (gx, gy) = (l.full.0, l.full.1);
+                        let (gw, gh) = (l.full.2 as f32 * l.cell.0, l.full.3 as f32 * l.cell.1);
+                        x >= gx && y >= gy && x < gx + gw && y < gy + gh && !l.term_hidden
+                    })
+                    && self.pane_press(x, y)
+                {
+                    self.update_cursor_icon();
+                    return;
+                }
+                // Right click on a pane without the focus: its menu (the pane
+                // takes the focus), never the focused pane's program.
+                if bcode == 2
+                    && pressed
+                    && self.layout().and_then(|l| self.pane_at(&l, x, y)).is_some_and(|t| Some(t) != self.active_tab())
+                {
+                    self.terminal_menu(x, y);
+                    return;
+                }
                 // Editor: completion list, divider drag, tabs, text.
                 if bcode == 0 && !pressed {
                     if let Some(p) = self.files.get_mut(self.active_file).and_then(|e| e.preview.as_mut()).filter(|p| p.drag.is_some()) {
@@ -4959,6 +5063,10 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         if ed_rect.contains(x, y) {
+                            if pressed && bcode == 2 && self.editor_geom.is_some_and(|g| g.text.contains(x, y)) {
+                                self.editor_menu(x, y);
+                                return;
+                            }
                             if pressed && bcode == 0 {
                                 match self.sidebar_hit(x, y) {
                                     Some(
@@ -5139,6 +5247,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.report_mouse(bcode, cell, pressed);
                     return;
                 }
+                if bcode == 2 && pressed {
+                    self.terminal_menu(x, y);
+                    return;
+                }
                 if bcode == 0 && pressed {
                     let count = match self.term_click {
                         Some((t, c, n)) if c == cell && t.elapsed() < Duration::from_millis(400) => n % 3 + 1,
@@ -5238,6 +5350,13 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if self.logs_scroll(x, y, n) {
+                    return;
+                }
+                // Over a pane without the focus: scroll its history.
+                if let Some(other) = self.layout().and_then(|l| self.pane_at(&l, x, y)).filter(|t| Some(*t) != self.active_tab()) {
+                    if self.panes.frames.get(&other).is_none_or(|f| f.mode & mode::ALT_SCREEN == 0) {
+                        self.send(ClientMsg::Scroll { tab: other, delta: n });
+                    }
                     return;
                 }
                 let Some(tab) = self.active_tab() else { return };

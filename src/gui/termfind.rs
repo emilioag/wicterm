@@ -253,7 +253,7 @@ impl App {
         let field_cells = 26usize;
         let count_cells = 12usize;
         let w = (field_cells + count_cells) as f32 * cw + cw * 10.0;
-        let x = (l.term.x + l.term.w - w - cw * 1.5).max(l.term.x);
+        let x = (l.right - w - cw * 1.5).max(l.term.x);
         // Below the scrollback indicator (↑ n/m) when scrolled up.
         let scrolled = self.frame.as_ref().is_some_and(|fr| fr.display_offset > 0);
         let y = l.grid_y + (ch * if scrolled { 1.4 } else { 0.3 }).round();

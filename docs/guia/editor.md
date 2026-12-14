@@ -39,6 +39,10 @@ sesión con cursor, scroll y tamaño del editor.
     - ++alt++ + arrastrar selecciona por columnas, un cursor por línea.
     - ++esc++ vuelve a un cursor.
     - ++cmd+c++ / ++cmd+v++ copian y pegan una línea por cursor.
+- **Clic derecho**: un menú con deshacer y rehacer, cortar, copiar, pegar,
+  seleccionar todo, ir a la definición, buscar usos, comentar, buscar y
+  reemplazar, cada opción con su atajo. El cursor va donde haces clic, salvo
+  que sea dentro de la selección: así cortar y copiar actúan sobre ella.
 
 ## Vista previa de Markdown
 

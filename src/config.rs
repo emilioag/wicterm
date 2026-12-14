@@ -661,6 +661,12 @@ impl Config {
     pub fn bindings(&self) -> HashMap<String, String> {
         let mut map: HashMap<String, String> = [
             ("cmd+t", "new_tab"),
+            ("cmd+alt+v", "split_right"),
+            ("cmd+alt+s", "split_down"),
+            ("cmd+alt+left", "focus_pane_left"),
+            ("cmd+alt+right", "focus_pane_right"),
+            ("cmd+alt+up", "focus_pane_up"),
+            ("cmd+alt+down", "focus_pane_down"),
             ("cmd+w", "close_tab"),
             ("cmd+alt+w", "close_all_files"),
             ("cmd+j", "toggle_editor_focus"),

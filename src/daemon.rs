@@ -206,6 +206,60 @@ struct Session {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     size: WindowSize,
+    /// Split panes: tabs shown together (each with two tabs or more).
+    groups: Vec<PaneTree>,
+}
+
+impl Session {
+    /// The group `tab` is in.
+    fn group_of(&self, tab: TabId) -> Option<usize> {
+        self.groups.iter().position(|g| g.contains(tab))
+    }
+
+    /// The tabs on screen: the active one's group, or the active one.
+    fn visible(&self) -> Vec<TabId> {
+        let Some(a) = self.active else { return Vec::new() };
+        match self.group_of(a) {
+            Some(g) => self.groups[g].tabs(),
+            None => vec![a],
+        }
+    }
+
+    /// `tab`'s size: its pane's, or the whole window's.
+    fn pane_size(&self, tab: TabId) -> WindowSize {
+        let ws = self.size;
+        let Some(g) = self.group_of(tab) else { return ws };
+        let area = (0, 0, ws.num_cols, ws.num_lines);
+        match self.groups[g].rects(area).into_iter().find(|(t, _)| *t == tab) {
+            Some((_, (_, _, w, h))) => WindowSize { num_cols: w.max(2), num_lines: h.max(1), ..ws },
+            None => ws,
+        }
+    }
+
+    /// Every tab at its size (after the window or the panes changed).
+    fn relayout(&mut self) {
+        let sizes: Vec<WindowSize> = self.tabs.iter().map(|t| self.pane_size(t.id)).collect();
+        for (t, ws) in self.tabs.iter_mut().zip(sizes) {
+            resize_tab(t, ws);
+        }
+    }
+
+    /// Drop `tab` from its group; a group left with one tab ends.
+    fn ungroup(&mut self, tab: TabId) {
+        let groups = std::mem::take(&mut self.groups);
+        self.groups = groups
+            .into_iter()
+            .filter_map(|g| if g.contains(tab) { g.remove(tab) } else { Some(g) })
+            .filter(|g| matches!(g, PaneTree::Split { .. }))
+            .collect();
+    }
+
+    fn mark_visible_dirty(&mut self) {
+        let vis = self.visible();
+        for t in self.tabs.iter_mut().filter(|t| vis.contains(&t.id)) {
+            t.dirty = true;
+        }
+    }
 }
 
 struct Client {
@@ -213,8 +267,8 @@ struct Client {
     attached: Option<SessionId>,
     /// The protocol agreed in Hello (4 until then).
     version: u32,
-    /// The last frame this client got, for FrameDiffs (protocol 5).
-    last: Option<Frame>,
+    /// The last frame of each tab this client got, for FrameDiffs (protocol 5).
+    last: HashMap<TabId, Frame>,
 }
 
 struct State {
@@ -375,18 +429,29 @@ fn broadcast_session(st: &mut State, sid: SessionId) {
 
 fn mark_active_dirty(st: &mut State, sid: SessionId) {
     if let Some(s) = st.sessions.iter_mut().find(|s| s.id == sid) {
-        for t in &mut s.tabs {
-            if Some(t.id) == s.active {
-                t.dirty = true;
-            }
-        }
+        s.mark_visible_dirty();
+    }
+}
+
+/// The session's split panes, to its clients that know them (protocol 6).
+fn broadcast_layout(st: &mut State, sid: SessionId) {
+    let Some(s) = st.sessions.iter().find(|s| s.id == sid) else { return };
+    let msg = ServerMsg::Layout { session: sid, groups: s.groups.clone() };
+    let targets: Vec<_> = st
+        .clients
+        .iter()
+        .filter(|(_, c)| c.attached == Some(sid) && c.version >= 6)
+        .map(|(id, _)| *id)
+        .collect();
+    for c in targets {
+        send(st, c, msg.clone());
     }
 }
 
 fn handle(st: &mut State, msg: Hub) {
     match msg {
         Hub::NewClient(id, tx) => {
-            st.clients.insert(id, Client { tx, attached: None, version: PROTOCOL_VERSION, last: None });
+            st.clients.insert(id, Client { tx, attached: None, version: PROTOCOL_VERSION, last: HashMap::new() });
         }
         Hub::ClientGone(id) => {
             if let Some(c) = st.clients.remove(&id) {
@@ -500,6 +565,16 @@ fn remove_tab(st: &mut State, si: usize, ti: usize) {
     for t in s.tabs.iter_mut().filter(|t| t.parent == Some(tab.id)) {
         t.parent = None;
     }
+    // In a group: the next tab of the group takes the focus, and the
+    // others the space.
+    let grouped = s.group_of(tab.id).map(|g| s.groups[g].tabs());
+    s.ungroup(tab.id);
+    if let Some(mates) = &grouped
+        && s.active == Some(tab.id)
+    {
+        let i = mates.iter().position(|t| *t == tab.id).unwrap_or(0);
+        s.active = mates.iter().filter(|t| **t != tab.id).nth(i.saturating_sub(1)).copied().or(s.active);
+    }
     if s.active == Some(tab.id) {
         let idx = ti.min(s.tabs.len().saturating_sub(1));
         s.active = s.tabs.get(idx).map(|t| t.id);
@@ -508,10 +583,20 @@ fn remove_tab(st: &mut State, si: usize, ti: usize) {
             t.bell = false;
         }
     }
-    if s.tabs.is_empty() {
+    if grouped.is_some() {
+        s.relayout();
+        s.mark_visible_dirty();
+    }
+    for c in st.clients.values_mut() {
+        c.last.remove(&tab.id);
+    }
+    if st.sessions[si].tabs.is_empty() {
         kill_session(st, sid);
     } else {
         broadcast_session(st, sid);
+        if grouped.is_some() {
+            broadcast_layout(st, sid);
+        }
     }
 }
 
@@ -554,13 +639,58 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
         }
         ClientMsg::Resync => {
             if let Some(c) = st.clients.get_mut(&cid) {
-                c.last = None;
+                c.last.clear();
             }
-            if let Some(tab) = attached.and_then(|s| st.sessions.iter_mut().find(|x| x.id == s)).and_then(|s| {
-                let a = s.active;
-                s.tabs.iter_mut().find(|t| Some(t.id) == a)
-            }) {
-                tab.dirty = true;
+            if let Some(s) = attached.and_then(|s| st.sessions.iter_mut().find(|x| x.id == s)) {
+                s.mark_visible_dirty();
+            }
+        }
+        ClientMsg::SplitTab { tab, vertical } => {
+            let Some((si, _)) = find_tab(st, tab) else { return };
+            let sid = st.sessions[si].id;
+            let cwd = st.sessions[si].tabs.iter().find(|t| t.id == tab).and_then(|t| t.cwd.clone());
+            let mut session = std::mem::replace(&mut st.sessions[si], placeholder());
+            match spawn_tab(st, &mut session, cwd) {
+                Ok(new) => {
+                    let id = new.id;
+                    let idx = session.tabs.iter().position(|t| t.id == tab).map(|i| i + 1).unwrap_or(session.tabs.len());
+                    session.tabs.insert(idx, new);
+                    match session.group_of(tab) {
+                        Some(g) => {
+                            session.groups[g].split(tab, id, vertical);
+                        }
+                        None => {
+                            let mut g = PaneTree::Tab(tab);
+                            g.split(tab, id, vertical);
+                            session.groups.push(g);
+                        }
+                    }
+                    session.active = Some(id);
+                    session.relayout();
+                    session.mark_visible_dirty();
+                }
+                Err(e) => send(st, cid, ServerMsg::Error(format!("cannot spawn shell: {e}"))),
+            }
+            st.sessions[si] = session;
+            broadcast_session(st, sid);
+            broadcast_layout(st, sid);
+        }
+        ClientMsg::SetLayout { tree } => {
+            let Some(sid) = attached else { return };
+            let Some(s) = st.sessions.iter_mut().find(|s| s.id == sid) else { return };
+            let mut want = tree.tabs();
+            want.sort_unstable();
+            let Some(g) = s.groups.iter().position(|g| {
+                let mut have = g.tabs();
+                have.sort_unstable();
+                have == want
+            }) else {
+                return;
+            };
+            if s.groups[g] != tree {
+                s.groups[g] = tree;
+                s.relayout();
+                broadcast_layout(st, sid);
             }
         }
         ClientMsg::ListSessions => {
@@ -573,7 +703,7 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
             st.next_id += 1;
             let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
             let mut session =
-                Session { id, name, created: now(), last_active: now(), tabs: vec![], active: None, size };
+                Session { id, name, created: now(), last_active: now(), tabs: vec![], active: None, size, groups: Vec::new() };
             match spawn_tab(st, &mut session, cwd) {
                 Ok(tab) => {
                     session.active = Some(tab.id);
@@ -652,6 +782,7 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                 s.active = Some(tab);
                 s.tabs[ti].dirty = true;
                 s.tabs[ti].bell = false;
+                s.mark_visible_dirty();
                 let sid = s.id;
                 broadcast_session(st, sid);
             }
@@ -717,9 +848,7 @@ fn handle_client(st: &mut State, cid: ClientId, msg: ClientMsg) {
                 cell_height: cell_h,
             };
             s.size = ws;
-            for t in &mut s.tabs {
-                resize_tab(t, ws);
-            }
+            s.relayout();
         }
         ClientMsg::Scroll { tab, delta } => {
             if let Some((si, ti)) = find_tab(st, tab) {
@@ -882,6 +1011,7 @@ fn placeholder() -> Session {
         tabs: vec![],
         active: None,
         size: WindowSize { num_lines: 1, num_cols: 1, cell_width: 1, cell_height: 1 },
+        groups: Vec::new(),
     }
 }
 
@@ -922,6 +1052,10 @@ fn do_attach(st: &mut State, cid: ClientId, sid: SessionId) {
         .unwrap_or_default();
     for (tab, blocks) in blocks {
         send(st, cid, ServerMsg::Blocks { tab, blocks });
+    }
+    if st.clients.get(&cid).is_some_and(|c| c.version >= 6) {
+        let groups = st.sessions.iter().find(|s| s.id == sid).map(|s| s.groups.clone()).unwrap_or_default();
+        send(st, cid, ServerMsg::Layout { session: sid, groups });
     }
     mark_active_dirty(st, sid);
     broadcast_session(st, sid);
@@ -1048,24 +1182,30 @@ fn spawn_tab(st: &mut State, session: &mut Session, cwd: Option<PathBuf>) -> any
 fn flush_frames(st: &mut State) {
     let mut out: Vec<(ClientId, Frame, Option<FrameExtra>)> = Vec::new();
     for s in &mut st.sessions {
-        let viewers: Vec<ClientId> = st
+        let viewers: Vec<(ClientId, bool)> = st
             .clients
             .iter()
             .filter(|(_, c)| c.attached == Some(s.id))
-            .map(|(id, _)| *id)
+            .map(|(id, c)| (*id, c.version >= 6))
             .collect();
         if viewers.is_empty() {
             continue;
         }
         let Some(active) = s.active else { continue };
-        let Some(tab) = s.tabs.iter_mut().find(|t| t.id == active) else { continue };
-        if !tab.dirty {
-            continue;
-        }
-        tab.dirty = false;
-        let (frame, extra) = snapshot(tab);
-        for v in viewers {
-            out.push((v, frame.clone(), extra.clone()));
+        // Every pane on screen; a client without split panes gets the
+        // active tab only.
+        let visible = s.visible();
+        for tab in s.tabs.iter_mut().filter(|t| visible.contains(&t.id)) {
+            if !tab.dirty {
+                continue;
+            }
+            tab.dirty = false;
+            let (frame, extra) = snapshot(tab);
+            for (v, panes) in &viewers {
+                if *panes || tab.id == active {
+                    out.push((*v, frame.clone(), extra.clone()));
+                }
+            }
         }
     }
     for (cid, frame, extra) in out {
@@ -1073,7 +1213,7 @@ fn flush_frames(st: &mut State) {
         if let Some(c) = st.clients.get_mut(&cid) {
             // Only what changed since the last frame this client got, when
             // it can take that.
-            let diff = if c.version >= 5 { c.last.as_ref().and_then(|l| l.diff(&frame)) } else { None };
+            let diff = if c.version >= 5 { c.last.get(&tab).and_then(|l| l.diff(&frame)) } else { None };
             let msg = match diff {
                 Some(d) => ServerMsg::FrameDiff(d),
                 None => ServerMsg::Frame(frame.clone()),
@@ -1081,7 +1221,7 @@ fn flush_frames(st: &mut State) {
             match c.tx.try_send(msg) {
                 Ok(()) => {
                     if c.version >= 5 {
-                        c.last = Some(frame);
+                        c.last.insert(tab, frame);
                     }
                     if let Some(x) = extra {
                         let _ = c.tx.try_send(ServerMsg::FrameExtra(x));

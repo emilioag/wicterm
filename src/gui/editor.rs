@@ -814,6 +814,30 @@ impl Editor {
         self.word_pick = None;
     }
 
+    /// What ⌘`c` does, for menus: 'x' cut, 'c' copy, 'v' paste, 'a' select
+    /// all, 'z' undo, 'Z' redo, '/' toggle comment.
+    pub fn command(&mut self, c: char) -> Action {
+        let changed = |b: bool| if b { Action::Changed { typed: None } } else { Action::Moved };
+        match c {
+            'x' => self.clip_all(true),
+            'c' => self.clip_all(false),
+            'v' => self.paste_all(),
+            'a' => {
+                self.single();
+                self.anchor = Some(0);
+                self.cursor = self.rope.len_chars();
+                Action::Moved
+            }
+            'z' => changed(self.undo()),
+            'Z' => changed(self.redo()),
+            '/' => {
+                self.single();
+                changed(self.toggle_comment())
+            }
+            _ => Action::Ignored,
+        }
+    }
+
     /// Cut / copy every selection (or, without one, its whole line), joined by
     /// newlines; with `cut` also delete them.
     fn clip_all(&mut self, cut: bool) -> Action {

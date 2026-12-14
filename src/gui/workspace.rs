@@ -1200,6 +1200,27 @@ impl App {
         }
     }
 
+    /// An editor command from a menu (see `Editor::command`).
+    pub(super) fn editor_command(&mut self, c: char) {
+        if self.md_previewing() && c != 'c' {
+            return;
+        }
+        self.focus_editor = true;
+        let Some(ed) = self.files.get_mut(self.active_file) else { return };
+        match ed.command(c) {
+            Action::Ignored => {}
+            Action::Moved => {
+                self.close_completion();
+                self.keep_cursor_visible();
+                self.redraw();
+            }
+            Action::Changed { typed } => {
+                self.after_edit(typed);
+                self.redraw();
+            }
+        }
+    }
+
     pub(super) fn editor_insert(&mut self, text: &str) {
         if self.md_previewing() {
             return;
