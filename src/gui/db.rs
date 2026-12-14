@@ -557,7 +557,9 @@ fn interpolate(v: &str, env: &HashMap<String, String>) -> String {
 
 /// PostgreSQL and Redis services of a compose file: (service, kind,
 /// published port, env).
-fn compose_services(text: &str, env: &HashMap<String, String>) -> Vec<(String, Kind, u16, HashMap<String, String>)> {
+/// The database services of a compose file: name, kind, the port on the
+/// host (None when the service publishes none) and its environment.
+fn compose_services(text: &str, env: &HashMap<String, String>) -> Vec<(String, Kind, Option<u16>, HashMap<String, String>)> {
     type Svc = (String, Option<Kind>, Vec<(u16, u16)>, HashMap<String, String>);
     let mut out = Vec::new();
     let mut in_services = false;
@@ -568,7 +570,7 @@ fn compose_services(text: &str, env: &HashMap<String, String>) -> Vec<(String, K
     let flush = |cur: &mut Option<Svc>, out: &mut Vec<_>| {
         if let Some((name, Some(kind), ports, e)) = cur.take() {
             let inner = kind.port();
-            let port = ports.iter().find(|(_, c)| *c == inner).map(|(h, _)| *h).unwrap_or(inner);
+            let port = ports.iter().find(|(_, c)| *c == inner).map(|(h, _)| *h);
             out.push((name, kind, port, e));
         }
     };
@@ -708,16 +710,24 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
     if let Some(file) = super::docker::compose_file(root) {
         if let Ok(text) = std::fs::read_to_string(&file) {
             let fname = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            for (svc, kind, port, e) in compose_services(&text, &env) {
+            for (svc, kind, published, e) in compose_services(&text, &env) {
+                // Not published: only the compose network reaches it, so
+                // through a tunnel container on that network.
+                let (host, port, via, script) = match published {
+                    Some(p) => ("localhost".to_string(), p, Via::Direct, String::new()),
+                    None => (svc.clone(), kind.port(), Via::Script, compose_tunnel(file.parent().unwrap_or(root), &svc)),
+                };
                 if kind == Kind::Redis {
                     push(&mut out, ConnSpec {
                         name: format!("{project} · {svc}"),
                         kind,
-                        host: "localhost".into(),
+                        host,
                         port,
                         database: "0".into(),
                         password: e.get("REDIS_PASSWORD").filter(|p| !p.is_empty()).cloned().or_else(|| env.get("REDIS_PASSWORD").cloned()),
                         ssl: Ssl::Disable,
+                        via,
+                        script,
                         source: Source::Detected(format!("{fname} · {svc}")),
                         ..Default::default()
                     });
@@ -726,8 +736,10 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
                 let user = e.get("POSTGRES_USER").filter(|u| !u.is_empty()).cloned().unwrap_or_else(|| "postgres".into());
                 let c = ConnSpec {
                     name: format!("{project} · {svc}"),
-                    host: "localhost".into(),
+                    host,
                     port,
+                    via,
+                    script,
                     database: e.get("POSTGRES_DB").filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| user.clone()),
                     user,
                     password: e.get("POSTGRES_PASSWORD").cloned(),
@@ -739,6 +751,29 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
         }
     }
     out
+}
+
+/// The Script of a compose service that publishes no port: a socat
+/// container on the service's network, published on WICTERM_LOCAL_PORT
+/// (Docker Desktop does not route the host to container addresses). Named
+/// after the service's container, so one a killed tunnel left behind goes
+/// on the next connect.
+fn compose_tunnel(root: &Path, svc: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let filter = format!(
+        "--filter label=com.docker.compose.project.working_dir={} --filter label=com.docker.compose.service={}",
+        q(&root.to_string_lossy()),
+        q(svc)
+    );
+    [
+        format!("c=$(docker ps -q {filter} | head -n1)"),
+        format!("[ -n \"$c\" ] || {{ echo {} >&2; exit 1; }}", q(&format!("{svc} is not running: docker compose up -d {svc}"))),
+        "net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' \"$c\" | cut -d' ' -f1)".to_string(),
+        "n=wicterm-tunnel-$c".to_string(),
+        "docker rm -f \"$n\" >/dev/null 2>&1".to_string(),
+        "exec docker run --rm --name \"$n\" --network \"$net\" -p \"127.0.0.1:$WICTERM_LOCAL_PORT:$WICTERM_DB_PORT\" alpine/socat \"tcp-listen:$WICTERM_DB_PORT,fork,reuseaddr\" \"tcp:$WICTERM_DB_HOST:$WICTERM_DB_PORT\"".to_string(),
+    ]
+    .join("\n")
 }
 
 // ----------------------------------------------------------------- results
@@ -1032,6 +1067,12 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         if self.group {
             unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
+            // A moment to clean up (`docker run` stops its container) before
+            // the kill.
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1969,19 +2010,35 @@ mod tests {
         let s = compose_services(yml, &env);
         assert_eq!(s.len(), 2);
         let (name, kind, port, e) = &s[0];
-        assert_eq!((name.as_str(), *kind, *port), ("db", Kind::Postgres, 5433));
+        assert_eq!((name.as_str(), *kind, *port), ("db", Kind::Postgres, Some(5433)));
         assert_eq!(e.get("POSTGRES_PASSWORD").map(String::as_str), Some("pw"));
         assert_eq!(e.get("POSTGRES_DB").map(String::as_str), Some("api_dev"));
-        assert_eq!((s[1].0.as_str(), s[1].1, s[1].2), ("redis", Kind::Redis, 6379));
+        assert_eq!((s[1].0.as_str(), s[1].1, s[1].2), ("redis", Kind::Redis, None));
         let yml2 = "services:\n  pg:\n    image: postgis/postgis\n    environment:\n      - POSTGRES_DB=geo\n  cache:\n    ports:\n      - 6380:6379\n    image: valkey/valkey:8\n    command: valkey-server --requirepass s3cret\n  app:\n    image: myredis-app\n";
         let s = compose_services(yml2, &HashMap::new());
         assert_eq!(s.len(), 2);
-        assert_eq!((s[0].2, s[0].3.get("POSTGRES_DB").map(String::as_str)), (5432, Some("geo")));
-        assert_eq!((s[1].1, s[1].2, s[1].3.get("REDIS_PASSWORD").map(String::as_str)), (Kind::Redis, 6380, Some("s3cret")));
+        assert_eq!((s[0].2, s[0].3.get("POSTGRES_DB").map(String::as_str)), (None, Some("geo")));
+        assert_eq!((s[1].1, s[1].2, s[1].3.get("REDIS_PASSWORD").map(String::as_str)), (Kind::Redis, Some(6380), Some("s3cret")));
         let r = parse_url("rediss://default:p%40ss@cache.io:6380/2").unwrap();
         assert_eq!((r.kind, r.user.as_str(), r.password.as_deref(), r.host.as_str(), r.port, r.database.as_str(), r.ssl), (Kind::Redis, "default", Some("p@ss"), "cache.io", 6380, "2", Ssl::Require));
         let r = parse_url("redis://secret@localhost").unwrap();
         assert_eq!((r.password.as_deref(), r.port, r.database.as_str(), r.ssl), (Some("secret"), 6379, "0", Ssl::Disable));
+    }
+
+    /// A compose project whose Redis publishes no port, running:
+    /// WICTERM_COMPOSE_TEST=/path/to/project cargo test -- --ignored compose_tunnel
+    #[test]
+    #[ignore]
+    fn compose_tunnel_reaches_an_unpublished_service() {
+        let Ok(root) = std::env::var("WICTERM_COMPOSE_TEST") else { return };
+        let c = detect(Path::new(&root)).into_iter().find(|c| c.kind == Kind::Redis && c.via == Via::Script).expect("an unpublished redis");
+        let (_t, port) = open_script(&c).unwrap().expect("the tunnel listens");
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::io::Write::write_all(&mut s, b"PING\r\n").unwrap();
+        let mut buf = [0u8; 16];
+        let n = std::io::Read::read(&mut s, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"+PONG\r\n");
     }
 
     /// Against a real server: WICTERM_PG_TEST=postgres://… cargo test -- --ignored live
