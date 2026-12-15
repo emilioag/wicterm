@@ -1333,6 +1333,11 @@ impl App {
         self.run.slots.values().any(|s| s.tab == tab)
     }
 
+    /// The configuration (id) whose run tab `tab` is.
+    pub(super) fn run_config_of_tab(&self, tab: TabId) -> Option<String> {
+        self.run.slots.iter().find(|(_, s)| s.tab == tab).map(|(id, _)| id.clone())
+    }
+
     /// Something runs in `tab` (a command the shell saw start, or a program).
     fn tab_running(&self, t: TabId) -> bool {
         let block = self.shell_block(t).is_some_and(|b| b.exit.is_none());
@@ -1375,10 +1380,8 @@ impl App {
         }
         let env = c.environment.as_ref().and_then(|n| self.run.envs.iter().find(|e| &e.name == n)).or(self.run_env());
         let line = command_line(&c, env);
-        // A debug session in the run tab ends with what ran there.
-        if self.debug_active() {
-            self.debug_disconnect(true);
-        }
+        // Its debug session ends with what ran in its tab.
+        self.debug_stop_config(&c.id);
         self.run_line(&c, line, "Run");
     }
 
@@ -1428,11 +1431,15 @@ impl App {
     /// ■: interrupt what the selected configuration runs (its tab, and the
     /// terminals of its dependencies and compound).
     pub(super) fn run_stop(&mut self) {
-        let debugging = self.debug_active();
-        if debugging {
-            self.debug_disconnect(true);
-        }
         let id = self.run.config.clone().unwrap_or_default();
+        self.run_stop_config(&id);
+    }
+
+    /// ■ for configuration `id` (the selected one, or the debug session shown).
+    pub(super) fn run_stop_config(&mut self, id: &str) {
+        let id = id.to_string();
+        let debugging = self.debug.debugging(&id);
+        self.debug_stop_config(&id);
         let deps = self.deps_stop(Some(&id));
         self.run.pending.retain(|p| p.config != id);
         match self.run_tab_of(&id) {

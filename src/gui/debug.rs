@@ -86,6 +86,8 @@ pub enum DebugHit {
     Var(String),
     Field,
     RemoveWatch(usize),
+    /// Another session (its id): show it.
+    Session(u64),
 }
 
 /// What a request was for, to know what to do with its response.
@@ -104,6 +106,8 @@ enum Req {
 
 struct Session {
     id: u64,
+    /// The run configuration it debugs (its id) and its name.
+    config: String,
     name: String,
     cancel: Arc<AtomicBool>,
     out: Option<TcpStream>,
@@ -114,6 +118,18 @@ struct Session {
     thread: Option<i64>,
     /// Docker: (project folder here, folder in the container).
     map: Option<(PathBuf, String)>,
+}
+
+impl Session {
+    /// Request `command` of this session; remembers what for.
+    fn request(&mut self, command: &str, args: Value, what: Req) {
+        let Some(out) = &mut self.out else { return };
+        self.seq += 1;
+        let msg = json!({"seq": self.seq, "type": "request", "command": command, "arguments": args});
+        if write_msg(out, &msg).is_ok() {
+            self.pending.insert(self.seq, what);
+        }
+    }
 }
 
 impl Drop for Session {
@@ -149,7 +165,14 @@ pub struct Debug {
     /// Breakpoints: file → 0-based lines.
     pub bps: HashMap<PathBuf, BTreeSet<usize>>,
     loaded: bool,
+    /// The session shown (the panel, the stepping keys act on it).
     session: Option<Session>,
+    /// The others running at the same time (other configurations: two
+    /// projects' servers); one that stops at a breakpoint is shown.
+    others: Vec<Session>,
+    /// Handling a message of one of `others` (put in `session` for it):
+    /// what the panel shows is left alone.
+    background: bool,
     pub frames: Vec<Frame>,
     pub frame: usize,
     all_frames: bool,
@@ -409,13 +432,19 @@ impl Debug {
 
     /// Request `command`; remembers what for.
     fn request(&mut self, command: &str, args: Value, what: Req) {
-        let Some(s) = &mut self.session else { return };
-        let Some(out) = &mut s.out else { return };
-        s.seq += 1;
-        let msg = json!({"seq": s.seq, "type": "request", "command": command, "arguments": args});
-        if write_msg(out, &msg).is_ok() {
-            s.pending.insert(s.seq, what);
+        if let Some(s) = &mut self.session {
+            s.request(command, args, what);
         }
+    }
+
+    /// Every session, the shown one first.
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+        self.session.iter_mut().chain(self.others.iter_mut())
+    }
+
+    /// Whether configuration `config` is being debugged.
+    pub fn debugging(&self, config: &str) -> bool {
+        self.session.iter().chain(self.others.iter()).any(|s| s.config == config)
     }
 
     /// The selected frame's locals, by name (top level of the first scope).
@@ -628,17 +657,18 @@ impl App {
         }
     }
 
+    /// The breakpoints of `path` to every session.
     fn debug_send_breakpoints(&mut self, path: &Path) {
-        if !self.debug.session.as_ref().is_some_and(|s| s.out.is_some()) {
-            return;
+        let args = self.debug_bp_args(path);
+        for s in self.debug.all_mut() {
+            s.request("setBreakpoints", args.clone(), Req::Ignore);
         }
+    }
+
+    fn debug_bp_args(&self, path: &Path) -> Value {
         let lines: Vec<Value> =
             self.debug.bps.get(path).map(|l| l.iter().map(|l| json!({"line": l + 1})).collect()).unwrap_or_default();
-        self.debug.request(
-            "setBreakpoints",
-            json!({"source": {"path": path, "name": path.file_name().map(|n| n.to_string_lossy().into_owned())}, "breakpoints": lines}),
-            Req::Ignore,
-        );
+        json!({"source": {"path": path, "name": path.file_name().map(|n| n.to_string_lossy().into_owned())}, "breakpoints": lines})
     }
 
     fn show_debug_panel(&mut self) {
@@ -685,10 +715,9 @@ impl App {
             self.toast(format!("can't debug \"{}\": only Python commands (python …, uvicorn, flask, pytest)", c.name));
             return;
         }
-        // One session at a time.
-        if self.debug.active() {
-            self.debug_disconnect(true);
-        }
+        // Debugging this configuration again ends its session; the others
+        // (another project's server) go on, behind the new one.
+        self.debug_stop_config(&c.id);
         let id = SESSIONS.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         let port = match listen(id, self.proxy.clone(), cancel.clone()) {
@@ -701,8 +730,12 @@ impl App {
         let line = self.debug_line(&c, env.as_ref(), &format!("{host}:{port}"), docker.as_ref());
         let Some(line) = line else { return };
         self.debug.clear_pause();
+        if let Some(prev) = self.debug.session.take() {
+            self.debug.others.push(prev);
+        }
         self.debug.session = Some(Session {
             id,
+            config: c.id.clone(),
             name: c.name.clone(),
             cancel,
             out: None,
@@ -753,9 +786,56 @@ impl App {
     }
 
     fn debug_end(&mut self) {
-        self.debug.session = None;
-        self.debug.clear_pause();
+        self.debug.session = self.debug.others.pop();
+        self.debug_show_front();
         self.redraw();
+    }
+
+    /// Show the shown session afresh: where it is paused, if it is.
+    fn debug_show_front(&mut self) {
+        self.debug.clear_pause();
+        let Some(s) = &self.debug.session else { return };
+        if let (State::Paused, Some(tid)) = (s.state, s.thread) {
+            self.debug.reason = "paused".into();
+            self.debug.request("stackTrace", json!({"threadId": tid, "startFrame": 0, "levels": 200}), Req::Stack);
+        }
+    }
+
+    /// Show session `id` (one of the others) in the panel.
+    fn debug_focus(&mut self, id: u64) {
+        let Some(i) = self.debug.others.iter().position(|s| s.id == id) else { return };
+        let s = self.debug.others.remove(i);
+        if let Some(prev) = self.debug.session.replace(s) {
+            self.debug.others.insert(i, prev);
+        }
+        self.debug_show_front();
+        self.redraw();
+    }
+
+    /// End the debug session of configuration `config` (it is run or
+    /// stopped again): debugpy stops the program.
+    pub(super) fn debug_stop_config(&mut self, config: &str) {
+        for mut s in self.debug.others.extract_if(.., |s| s.config == config) {
+            s.request("disconnect", json!({"terminateDebuggee": true}), Req::Ignore);
+        }
+        if self.debug.session.as_ref().is_some_and(|s| s.config == config) {
+            self.debug_disconnect(true);
+        }
+    }
+
+    /// Handle a message of session `id`, one of the others, as if it were
+    /// the shown one, leaving the panel as it is.
+    fn debug_in_background(&mut self, id: u64, f: impl FnOnce(&mut App)) {
+        let Some(i) = self.debug.others.iter().position(|s| s.id == id) else { return };
+        let bg = self.debug.others.remove(i);
+        let shown = self.debug.session.replace(bg);
+        self.debug.background = true;
+        f(self);
+        self.debug.background = false;
+        let bg = std::mem::replace(&mut self.debug.session, shown);
+        if let Some(bg) = bg {
+            self.debug.others.insert(i.min(self.debug.others.len()), bg);
+        }
     }
 
     pub(super) fn on_debug(&mut self, ev: DebugEvent) {
@@ -766,6 +846,9 @@ impl App {
                     Ok(()) => self.debug_start(),
                     Err(e) => self.toast(format!("couldn't install debugpy: {e}")),
                 }
+            }
+            DebugEvent::Connected { id, stream } if self.debug.others.iter().any(|s| s.id == id) => {
+                self.debug_in_background(id, move |app| app.on_debug(DebugEvent::Connected { id, stream }));
             }
             DebugEvent::Connected { id, stream } => {
                 let Some(s) = self.debug.session.as_mut().filter(|s| s.id == id) else { return };
@@ -782,8 +865,30 @@ impl App {
             }
             DebugEvent::Closed { id } => {
                 if self.debug.session.as_ref().is_some_and(|s| s.id == id) {
+                    let name = self.debug.session.as_ref().map(|s| s.name.clone()).unwrap_or_default();
                     self.debug_end();
-                    self.toast("debugging ended");
+                    self.toast(format!("debugging ended: {name}"));
+                } else if let Some(i) = self.debug.others.iter().position(|s| s.id == id) {
+                    let s = self.debug.others.remove(i);
+                    self.toast(format!("debugging ended: {}", s.name));
+                }
+            }
+            DebugEvent::Msg { id, msg } if self.debug.others.iter().any(|s| s.id == id) => {
+                let event = msg.get("event").and_then(|e| e.as_str()).unwrap_or("");
+                match event {
+                    // Stopped at a breakpoint: show it.
+                    "stopped" => {
+                        self.debug_focus(id);
+                        self.on_debug(DebugEvent::Msg { id, msg });
+                    }
+                    "terminated" | "exited" => {
+                        if let Some(i) = self.debug.others.iter().position(|s| s.id == id) {
+                            let mut s = self.debug.others.remove(i);
+                            s.request("disconnect", json!({"terminateDebuggee": false}), Req::Ignore);
+                            self.toast(format!("debugging ended: {}", s.name));
+                        }
+                    }
+                    _ => self.debug_in_background(id, move |app| app.on_debug(DebugEvent::Msg { id, msg })),
                 }
             }
             DebugEvent::Msg { id, msg } => {
@@ -819,7 +924,8 @@ impl App {
                 self.debug.load();
                 let files: Vec<PathBuf> = self.debug.bps.keys().cloned().collect();
                 for f in files {
-                    self.debug_send_breakpoints(&f);
+                    let args = self.debug_bp_args(&f);
+                    self.debug.request("setBreakpoints", args, Req::Ignore);
                 }
                 self.debug.request("setExceptionBreakpoints", json!({"filters": ["uncaught"]}), Req::Ignore);
                 self.debug.request("configurationDone", json!({}), Req::ConfigDone);
@@ -845,7 +951,9 @@ impl App {
                 if let Some(s) = &mut self.debug.session {
                     s.state = State::Running;
                 }
-                self.debug.clear_pause();
+                if !self.debug.background {
+                    self.debug.clear_pause();
+                }
             }
             "thread" => {
                 if let Some(s) = &mut self.debug.session {
@@ -869,6 +977,9 @@ impl App {
         let ok = msg.get("success").and_then(|s| s.as_bool()).unwrap_or(false);
         let body = msg.get("body").cloned().unwrap_or(Value::Null);
         let Some(what) = self.debug.session.as_mut().and_then(|s| s.pending.remove(&seq)) else { return };
+        if self.debug.background && matches!(what, Req::Stack | Req::Scopes | Req::Vars(_) | Req::Watch(_)) {
+            return;
+        }
         match what {
             Req::Initialize => {
                 let mut args = json!({
@@ -1065,8 +1176,12 @@ impl App {
             DebugHit::StepOver => self.debug_control("next"),
             DebugHit::StepInto => self.debug_control("stepIn"),
             DebugHit::StepOut => self.debug_control("stepOut"),
-            DebugHit::Stop => self.run_stop(),
+            DebugHit::Stop => match self.debug.session.as_ref().map(|s| s.config.clone()) {
+                Some(config) => self.run_stop_config(&config),
+                None => self.run_stop(),
+            },
             DebugHit::Start => self.debug_start(),
+            DebugHit::Session(id) => self.debug_focus(id),
             DebugHit::Frame(i) => self.debug_select_frame(i),
             DebugHit::MoreFrames => self.debug.all_frames = true,
             DebugHit::Var(path) => {
@@ -1207,8 +1322,35 @@ impl App {
         };
         r.text(x0, sy, &msg, mc, false, inner);
 
+        // ---- the other sessions (another project's server): a click shows one
+        let mut top = sy + ch * 1.4;
+        if !self.debug.others.is_empty() {
+            let others: Vec<(u64, String, State)> = self.debug.others.iter().map(|s| (s.id, s.name.clone(), s.state)).collect();
+            let mut x = x0 + r.text(x0, top, "also:", muted, false, inner) as f32 * cw + cw;
+            for (id, name, st) in others {
+                let dot = match st {
+                    State::Paused => accent,
+                    State::Running => green,
+                    State::Waiting => yellow,
+                };
+                let room = ((sb.x + sb.w - cw - x) / cw).floor().max(0.0) as usize;
+                if room < 4 {
+                    break;
+                }
+                let w = (name.chars().count().min(room - 2) + 2) as f32 * cw;
+                let rect = Rect { x: x - cw * 0.3, y: top, w: w + cw * 0.6, h: ch };
+                if rect.contains(mx, my) {
+                    r.rrect(rect.x, rect.y, rect.w, rect.h, (4.0 * l.scale).round(), mix(sb_bg, sb_active, 0.8));
+                }
+                r.text(x, top, "●", dot, false, 1);
+                r.text(x + 2.0 * cw, top, &name, sb_fg, false, room - 2);
+                hits.push((rect, Hit::Debug(DebugHit::Session(id))));
+                x += w + cw * 1.5;
+            }
+            top += ch * 1.3;
+        }
+
         // ---- list
-        let top = sy + ch * 1.4;
         let field_y = sb.h - ch * 1.6;
         let bottom = field_y - ch * 0.3;
         self.files_rect = Rect { x: sb.x, y: top, w: sb.w, h: (bottom - top).max(0.0) };

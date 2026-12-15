@@ -1583,9 +1583,7 @@ impl App {
         cfg.command = pytest_verbose(&cfg.command, Some(&cfg.cwd));
         let env = if cfg.python { self.config_env(&cfg) } else { None };
         let line = command_line(&cfg, env.as_ref());
-        if self.debug_active() && self.run_tab_of(&cfg.id).is_some() {
-            self.debug_disconnect(true);
-        }
+        self.debug_stop_config(&cfg.id);
         self.run_line(&cfg, line.clone(), "Test");
         self.tests_attach(cfg, line);
     }
@@ -1662,8 +1660,9 @@ impl App {
                 cfg.name = label;
             }
         }
-        if self.debug_active() && self.tests.tab.is_some_and(|t| self.is_run_tab(t)) {
-            self.debug_disconnect(true);
+        // What is debugged in the tab the tests take over ends with it.
+        if let Some(config) = self.tests.tab.and_then(|t| self.run_config_of_tab(t)) {
+            self.debug_stop_config(&config);
         }
         self.tests_launch(cfg);
     }
