@@ -1078,7 +1078,10 @@ impl Tunnel {
 /// Ends every tunnel still open (when wicterm quits): a SIGTERM to each (its
 /// group, when it has one), up to 3 s to clean up, then a SIGKILL.
 pub fn close_tunnels() {
-    let open = std::mem::take(&mut *OPEN_TUNNELS.lock().unwrap());
+    close(std::mem::take(&mut *OPEN_TUNNELS.lock().unwrap()));
+}
+
+fn close(open: Vec<(u32, bool)>) {
     if open.is_empty() {
         return;
     }
@@ -1937,9 +1940,21 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         let pid = t.child.id();
         assert!(OPEN_TUNNELS.lock().unwrap().iter().any(|&(p, _)| p == pid));
-        // Its worker thread never drops it: the process ends first.
+        // Its worker thread never drops it: the process ends first. (Only
+        // this one is closed: other tests' tunnels are open at the same time.)
         std::mem::forget(t);
-        close_tunnels();
+        let mine: Vec<(u32, bool)> = {
+            let mut open = OPEN_TUNNELS.lock().unwrap();
+            let mine = open.iter().copied().filter(|&(p, _)| p == pid).collect();
+            open.retain(|&(p, _)| p != pid);
+            mine
+        };
+        close(mine);
+        // SIGKILL is not instant: the group goes in a moment.
+        let until = Instant::now() + Duration::from_secs(1);
+        while unsafe { libc::kill(-(pid as i32), 0) } == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(unsafe { libc::kill(-(pid as i32), 0) } != 0, "the group is gone");
         assert!(!OPEN_TUNNELS.lock().unwrap().iter().any(|&(p, _)| p == pid));
     }
