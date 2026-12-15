@@ -132,6 +132,10 @@ pub enum DockHit {
     Fold(String),
     /// A button: do this to that row.
     Act(Act, String),
+    /// The bar of the marked rows: do this to all of them (that can).
+    Bulk(Act),
+    /// Unmark them all.
+    Unmark,
     /// The command bar.
     Cmd,
     DetailClose,
@@ -543,6 +547,10 @@ pub struct DockerView {
     root: Option<PathBuf>,
     /// Selected row (its key).
     sel: Option<String>,
+    /// Rows marked to act on together (⌘-click, ⇧-click, ⌘A), by key; and
+    /// where a ⇧-click range starts.
+    marked: Vec<String>,
+    anchor: Option<String>,
     folded: HashSet<String>,
     running_only: bool,
     pub filter: TextField,
@@ -756,6 +764,55 @@ impl DockerView {
         v
     }
 
+    /// What can be done to the marked rows: each action at least one of them takes.
+    fn bulk_actions(&self) -> Vec<Act> {
+        BULK.into_iter().filter(|a| self.marked.iter().filter_map(|k| self.row_of(k)).any(|r| self.actions(r).contains(a))).collect()
+    }
+
+    /// The rows marked that take `act`.
+    fn marked_for(&self, act: Act) -> Vec<String> {
+        self.marked.iter().filter(|k| self.row_of(k).is_some_and(|r| self.actions(r).contains(&act))).cloned().collect()
+    }
+
+    /// ⌘-click: mark `key` or unmark it (the selected row joins the first time).
+    fn toggle_mark(&mut self, key: &str) {
+        if self.marked.is_empty() {
+            if let Some(s) = self.sel.clone().filter(|s| s != key) {
+                self.marked.push(s);
+            }
+        }
+        match self.marked.iter().position(|k| k == key) {
+            Some(i) => {
+                self.marked.remove(i);
+            }
+            None => self.marked.push(key.to_string()),
+        }
+        self.anchor = Some(key.to_string());
+    }
+
+    /// ⇧-click: mark the rows from the anchor (or the selected one) to `key`.
+    fn mark_range(&mut self, key: &str) {
+        let keys: Vec<String> = self.visible().into_iter().filter(|r| *r != Row::Standalone).map(|r| self.key(r)).collect();
+        let from = self.anchor.clone().or_else(|| self.sel.clone()).and_then(|a| keys.iter().position(|k| *k == a));
+        let Some(to) = keys.iter().position(|k| k == key) else { return };
+        let from = from.unwrap_or(to);
+        let (a, b) = if from <= to { (from, to) } else { (to, from) };
+        self.marked = keys[a..=b].to_vec();
+        if self.anchor.is_none() {
+            self.anchor = Some(keys[from].clone());
+        }
+    }
+
+    /// ⌘A: mark every row shown.
+    fn mark_all(&mut self) {
+        self.marked = self.visible().into_iter().filter(|r| *r != Row::Standalone).map(|r| self.key(r)).collect();
+    }
+
+    fn unmark(&mut self) {
+        self.marked.clear();
+        self.anchor = None;
+    }
+
     fn select(&mut self, key: Option<String>) {
         if self.sel != key {
             self.detail = None;
@@ -789,6 +846,9 @@ impl DockerView {
         }
     }
 }
+
+/// What the marked rows can have done to them together, in the bar's order.
+const BULK: [Act; 9] = [Act::Start, Act::Stop, Act::Restart, Act::Pause, Act::Unpause, Act::Kill, Act::Up, Act::Down, Act::Remove];
 
 /// The first published host port: "0.0.0.0:8080->80/tcp" → 8080.
 fn first_port(ports: &str) -> Option<u16> {
@@ -941,6 +1001,8 @@ impl App {
                 if self.dock.sel.is_some() && self.dock.detail.is_none() {
                     self.docker_detail();
                 }
+                let marked: Vec<String> = self.dock.marked.iter().filter(|k| self.dock.row_of(k).is_some()).cloned().collect();
+                self.dock.marked = marked;
             }
             DockerEvent::Stats(st) => self.dock.stats = st,
             DockerEvent::Done { key, what, ok, out } => {
@@ -1069,6 +1131,78 @@ impl App {
 
     /// Do `act` to the row `key`.
     pub(super) fn docker_act(&mut self, act: Act, key: &str) {
+        self.docker_act_ask(act, key, true);
+    }
+
+    /// Do `act` to the marked rows that take it: one question for all.
+    fn docker_act_many(&mut self, act: Act) {
+        let keys = self.dock.marked_for(act);
+        if keys.is_empty() {
+            return;
+        }
+        if keys.len() == 1 {
+            self.docker_act(act, &keys[0]);
+            return;
+        }
+        let names: Vec<String> = keys.iter().map(|k| self.docker_name(k)).collect();
+        let what = |one: &str, many: &str| if keys.len() == 1 { one.to_string() } else { format!("{} {many}", keys.len()) };
+        let kind = match keys[0].split(':').next().unwrap_or("") {
+            "c" if keys.iter().all(|k| k.starts_with("c:")) => what("container", "containers"),
+            "s" if keys.iter().all(|k| k.starts_with("s:")) => what("stack", "stacks"),
+            "i" if keys.iter().all(|k| k.starts_with("i:")) => what("image", "images"),
+            "v" if keys.iter().all(|k| k.starts_with("v:")) => what("volume", "volumes"),
+            "n" if keys.iter().all(|k| k.starts_with("n:")) => what("network", "networks"),
+            _ => what("item", "items"),
+        };
+        let mut list = names.iter().take(8).map(|n| format!("• {}", fit(n, 48))).collect::<Vec<_>>().join("\n");
+        if names.len() > 8 {
+            list.push_str(&format!("\n… and {} more", names.len() - 8));
+        }
+        let ask = match act {
+            Act::Remove | Act::ForceRemove => Some((
+                format!("Remove {kind}?"),
+                match keys[0].split(':').next().unwrap_or("") {
+                    "c" => "Running ones are stopped first. Their writable layers are lost; volumes are kept.",
+                    "i" => "Docker refuses the ones containers use.",
+                    "v" => "Their data is deleted for good.",
+                    "n" => "Docker refuses the ones containers are connected to.",
+                    _ => "This can't be undone.",
+                },
+            )),
+            Act::Down => Some((format!("Take {kind} down?"), "Their containers and networks are removed. Volumes and images are kept.")),
+            Act::Kill => Some((format!("Kill {kind}?"), "They get SIGKILL: no clean shutdown.")),
+            _ => None,
+        };
+        if let Some((title, desc)) = ask {
+            let verb = match act {
+                Act::Down => "Down",
+                Act::Kill => "Kill",
+                _ => "Remove",
+            };
+            if !self.confirm(&title, &format!("{desc}\n\n{list}"), verb) {
+                return;
+            }
+        }
+        for k in &keys {
+            self.docker_act_ask(act, k, false);
+        }
+    }
+
+    /// The name a row shows (for questions).
+    fn docker_name(&self, key: &str) -> String {
+        let (Some(row), Some(s)) = (self.dock.row_of(key), self.dock.snap.as_ref()) else { return key.to_string() };
+        match row {
+            Row::Container(i, _) => s.containers[i].name.clone(),
+            Row::Stack(i) => s.stacks[i].name.clone(),
+            Row::Image(i) => s.images[i].name(),
+            Row::Volume(i) => s.volumes[i].name.clone(),
+            Row::Network(i) => s.networks[i].name.clone(),
+            Row::Standalone => String::new(),
+        }
+    }
+
+    /// Do `act` to the row `key`; `ask`: confirm what can't be undone.
+    fn docker_act_ask(&mut self, act: Act, key: &str, ask: bool) {
         let Some(row) = self.dock.row_of(key) else { return };
         let Some(snap) = self.dock.snap.clone() else { return };
         match row {
@@ -1086,7 +1220,7 @@ impl App {
                     Act::Remove | Act::ForceRemove => {
                         let running = c.state == "running" || c.state == "paused" || c.state == "restarting";
                         let desc = if running { "It is running: it will be stopped first." } else { "Its writable layer is lost; volumes are kept." };
-                        if self.confirm(&format!("Remove container “{name}”?"), desc, "Remove") {
+                        if !ask || self.confirm(&format!("Remove container “{name}”?"), desc, "Remove") {
                             self.docker_bg(key, "removing…", format!("removed {name}"), format!("docker rm -f {}", q(&id)), None);
                         }
                     }
@@ -1120,7 +1254,7 @@ impl App {
                     Act::Stop => self.docker_bg(key, "stopping…", format!("stopped {name}"), format!("{pre} stop"), dir),
                     Act::Restart => self.docker_bg(key, "restarting…", format!("restarted {name}"), format!("{pre} restart"), dir),
                     Act::Down => {
-                        if self.confirm(
+                        if !ask || self.confirm(
                             &format!("Take stack “{name}” down?"),
                             "Its containers and networks are removed. Volumes and images are kept.",
                             "Down",
@@ -1158,7 +1292,7 @@ impl App {
                             (false, 0) => "No container uses it.".to_string(),
                             (false, n) => format!("{n} container(s) use it: docker will refuse unless they are removed (use Force Remove)."),
                         };
-                        if self.confirm(&format!("Remove image “{}”?", im.name()), &desc, "Remove") {
+                        if !ask || self.confirm(&format!("Remove image “{}”?", im.name()), &desc, "Remove") {
                             let f = if force { "-f " } else { "" };
                             self.docker_bg(key, "removing…", format!("removed {}", im.name()), format!("docker rmi {f}{}", q(&r)), None);
                         }
@@ -1178,7 +1312,7 @@ impl App {
                         format!("docker run --rm -it -v {}:/volume -w /volume alpine sh", q(&name)),
                     ),
                     Act::Remove | Act::ForceRemove => {
-                        if self.confirm(&format!("Remove volume “{}”?", fit(&name, 40)), "Its data is deleted for good.", "Remove") {
+                        if !ask || self.confirm(&format!("Remove volume “{}”?", fit(&name, 40)), "Its data is deleted for good.", "Remove") {
                             self.docker_bg(key, "removing…", format!("removed volume {}", fit(&name, 24)), format!("docker volume rm {}", q(&name)), None);
                         }
                     }
@@ -1190,7 +1324,7 @@ impl App {
                 let n = snap.networks[i].clone();
                 match act {
                     Act::Remove | Act::ForceRemove => {
-                        if self.confirm(&format!("Remove network “{}”?", n.name), "Containers still connected to it make docker refuse.", "Remove") {
+                        if !ask || self.confirm(&format!("Remove network “{}”?", n.name), "Containers still connected to it make docker refuse.", "Remove") {
                             self.docker_bg(key, "removing…", format!("removed network {}", n.name), format!("docker network rm {}", q(&n.id)), None);
                         }
                     }
@@ -1252,6 +1386,7 @@ impl App {
                     self.dock.sec = s;
                     self.dock.scroll = 0;
                     self.dock.select(None);
+                    self.dock.unmark();
                 }
             }
             DockHit::Filter => self.dock.filter_focus = true,
@@ -1280,7 +1415,11 @@ impl App {
                 }
             }
             DockHit::Close => self.toggle_docker(),
+            DockHit::Row(k) if self.mods.super_key() => self.dock.toggle_mark(&k),
+            DockHit::Row(k) if self.mods.shift_key() => self.dock.mark_range(&k),
             DockHit::Row(k) => {
+                self.dock.unmark();
+                self.dock.anchor = Some(k.clone());
                 if double {
                     match self.dock.row_of(&k) {
                         Some(Row::Stack(_)) => self.docker_fold(&k),
@@ -1303,6 +1442,11 @@ impl App {
                 self.docker_act(a, &k);
                 return;
             }
+            DockHit::Bulk(a) => {
+                self.docker_act_many(a);
+                return;
+            }
+            DockHit::Unmark => self.dock.unmark(),
             DockHit::DetailClose => self.dock.select(None),
             DockHit::CopyDetail => {
                 if let Some((_, lines)) = &self.dock.detail {
@@ -1325,6 +1469,23 @@ impl App {
     /// Right-click on a row: its actions.
     pub(super) fn docker_menu(&mut self, key: String, x: f32, y: f32) {
         let Some(row) = self.dock.row_of(&key) else { return };
+        if self.dock.marked.len() > 1 && self.dock.marked.contains(&key) {
+            let acts = self.dock.bulk_actions();
+            if acts.is_empty() {
+                return;
+            }
+            // An empty key: the marked rows.
+            self.dock.menu = acts.iter().map(|a| (*a, String::new())).collect();
+            let items = acts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (format!("{} ({})", a.label(), self.dock.marked_for(*a).len()), MenuAction::Docker(i as u8)))
+                .collect();
+            self.menu = Some(ContextMenu::new(x, y, items));
+            self.redraw();
+            return;
+        }
+        self.dock.unmark();
         if self.dock.sel.as_deref() != Some(key.as_str()) {
             self.dock.select(Some(key.clone()));
             self.docker_detail();
@@ -1340,8 +1501,10 @@ impl App {
     }
 
     pub(super) fn docker_menu_pick(&mut self, i: u8) {
-        if let Some((a, k)) = self.dock.menu.get(i as usize).cloned() {
-            self.docker_act(a, &k);
+        match self.dock.menu.get(i as usize).cloned() {
+            Some((a, k)) if k.is_empty() => self.docker_act_many(a),
+            Some((a, k)) => self.docker_act(a, &k),
+            None => {}
         }
     }
 
@@ -1388,8 +1551,11 @@ impl App {
                     self.docker_act(act, &k);
                 }
                 Key::Character(c) if c.as_str() == "r" => self.docker_refresh(),
+                Key::Character(c) if c.as_str() == "a" && !self.dock.filter_focus && !self.dock.cmd_focus => self.dock.mark_all(),
                 Key::Named(NamedKey::Backspace) if !self.dock.filter_focus && !self.dock.cmd_focus => {
-                    if let Some(k) = self.dock.sel.clone() {
+                    if !self.dock.marked.is_empty() {
+                        self.docker_act_many(Act::Remove);
+                    } else if let Some(k) = self.dock.sel.clone() {
                         self.docker_act(Act::Remove, &k);
                     }
                 }
@@ -1432,7 +1598,9 @@ impl App {
         let mut todo: Option<(Act, String)> = None;
         match &ev.logical_key {
             Key::Named(NamedKey::Escape) => {
-                if v.sel.is_some() {
+                if !v.marked.is_empty() {
+                    v.unmark();
+                } else if v.sel.is_some() {
                     v.select(None);
                 } else {
                     self.toggle_docker();
@@ -1502,6 +1670,25 @@ impl App {
                 _ => {}
             },
             _ => {}
+        }
+        // Rows marked: the key acts on them all (start or stop, pause or resume:
+        // whichever some of them take).
+        if !self.dock.marked.is_empty() {
+            if let Some((a, _)) = &todo {
+                let a = *a;
+                let bulk = self.dock.bulk_actions();
+                let pick = match a {
+                    Act::Stop | Act::Start | Act::Up => [Act::Stop, Act::Start].into_iter().find(|x| bulk.contains(x)),
+                    Act::Pause | Act::Unpause => [Act::Pause, Act::Unpause].into_iter().find(|x| bulk.contains(x)),
+                    a if bulk.contains(&a) => Some(a),
+                    _ => None,
+                };
+                if let Some(a) = pick {
+                    self.docker_act_many(a);
+                    self.redraw();
+                    return true;
+                }
+            }
         }
         if let Some((a, k)) = todo {
             let row = self.dock.row_of(&k);
@@ -1621,11 +1808,31 @@ impl App {
         r.rect(area.x, y, area.w, line, border);
         y += line;
 
-        // ---- command bar at the bottom
+        // ---- command bar at the bottom; with rows marked, what to do to them
         let cy = area.y + area.h - bh - (ch * 0.5).round();
-        let crect = Rect { x: x0, y: cy, w, h: bh };
-        self.draw_docker_field(r, crect, "$", &v.cmd, v.cmd_focus, "Run a docker command  (:)   docker run -d -p 8080:80 nginx · network create dev · system df", line);
-        hits.push((crect, Hit::Docker(DockHit::Cmd)));
+        if v.marked.is_empty() {
+            let crect = Rect { x: x0, y: cy, w, h: bh };
+            self.draw_docker_field(r, crect, "$", &v.cmd, v.cmd_focus, "Run a docker command  (:)   docker run -d -p 8080:80 nginx · network create dev · system df", line);
+            hits.push((crect, Hit::Docker(DockHit::Cmd)));
+        } else {
+            let n = v.marked.len();
+            let text = format!("{n} selected");
+            let tw = r.label(x0, ty(cy), &text, th.fg, true, 20);
+            let mut bx = x0 + tw + cw * 1.5;
+            for a in v.bulk_actions() {
+                let k = v.marked_for(a).len();
+                let label = if k == n { a.label().to_string() } else { format!("{} ({k})", a.label()) };
+                let color = if matches!(a, Act::Remove | Act::Kill | Act::Down) { red } else { th.accent };
+                if bx + width(r, &label) > x0 + w - cw * 16.0 {
+                    break;
+                }
+                let rect = button(r, &mut hits, bx, cy, &label, false, DockHit::Bulk(a), color);
+                bx = rect.x + rect.w + cw * 0.4;
+            }
+            let un = "Unmark  esc";
+            let ux = x0 + w - width(r, un);
+            button(r, &mut hits, ux, cy, un, false, DockHit::Unmark, th.accent);
+        }
         let body_bottom = cy - (ch * 0.5).round();
         r.rect(area.x, body_bottom, area.w, line, border);
 
@@ -1769,8 +1976,12 @@ impl App {
             let key = v.key(*row);
             let rect = Rect { x: t.x, y, w: t.w, h: rh };
             let selected = v.sel.as_deref() == Some(key.as_str());
+            let marked = v.marked.contains(&key);
             let hover = rect.contains(mx, my);
-            if selected {
+            if marked {
+                r.rect(rect.x, rect.y, rect.w, rect.h, with_alpha(th.accent, if selected { 0.28 } else { 0.2 }));
+                r.rect(rect.x, rect.y, (3.0 * (ch / 16.0)).round().max(2.0), rect.h, th.accent);
+            } else if selected {
                 r.rect(rect.x, rect.y, rect.w, rect.h, with_alpha(th.accent, 0.18));
             } else if hover && *row != Row::Standalone {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(th.bg, th.fg, 0.05));
@@ -2221,6 +2432,35 @@ mod tests {
         std::fs::write(&f, "name: shop\nservices: {}\n").unwrap();
         assert_eq!(project_name(&f), "shop");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn marking_rows_and_what_they_take() {
+        let c = |id: &str, state: &str| Container { id: id.into(), name: format!("n{id}"), state: state.into(), ..Default::default() };
+        let mut v = DockerView {
+            snap: Some(Snapshot { containers: vec![c("a", "running"), c("b", "exited"), c("c", "running"), c("d", "paused")], ..Default::default() }),
+            ..Default::default()
+        };
+        // ⌘-click with a row selected: both are marked; again: unmarked.
+        v.sel = Some("c:a".into());
+        v.toggle_mark("c:c");
+        assert_eq!(v.marked, ["c:a", "c:c"]);
+        v.toggle_mark("c:c");
+        assert_eq!(v.marked, ["c:a"]);
+        // ⇧-click: the range from the last ⌘-clicked row, either way.
+        v.unmark();
+        v.toggle_mark("c:b");
+        v.mark_range("c:d");
+        assert_eq!(v.marked, ["c:b", "c:c", "c:d"]);
+        v.mark_range("c:a");
+        assert_eq!(v.marked, ["c:a", "c:b"]);
+        v.mark_all();
+        assert_eq!(v.marked.len(), 4);
+        // Each action, on the rows that take it.
+        assert_eq!(v.marked_for(Act::Stop), ["c:a", "c:c", "c:d"]);
+        assert_eq!(v.marked_for(Act::Start), ["c:b"]);
+        assert_eq!(v.marked_for(Act::Remove).len(), 4);
+        assert_eq!(v.bulk_actions(), [Act::Start, Act::Stop, Act::Restart, Act::Pause, Act::Unpause, Act::Kill, Act::Remove]);
     }
 
     #[test]

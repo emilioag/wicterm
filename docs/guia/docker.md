@@ -63,6 +63,20 @@ acciones están en el menú del botón derecho y en el panel de detalle.
   (con `NAME` seleccionado), `docker pull`, `docker volume create` o
   `docker network create`.
 
+## Varias a la vez
+
+++cmd++-clic marca o desmarca una fila (la seleccionada se marca con ella la
+primera vez), ++shift++-clic marca el rango desde la última marcada y
+++cmd+a++ marca todo lo que se ve. Con filas marcadas, la barra de comandos
+deja sitio a lo que se les puede hacer: **Start**, **Stop**, **Restart**,
+**Pause** / **Resume**, **Kill**, **Up**, **Down…** y **Remove…**. Cada acción
+se aplica a las marcadas que la admiten; si no son todas, el botón dice a
+cuántas (*■ Stop (3)*). Lo mismo con el botón derecho sobre una fila marcada,
+y con las teclas ++s++ (parar o arrancar), ++shift+r++, ++p++, ++d++ y ++backspace++.
+
+Remove, Down y Kill preguntan una sola vez, con la lista de lo que afecta.
+++esc++ o **Unmark** desmarcan; un clic normal en una fila también.
+
 ## Panel de detalle
 
 Un clic en una fila abre a la derecha (o en toda el área si es estrecha) sus
