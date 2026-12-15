@@ -38,6 +38,7 @@ mod textfield;
 mod outline;
 mod gotodef;
 mod usages;
+mod make;
 mod configcomplete;
 mod run;
 mod rundeps;
@@ -251,6 +252,7 @@ enum Hit {
     Symbol(usize),
     /// Something in the usages panel.
     Usage(usages::UsageHit),
+    Make(make::MakeHit),
     Settings,
     /// Fold/unfold a session group in the tab list.
     SessionToggle(proto::SessionId),
@@ -653,6 +655,7 @@ struct App {
     pr: prreview::PrReview,
     outline: outline::Outline,
     usages: usages::Usages,
+    make: make::Make,
     /// Usages listed in the other sessions (each session keeps its own).
     usages_stash: HashMap<proto::SessionId, usages::Usages>,
     run: run::Run,
@@ -813,6 +816,7 @@ impl App {
             pr: prreview::PrReview::default(),
             outline: outline::Outline::default(),
             usages: usages::Usages::default(),
+            make: make::Make::default(),
             usages_stash: HashMap::new(),
             run: run::Run::default(),
             deps: rundeps::Deps::default(),
@@ -1330,6 +1334,7 @@ impl App {
             "toggle_outline" => self.toggle_panel(SidebarPanel::Outline),
             "toggle_usages" => self.toggle_panel(SidebarPanel::Usages),
             "toggle_debug" => self.toggle_panel(SidebarPanel::Debug),
+            "toggle_make" => self.toggle_panel(SidebarPanel::Make),
             "prev_command" | "next_command" => {
                 if let Some(t) = self.active_tab() {
                     let dir = if name == "prev_command" { -1 } else { 1 };
@@ -2060,6 +2065,7 @@ impl App {
             }
             Hit::Symbol(i) => self.outline_jump(i),
             Hit::Usage(h) => self.usages_click(h),
+            Hit::Make(h) => self.make_click(h),
             Hit::Debug(h) => self.debug_click(h),
             Hit::Dir(p) => {
                 // First click toggles; a double click undoes that toggle and cds into it.
@@ -3177,6 +3183,7 @@ impl App {
                 SidebarPanel::Outline => (ic.panel_outline(), "Outline"),
                 SidebarPanel::Usages => (ic.panel_usages(), "Usages"),
                 SidebarPanel::Debug => (ic.panel_debug(), "Debug"),
+                SidebarPanel::Make => (ic.panel_make(), "Make"),
                 SidebarPanel::History => (ic.panel_history(), "History"),
                 SidebarPanel::Git => (ic.panel_git(), "Git"),
                 SidebarPanel::Review => (ic.panel_review(), "Review"),
@@ -3609,6 +3616,7 @@ impl App {
             SidebarPanel::Outline => self.draw_outline_panel(r, l, sb, y),
             SidebarPanel::Usages => self.draw_usages_panel(r, l, sb, y),
             SidebarPanel::Debug => self.draw_debug_panel(r, l, sb, y),
+            SidebarPanel::Make => self.draw_make_panel(r, l, sb, y),
         }
     }
 
@@ -3917,6 +3925,7 @@ impl App {
                     SidebarPanel::Outline => ic.panel_outline(),
                     SidebarPanel::Usages => ic.panel_usages(),
                     SidebarPanel::Debug => ic.panel_debug(),
+                    SidebarPanel::Make => ic.panel_make(),
                     SidebarPanel::History => ic.panel_history(),
                     SidebarPanel::Git => ic.panel_git(),
                     SidebarPanel::Review => ic.panel_review(),
@@ -4582,6 +4591,9 @@ impl ApplicationHandler<UserEvent> for App {
             next = next.min(t);
         }
         if let Some(t) = self.tests_timer() {
+            next = next.min(t);
+        }
+        if let Some(t) = self.make_timer() {
             next = next.min(t);
         }
         el.set_control_flow(ControlFlow::WaitUntil(next));
@@ -5327,6 +5339,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.usages.scroll = s.max(0) as usize;
                     } else if self.panel == SidebarPanel::Debug {
                         self.debug_scroll(n);
+                    } else if self.panel == SidebarPanel::Make {
+                        self.make.scroll.wheel(x, y, n);
                     } else if self.panel == SidebarPanel::Review {
                         let s = self.pr.list_scroll as i32 - n;
                         self.pr.list_scroll = s.max(0) as usize;

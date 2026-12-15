@@ -99,6 +99,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Debug: Toggle Breakpoint", "toggle_breakpoint"),
     ("Debug: Remove All Breakpoints", "clear_breakpoints"),
     ("View: Show Debug", "toggle_debug"),
+    ("View: Show Make Targets", "toggle_make"),
     ("Terminal: New Tab", "new_tab"),
     ("Terminal: Close Tab", "close_tab"),
     ("Terminal: Split Right", "split_right"),

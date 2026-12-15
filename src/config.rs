@@ -250,14 +250,17 @@ pub enum SidebarPanel {
     Usages,
     /// The Python debugger: frames, variables and watches.
     Debug,
+    /// The project's Makefile targets, run with a click.
+    Make,
 }
 
 impl SidebarPanel {
-    pub const DEFAULT_ORDER: [SidebarPanel; 7] = [
+    pub const DEFAULT_ORDER: [SidebarPanel; 8] = [
         SidebarPanel::Files,
         SidebarPanel::Outline,
         SidebarPanel::Usages,
         SidebarPanel::Debug,
+        SidebarPanel::Make,
         SidebarPanel::History,
         SidebarPanel::Git,
         SidebarPanel::Review,
@@ -273,7 +276,7 @@ pub struct SidebarConfig {
     pub width: u16,
     /// Show the bottom panel (file tree or command history) below the tab list.
     pub show_files: bool,
-    /// Which bottom panel to show: "files", "outline", "history" (cells), "git", "review", "usages" or "debug".
+    /// Which bottom panel to show: "files", "outline", "history" (cells), "git", "review", "usages", "debug" or "make".
     pub panel: SidebarPanel,
     /// The panel buttons, in this order (a panel left out has no button; its
     /// shortcut still shows it).
