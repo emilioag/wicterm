@@ -350,7 +350,8 @@ impl Dialect {
 /// Python's when an empty `>>>` shows up again after something else.
 #[derive(Default)]
 struct ReplWatch {
-    /// The shell command the prompt showed up in, and IPython's number.
+    /// The shell command IPython's prompt showed up in, and the last cell
+    /// reported (0: none yet).
     prompt: Option<(u64, u32)>,
     /// Python's REPL: the shell command, whether the cursor line was an
     /// empty `>>>` when last looked at, and the cells counted so far.
@@ -562,38 +563,57 @@ fn watch_repl<T: EventListener, F: FnMut(ReaderEvent), N: Fn() -> u64>(
     }
     let cursor = term.grid().cursor.point.line.0;
     let (line, _) = row_text(term, cursor);
-    let ended = if let Some((n, _)) = ipython_prompt(&line) {
-        let prev = repl.prompt.replace((shell_cmd, n));
-        prev.filter(|&(cmd, k)| cmd == shell_cmd && k != n).map(|(_, k)| (Dialect::IPython, k))
+    // The cells that have ended, oldest first.
+    let mut ended: Vec<(Dialect, u32)> = Vec::new();
+    if let Some((n, _)) = ipython_prompt(&line) {
+        // Every cell from the last one reported up to this prompt's: when the
+        // output comes in large pieces (a session over SSM), the prompts in
+        // between were never under the cursor when it was looked at. The
+        // first prompt seen picks up the cells still on screen above it.
+        let done = repl.prompt.filter(|p| p.0 == shell_cmd).map(|p| p.1);
+        // (The same prompt again: nothing new. A number not above the last
+        // one reported: IPython started over, as at the first prompt seen.)
+        let from = match done {
+            Some(d) if d < n => d + 1,
+            _ => n.saturating_sub(MAX_CATCH_UP).max(1),
+        };
+        ended.extend((from..n).map(|k| (Dialect::IPython, k)));
+        repl.prompt = Some((shell_cmd, n.saturating_sub(1)));
     } else {
         // Python: an empty `>>>` after anything else (the cell's output, or
         // a line typed at it) ends the cell above it.
         let empty = line == ">>>";
         let (cmd, was_empty, count) = repl.python.filter(|p| p.0 == shell_cmd).unwrap_or((shell_cmd, true, 0));
         repl.python = Some((cmd, empty, count));
-        (empty && !was_empty).then_some((Dialect::Python, count + 1))
-    };
-    let Some((dialect, n)) = ended else { return };
-    let Some(cell) = seen_cell(term, dialect, n, cursor) else { return };
-    if dialect == Dialect::Python
-        && let Some(p) = &mut repl.python
-    {
-        p.2 = n;
+        if empty && !was_empty {
+            ended.push((Dialect::Python, count + 1));
+        }
     }
-    let id = next_block();
-    place_mark_at(term, cell.first, cmd_mark(id));
-    place_mark_at(term, cell.last, end_mark(id));
-    let enter = last_enter.load(Ordering::Relaxed);
-    notify(ReaderEvent::BlockStart {
-        id,
-        command: cell.code,
-        parent: Some(shell_cmd),
-        source: Some(dialect.source().into()),
-        cell: Some(cell.n),
-        started: (enter > 0).then_some(enter),
-    });
-    notify(ReaderEvent::BlockEnd { id, exit: Some(cell.failed as i32) });
+    for (dialect, n) in ended {
+        let Some(cell) = seen_cell(term, dialect, n, cursor) else { continue };
+        if dialect == Dialect::Python
+            && let Some(p) = &mut repl.python
+        {
+            p.2 = n;
+        }
+        let id = next_block();
+        place_mark_at(term, cell.first, cmd_mark(id));
+        place_mark_at(term, cell.last, end_mark(id));
+        let enter = last_enter.load(Ordering::Relaxed);
+        notify(ReaderEvent::BlockStart {
+            id,
+            command: cell.code,
+            parent: Some(shell_cmd),
+            source: Some(dialect.source().into()),
+            cell: Some(cell.n),
+            started: (enter > 0).then_some(enter),
+        });
+        notify(ReaderEvent::BlockEnd { id, exit: Some(cell.failed as i32) });
+    }
 }
+
+/// At most this many IPython cells missed are looked for on screen at once.
+const MAX_CATCH_UP: u32 = 50;
 
 /// Pop the blocks down to and including the innermost one from `src` (None:
 /// the shell), innermost first. Nothing from `src` open: nothing is popped.
@@ -713,6 +733,48 @@ mod tests {
         assert_eq!((c.n, c.code.as_str(), c.failed), (2, "f()", true));
         let c = seen_cell(&term, Dialect::IPython, 1, cursor).unwrap();
         assert_eq!((c.code.as_str(), c.failed), ("def f():\n    return 1/0", false));
+    }
+
+    #[test]
+    fn ipython_cells_that_came_in_one_piece() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, test::TermSize};
+        let run = |pieces: &[&[u8]]| {
+            let mut term = Term::new(Config::default(), &TermSize::new(60, 20), VoidListener);
+            let mut p: Processor = Processor::new();
+            let mut repl = ReplWatch::default();
+            let open = vec![(1u64, None)];
+            let le: LastEnter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let n = std::cell::Cell::new(10u64);
+            let next = || {
+                n.set(n.get() + 1);
+                n.get()
+            };
+            let mut cells = Vec::new();
+            for piece in pieces {
+                p.advance(&mut term, piece);
+                watch_repl(&mut repl, &mut term, &open, &le, &next, &mut |e| {
+                    if let ReaderEvent::BlockStart { command, cell, .. } = e {
+                        cells.push((cell.unwrap(), command));
+                    }
+                });
+            }
+            cells
+        };
+        let banner = b"Python 3.12\r\nIPython 9 -- An enhanced Interactive Python.\r\n\r\n";
+        let cells: &[u8] = b"\x1b[0;32mIn [\x1b[0;92;1m1\x1b[0;32m]: \x1b[0m1+1\r\r\n\x1b[J\x1b[0;31mOut[1]: \x1b[0m2\r\n\r\nIn [2]: print('hola')\r\r\nhola\r\n\r\n";
+        let want = vec![(1, "1+1".to_string()), (2, "print('hola')".to_string())];
+        // Prompt, cell, output and the next prompt in one read: none was
+        // under the cursor when looked at but the last one.
+        assert_eq!(run(&[banner, cells, b"In [3]: "]), want);
+        assert_eq!(run(&[&[banner as &[u8], cells, b"In [3]: "].concat()]), want);
+        // Seen one by one: each once.
+        assert_eq!(run(&[banner, b"In [1]: ", b"1+1\r\r\nOut[1]: 2\r\n\r\nIn [2]: ", b"print('hola')\r\r\nhola\r\n\r\nIn [3]: ", b"\r\r\nIn [3]: "]), want);
+        // IPython started over in the same command: its cells count again.
+        assert_eq!(
+            run(&[banner, cells, b"In [3]: ", b"exit\r\n$ ", banner, b"In [1]: 7\r\nOut[1]: 7\r\n\r\nIn [2]: "]),
+            [want.clone(), vec![(1, "7".to_string())]].concat()
+        );
     }
 
     #[test]
