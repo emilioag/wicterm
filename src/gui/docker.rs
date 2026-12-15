@@ -1085,7 +1085,7 @@ mod tests {
         };
         w(
             "docker/local.yml",
-            "volumes:\n  local_postgres_data: {}\n\nservices:\n  django: &django\n    build:\n      context: ..\n      dockerfile: ./compose/local/django/Dockerfile\n    image: reveni/backend\n    container_name: backend_local_django\n    depends_on:\n      - postgres\n    volumes:\n      - ..:/app:z\n    env_file:\n      - ../.envs/.local/.django\n    ports:\n      - '8000:8000'\n    command: /start\n\n  postgres:\n    build:\n      context: ..\n      dockerfile: ./compose/production/postgres/Dockerfile\n    volumes:\n      - local_postgres_data:/var/lib/postgresql/data\n\n  celeryworker:\n    <<: *django\n    image: reveni_celeryworker\n    ports: []\n    command: /start-celeryworker\n",
+            "volumes:\n  local_postgres_data: {}\n\nservices:\n  django: &django\n    build:\n      context: ..\n      dockerfile: ./compose/local/django/Dockerfile\n    image: myapp/web\n    container_name: myapp_local_django\n    depends_on:\n      - postgres\n    volumes:\n      - ..:/app:z\n    env_file:\n      - ../.envs/.local/.django\n    ports:\n      - '8000:8000'\n    command: /start\n\n  postgres:\n    build:\n      context: ..\n      dockerfile: ./compose/production/postgres/Dockerfile\n    volumes:\n      - local_postgres_data:/var/lib/postgresql/data\n\n  celeryworker:\n    <<: *django\n    image: myapp_celeryworker\n    ports: []\n    command: /start-celeryworker\n",
         );
         w("compose/local/django/Dockerfile", "FROM python:3.12-slim-bookworm\nWORKDIR /app\n");
         w("compose/production/postgres/Dockerfile", "FROM postgres:16\n");
