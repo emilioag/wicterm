@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "wicterm"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
