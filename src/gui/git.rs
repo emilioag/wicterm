@@ -2,12 +2,16 @@
 //! windows: changed files with checkboxes, a commit message, Commit / Commit
 //! and Push, per-file diff and rollback, and the recent history.
 //!
+//! A third tab lists the repository's worktrees (`git worktree`): open one in
+//! a new terminal tab (the file tree and this panel follow it), add one for a
+//! new or existing branch next to the main checkout, or remove one.
+//!
 //! Git runs in background threads (`git` from PATH); results come back as
 //! `UserEvent::Git` / `UserEvent::GitDone`.
 
 use super::agent::{Review, Source, diff_lines};
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -34,18 +38,53 @@ pub struct Commit {
     pub refs: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// Branch checked out there ("" when detached).
+    pub branch: String,
+    /// Short commit hash of its HEAD.
+    pub head: String,
+    pub bare: bool,
+    pub locked: bool,
+    /// Its folder is gone (`git worktree prune` forgets it).
+    pub prunable: bool,
+}
+
 #[derive(Debug)]
 pub struct Snapshot {
     /// Folder the snapshot was taken for (the active tab's cwd).
     pub dir: PathBuf,
     pub repo: Option<PathBuf>,
+    /// `dir` relative to the repository root ("" or "sub/dir/").
+    pub prefix: String,
     pub branch: String,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
     pub changes: Vec<Change>,
     pub log: Vec<Commit>,
+    /// Every worktree of the repository, the main one first.
+    pub worktrees: Vec<Worktree>,
 }
+
+/// A file's text at HEAD, for the editor's change marks.
+#[derive(Debug)]
+pub struct Base {
+    pub path: PathBuf,
+    /// None: not in a repository, untracked, or not in HEAD.
+    pub text: Option<String>,
+    /// `Git::base_gen` when it was asked for (older answers are dropped).
+    pub generation: u64,
+}
+
+/// Change marks of one editor line (bits).
+pub const LINE_ADD: u8 = 1;
+pub const LINE_MOD: u8 = 2;
+/// Lines were deleted just above this line.
+pub const LINE_DEL_ABOVE: u8 = 4;
+/// Lines were deleted just below this line (end of the file).
+pub const LINE_DEL_BELOW: u8 = 8;
 
 #[derive(Debug)]
 pub struct Done {
@@ -53,6 +92,8 @@ pub struct Done {
     pub text: String,
     /// A commit was made: clear the message.
     pub committed: bool,
+    /// Open a terminal tab here once it worked (a new worktree).
+    pub open: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +113,13 @@ pub enum GitHit {
     Commit(bool),
     Log(usize),
     LogFile(usize, String),
+    /// Worktrees tab: open one in a new terminal tab.
+    Worktree(usize),
+    /// Remove a worktree (asks first).
+    WorktreeRemove(usize),
+    /// "New worktree…": show the branch name field.
+    WorktreeNew,
+    WorktreeField,
 }
 
 pub struct Git {
@@ -84,6 +132,12 @@ pub struct Git {
     pub behind: u32,
     pub changes: Vec<Change>,
     pub log: Vec<Commit>,
+    pub worktrees: Vec<Worktree>,
+    pub wt_scroll: usize,
+    /// Branch name typed for a new worktree (the field is shown while Some).
+    pub wt_new: Option<TextField>,
+    /// Worktree the right-click menu is about.
+    pub wt_menu: Option<usize>,
     /// Tracked changes the user unticked (everything else is ticked).
     pub unchecked: HashSet<String>,
     /// Unversioned files the user ticked (they start unticked).
@@ -101,6 +155,18 @@ pub struct Git {
     last: Option<Instant>,
     /// File the right-click menu is about.
     pub menu_target: Option<String>,
+    /// Status of changed files and of the folders that hold them, by
+    /// absolute path as the file tree spells it (sidebar marks).
+    pub file_marks: HashMap<PathBuf, char>,
+    pub dir_marks: HashMap<PathBuf, char>,
+    /// HEAD text of the files open in the editor (None: no marks), with the
+    /// `base_gen` it was read at.
+    pub bases: HashMap<PathBuf, (u64, Option<String>)>,
+    pub base_pending: HashSet<PathBuf>,
+    /// Bumped when HEAD moves: every base is asked for again.
+    pub base_gen: u64,
+    /// Line marks per file: (editor version, base_gen, marks).
+    pub line_marks: HashMap<PathBuf, (i32, u64, Vec<u8>)>,
 }
 
 impl Default for Git {
@@ -115,6 +181,10 @@ impl Default for Git {
             behind: 0,
             changes: Vec::new(),
             log: Vec::new(),
+            worktrees: Vec::new(),
+            wt_scroll: 0,
+            wt_new: None,
+            wt_menu: None,
             unchecked: HashSet::new(),
             checked_unv: HashSet::new(),
             folded: [false, false],
@@ -128,6 +198,12 @@ impl Default for Git {
             in_flight: false,
             last: None,
             menu_target: None,
+            file_marks: HashMap::new(),
+            dir_marks: HashMap::new(),
+            bases: HashMap::new(),
+            base_pending: HashSet::new(),
+            base_gen: 0,
+            line_marks: HashMap::new(),
         }
     }
 }
@@ -141,6 +217,11 @@ impl Git {
     }
     pub fn is_checked(&self, c: &Change) -> bool {
         if c.status == '?' { self.checked_unv.contains(&c.rel) } else { !self.unchecked.contains(&c.rel) }
+    }
+    /// HEAD moved (or may have): ask for every file's HEAD text again.
+    pub fn forget_bases(&mut self) {
+        self.base_gen += 1;
+        self.base_pending.clear();
     }
     fn find(&self, rel: &str) -> Option<&Change> {
         self.changes.iter().find(|c| c.rel == rel)
@@ -230,6 +311,74 @@ pub fn parse_status(out: &str, s: &mut Snapshot) {
     s.changes.sort_by(|a, b| a.rel.cmp(&b.rel));
 }
 
+/// `git worktree list --porcelain`: blocks of `key value` lines.
+pub fn parse_worktrees(out: &str) -> Vec<Worktree> {
+    let mut list = Vec::new();
+    for block in out.split("\n\n") {
+        let mut wt = Worktree { path: PathBuf::new(), branch: String::new(), head: String::new(), bare: false, locked: false, prunable: false };
+        for line in block.lines() {
+            let (key, val) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => wt.path = PathBuf::from(val),
+                "HEAD" => wt.head = val.chars().take(7).collect(),
+                "branch" => wt.branch = val.trim_start_matches("refs/heads/").to_string(),
+                "bare" => wt.bare = true,
+                "locked" => wt.locked = true,
+                "prunable" => wt.prunable = true,
+                _ => {}
+            }
+        }
+        if !wt.path.as_os_str().is_empty() {
+            list.push(wt);
+        }
+    }
+    list
+}
+
+/// Folder for a new worktree of `branch`: next to the main checkout, named
+/// after it and the branch (`~/src/app` + `feat/x` → `~/src/app-feat-x`).
+pub fn worktree_dir(main: &Path, branch: &str) -> PathBuf {
+    let name = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "worktree".into());
+    let slug: String = branch.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
+    let parent = main.parent().unwrap_or(main);
+    let mut dir = parent.join(format!("{name}-{}", slug.trim_matches('-')));
+    let mut n = 2;
+    while dir.exists() {
+        dir = parent.join(format!("{name}-{}-{n}", slug.trim_matches('-')));
+        n += 1;
+    }
+    dir
+}
+
+/// A name `git check-ref-format --branch` would take (checked roughly here,
+/// git has the last word).
+fn branch_ok(b: &str) -> bool {
+    !b.is_empty()
+        && !b.starts_with('-')
+        && !b.starts_with('/')
+        && !b.ends_with('/')
+        && !b.ends_with(".lock")
+        && !b.contains("..")
+        && !b.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+}
+
+/// Branch checked out in a working tree, read from its HEAD file. A linked
+/// worktree has a `.git` file (`gitdir: …`) instead of a folder.
+pub(super) fn head_branch(root: &Path) -> String {
+    let dot = root.join(".git");
+    let gitdir = if dot.is_file() {
+        let Ok(t) = std::fs::read_to_string(&dot) else { return String::new() };
+        match t.trim().strip_prefix("gitdir:") {
+            Some(d) => root.join(d.trim()),
+            None => return String::new(),
+        }
+    } else {
+        dot
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).unwrap_or_default();
+    head.trim().strip_prefix("ref: refs/heads/").map(str::to_string).unwrap_or_default()
+}
+
 pub(super) fn parse_log(out: &str) -> Vec<Commit> {
     out.split('\x1e')
         .filter_map(|rec| {
@@ -247,14 +396,30 @@ pub(super) fn parse_log(out: &str) -> Vec<Commit> {
 }
 
 fn snapshot(dir: PathBuf) -> Snapshot {
-    let mut s = Snapshot { dir: dir.clone(), repo: None, branch: String::new(), upstream: None, ahead: 0, behind: 0, changes: Vec::new(), log: Vec::new() };
-    let Ok(top) = run(&dir, &["rev-parse", "--show-toplevel"]) else { return s };
-    let repo = PathBuf::from(top.trim());
+    let mut s = Snapshot {
+        dir: dir.clone(),
+        repo: None,
+        prefix: String::new(),
+        branch: String::new(),
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        changes: Vec::new(),
+        log: Vec::new(),
+        worktrees: Vec::new(),
+    };
+    let Ok(top) = run(&dir, &["rev-parse", "--show-toplevel", "--show-prefix"]) else { return s };
+    let mut lines = top.lines();
+    let repo = PathBuf::from(lines.next().unwrap_or("").trim());
+    s.prefix = lines.next().unwrap_or("").trim().to_string();
     if let Ok(out) = run(&repo, &["status", "--porcelain=v1", "-z", "--branch", "-uall"]) {
         parse_status(&out, &mut s);
     }
     if let Ok(out) = run(&repo, &["log", "-n", "200", "--format=%h%x1f%H%x1f%s%x1f%an%x1f%ct%x1f%D%x1e"]) {
         s.log = parse_log(&out);
+    }
+    if let Ok(out) = run(&repo, &["worktree", "list", "--porcelain"]) {
+        s.worktrees = parse_worktrees(&out);
     }
     s.repo = Some(repo);
     s
@@ -270,6 +435,91 @@ pub(super) fn ago(t: i64) -> String {
         86400..604800 => format!("{}d", d / 86400),
         604800..31536000 => format!("{}w", d / 604800),
         _ => format!("{}y", d / 31536000),
+    }
+}
+
+/// Text of `path` at HEAD (`git show HEAD:./name` from its folder).
+fn head_text(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    let out = git_cmd(dir).args(["show", &format!("HEAD:./{name}")]).stderr(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() || out.stdout.len() > 8 << 20 || out.stdout.contains(&0) {
+        return None; // not committed, or binary / huge
+    }
+    Some(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
+}
+
+/// Per line of `new`, how it differs from `old` (LINE_* bits), VS Code style:
+/// added lines, modified lines and a mark where lines were deleted.
+pub fn line_marks(old: &str, new: &str) -> Vec<u8> {
+    use similar::{DiffTag, TextDiff};
+    let n = new.split_inclusive('\n').count().max(1) + usize::from(new.ends_with('\n'));
+    let mut marks = vec![0u8; n];
+    let d = TextDiff::configure().timeout(Duration::from_millis(150)).diff_lines(old, new);
+    for op in d.ops() {
+        let (tag, _, nr) = op.as_tag_tuple();
+        match tag {
+            DiffTag::Equal => {}
+            DiffTag::Insert => nr.for_each(|i| marks[i.min(n - 1)] |= LINE_ADD),
+            DiffTag::Replace => nr.for_each(|i| marks[i.min(n - 1)] |= LINE_MOD),
+            DiffTag::Delete => {
+                // Deleted at the very end: mark under the last line with text.
+                let last = if new.ends_with('\n') { n.saturating_sub(2) } else { n - 1 };
+                if nr.start > last {
+                    marks[last] |= LINE_DEL_BELOW;
+                } else {
+                    marks[nr.start] |= LINE_DEL_ABOVE;
+                }
+            }
+        }
+    }
+    marks
+}
+
+/// Which status wins when a folder holds several kinds of change.
+fn rank(st: char) -> u8 {
+    match st {
+        'U' => 4,
+        'M' | 'R' => 3,
+        'A' | '?' => 2,
+        _ => 1,
+    }
+}
+
+/// Sidebar marks: the absolute path of every changed file under `dir` (the
+/// file tree's root, `prefix` inside the repository), and of its folders.
+pub fn tree_marks(dir: &Path, prefix: &str, changes: &[Change]) -> (HashMap<PathBuf, char>, HashMap<PathBuf, char>) {
+    let (mut files, mut dirs) = (HashMap::new(), HashMap::<PathBuf, char>::new());
+    for c in changes {
+        let Some(rel) = c.rel.strip_prefix(prefix) else { continue };
+        let rel = rel.trim_end_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let path = dir.join(rel);
+        let mut p = path.parent();
+        while let Some(d) = p {
+            if d == dir || !d.starts_with(dir) {
+                break;
+            }
+            let e = dirs.entry(d.to_path_buf()).or_insert(c.status);
+            if rank(c.status) > rank(*e) {
+                *e = c.status;
+            }
+            p = d.parent();
+        }
+        files.insert(path, c.status);
+    }
+    (files, dirs)
+}
+
+/// Sidebar symbol and colour of a status: + added, ± modified, − deleted.
+pub(super) fn mark_symbol(st: char, th: &Theme) -> (&'static str, Rgba) {
+    match st {
+        'A' | '?' => ("+", th.ansi[2]),
+        'D' => ("−", th.ansi[1]),
+        'U' => ("!", th.ansi[1]),
+        _ => ("±", th.ansi[3]),
     }
 }
 
@@ -293,7 +543,10 @@ impl App {
 
     /// Refresh while the panel is shown (called every second and on demand).
     pub(super) fn git_tick(&mut self, force: bool) {
-        if !(self.show_files && self.sidebar_visible && self.panel == SidebarPanel::Git) {
+        // The git panel, the file tree's marks and the editor's change marks
+        // all come from the same snapshot.
+        let panel = self.show_files && self.sidebar_visible && matches!(self.panel, SidebarPanel::Git | SidebarPanel::Files);
+        if !panel && self.files.is_empty() {
             return;
         }
         let Some(dir) = self.tree.root.clone() else { return };
@@ -323,7 +576,9 @@ impl App {
         }
         if g.log.first().map(|c| &c.hash) != s.log.first().map(|c| &c.hash) {
             g.expanded = None;
+            g.forget_bases();
         }
+        (g.file_marks, g.dir_marks) = tree_marks(&s.dir, &s.prefix, &s.changes);
         g.dir = Some(s.dir);
         g.repo = s.repo;
         g.branch = s.branch;
@@ -332,15 +587,20 @@ impl App {
         g.behind = s.behind;
         g.changes = s.changes;
         g.log = s.log;
+        g.worktrees = s.worktrees;
         self.redraw();
     }
 
     pub(super) fn on_git_done(&mut self, d: Done) {
         self.git.busy = None;
+        self.git.forget_bases();
         if d.committed {
             self.git.message = TextField::new("");
             self.git.unchecked.clear();
             self.git.checked_unv.clear();
+        }
+        if let Some(dir) = d.open.filter(|_| d.ok) {
+            self.send(ClientMsg::NewTab { cwd: Some(dir) });
         }
         let first = d.text.lines().next().unwrap_or("").to_string();
         self.toast(if d.ok { first } else { format!("git: {first}") });
@@ -350,8 +610,53 @@ impl App {
         self.redraw();
     }
 
+    pub(super) fn on_git_base(&mut self, b: Base) {
+        let g = &mut self.git;
+        if b.generation == g.base_gen {
+            g.base_pending.remove(&b.path);
+        }
+        if g.bases.get(&b.path).is_none_or(|(gen_, _)| *gen_ <= b.generation) {
+            g.bases.insert(b.path, (b.generation, b.text));
+            self.redraw();
+        }
+    }
+
+    /// Change marks (LINE_* bits) of the active editor's lines `from..to`
+    /// against HEAD; empty while unknown or when the file has no HEAD text.
+    pub(super) fn git_gutter(&mut self, from: usize, to: usize) -> Vec<u8> {
+        let Some(ed) = self.files.get(self.active_file) else { return Vec::new() };
+        if ed.path.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let g = &mut self.git;
+        let path = ed.path.clone();
+        let stale = g.bases.get(&path).is_none_or(|(gen_, _)| *gen_ != g.base_gen);
+        if stale && g.base_pending.insert(path.clone()) {
+            let (proxy, generation, p) = (self.proxy.clone(), g.base_gen, path.clone());
+            std::thread::spawn(move || {
+                let text = head_text(&p);
+                let _ = proxy.send_event(UserEvent::GitBase(Base { path: p, text, generation }));
+            });
+        }
+        let Some((bgen, Some(base))) = g.bases.get(&path) else {
+            g.line_marks.remove(&path);
+            return Vec::new();
+        };
+        let fresh = g.line_marks.get(&path).is_some_and(|(v, bg, _)| *v == ed.version && bg == bgen);
+        if !fresh {
+            let marks = line_marks(base, &ed.rope.to_string());
+            g.line_marks.insert(path.clone(), (ed.version, *bgen, marks));
+        }
+        let marks = &g.line_marks[&path].2;
+        marks.get(from.min(marks.len())..to.min(marks.len())).unwrap_or(&[]).to_vec()
+    }
+
     /// Run git commands one after another in the background.
     fn git_background(&mut self, busy: &'static str, steps: Vec<Vec<String>>, done_msg: String, committed: bool) {
+        self.git_background_then(busy, steps, done_msg, committed, None);
+    }
+
+    fn git_background_then(&mut self, busy: &'static str, steps: Vec<Vec<String>>, done_msg: String, committed: bool, open: Option<PathBuf>) {
         let Some(repo) = self.git.repo.clone() else { return };
         if self.git.busy.is_some() {
             return;
@@ -359,11 +664,11 @@ impl App {
         self.git.busy = Some(busy);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let mut res = Done { ok: true, text: done_msg, committed: false };
+            let mut res = Done { ok: true, text: done_msg, committed: false, open };
             for (n, step) in steps.iter().enumerate() {
                 let args: Vec<&str> = step.iter().map(String::as_str).collect();
                 if let Err(e) = run(&repo, &args) {
-                    res = Done { ok: false, text: e, committed: committed && n > 1 };
+                    res = Done { ok: false, text: e, committed: committed && n > 1, open: None };
                     break;
                 }
                 // add + commit done: the commit exists even if the push fails.
@@ -496,8 +801,100 @@ impl App {
                 }
             }
             GitHit::LogFile(i, rel) => self.git_diff_commit(i, &rel),
+            GitHit::Worktree(i) => self.worktree_open(i),
+            GitHit::WorktreeRemove(i) => self.worktree_remove(i),
+            GitHit::WorktreeNew => {
+                if self.git.wt_new.is_none() {
+                    self.git.wt_new = Some(TextField::new(""));
+                }
+            }
+            GitHit::WorktreeField => {}
         }
         self.redraw();
+    }
+
+    // ------------------------------------------------------------ worktrees
+
+    /// Open a worktree in a new terminal tab: the file tree, this panel and
+    /// the editor's marks follow the active tab's folder.
+    pub(super) fn worktree_open(&mut self, i: usize) {
+        let Some(wt) = self.git.worktrees.get(i).cloned() else { return };
+        if wt.prunable || !wt.path.is_dir() {
+            self.toast("that worktree's folder is gone · right-click → Remove to forget it");
+            return;
+        }
+        if self.git.repo.as_deref() == Some(wt.path.as_path()) {
+            self.toast("already in this worktree");
+            return;
+        }
+        self.send(ClientMsg::NewTab { cwd: Some(wt.path.clone()) });
+        self.toast(format!("opened {}", tilde(&wt.path)));
+    }
+
+    /// Add a worktree for the branch typed in the field: checks out an
+    /// existing branch, or creates it from HEAD, next to the main checkout.
+    pub(super) fn worktree_create(&mut self) {
+        let Some(field) = &self.git.wt_new else { return };
+        let branch = field.text().trim().to_string();
+        let (Some(repo), Some(main)) = (self.git.repo.clone(), self.git.worktrees.first().map(|w| w.path.clone())) else { return };
+        if !branch_ok(&branch) {
+            self.toast(if branch.is_empty() { "type a branch name".to_string() } else { format!("“{branch}” is not a valid branch name") });
+            return;
+        }
+        if let Some(wt) = self.git.worktrees.iter().find(|w| w.branch == branch) {
+            self.toast(format!("{branch} is already checked out in {}", tilde(&wt.path)));
+            return;
+        }
+        let dir = worktree_dir(&main, &branch);
+        let exists = run(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+        let d = dir.to_string_lossy().into_owned();
+        let args: Vec<String> = if exists {
+            vec!["worktree".into(), "add".into(), d, branch.clone()]
+        } else {
+            vec!["worktree".into(), "add".into(), "-b".into(), branch.clone(), d]
+        };
+        self.git.wt_new = None;
+        let what = if exists { "" } else { "new branch " };
+        let msg = format!("worktree for {what}{branch} at {}", tilde(&dir));
+        self.git_background_then("adding worktree…", vec![args], msg, false, Some(dir));
+    }
+
+    /// Remove a worktree (not the main one, nor the one this panel shows).
+    pub(super) fn worktree_remove(&mut self, i: usize) {
+        let Some(wt) = self.git.worktrees.get(i).cloned() else { return };
+        if i == 0 {
+            self.toast("the main worktree can't be removed");
+            return;
+        }
+        if self.git.repo.as_deref() == Some(wt.path.as_path()) {
+            self.toast("open another worktree first: this one is in use here");
+            return;
+        }
+        if wt.locked {
+            self.toast(format!("{} is locked (git worktree unlock)", tilde(&wt.path)));
+            return;
+        }
+        let path = wt.path.to_string_lossy().into_owned();
+        if wt.prunable || !wt.path.is_dir() {
+            self.git_background("pruning…", vec![vec!["worktree".into(), "prune".into()]], "forgot the missing worktree".into(), false);
+            return;
+        }
+        let dirty = run(&wt.path, &["status", "--porcelain"]).map(|o| !o.trim().is_empty()).unwrap_or(false);
+        let name = if wt.branch.is_empty() { format!("detached {}", wt.head) } else { wt.branch.clone() };
+        let desc = if dirty {
+            format!("{path} has uncommitted changes; they will be lost. The branch {name} is kept.")
+        } else {
+            format!("Deletes the folder {path}. The branch {name} is kept.")
+        };
+        if !self.confirm(&format!("Remove worktree “{name}”?"), &desc, "Remove") {
+            return;
+        }
+        let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
+        if dirty {
+            args.push("--force".into());
+        }
+        args.push(path);
+        self.git_background("removing worktree…", vec![args], format!("removed worktree {name}"), false);
     }
 
     /// Diff of a changed file against HEAD, over the editor.
@@ -632,6 +1029,16 @@ impl App {
 
     /// Keys while the commit message has focus (editing keys already went to the field).
     pub(super) fn git_key(&mut self, ev: &winit::event::KeyEvent) -> bool {
+        if self.git.wt_new.is_some() {
+            match &ev.logical_key {
+                Key::Named(NamedKey::Enter) => self.worktree_create(),
+                Key::Named(NamedKey::Escape) => self.git.wt_new = None,
+                _ if self.mods.super_key() => return false,
+                _ => {}
+            }
+            self.redraw();
+            return true;
+        }
         if !self.git.msg_focus {
             return false;
         }
@@ -695,9 +1102,9 @@ impl App {
         let hover_bg = mix(sb_bg, sb_active, 0.6);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
 
-        // ---- header: Commit | Log tabs, toolbar at the right
+        // ---- header: Commit | Log | Worktrees tabs, toolbar at the right
         let mut x = x0;
-        for (t, label) in [(0u8, "COMMIT"), (1, "LOG")] {
+        for (t, label) in [(0u8, "COMMIT"), (1, "LOG"), (2, "WORKTREES")] {
             let w = (label.len() as f32 + 1.0) * cw;
             let rect = Rect { x: x - cw * 0.5, y, w, h: ch };
             let active = self.git.tab == t;
@@ -713,6 +1120,9 @@ impl App {
         let mut tx = x0 + inner as f32 * cw;
         for (icon, hit) in tools.into_iter().rev() {
             tx -= cw * 2.0;
+            if tx < x - cw * 0.5 {
+                break; // narrow sidebar: the tabs come first
+            }
             let rect = Rect { x: tx - cw * 0.5, y: y - ch * 0.15, w: cw * 2.0, h: ch * 1.3 };
             let hover = rect.contains(mx, my);
             if hover {
@@ -752,6 +1162,11 @@ impl App {
 
         if self.git.tab == 1 {
             self.draw_git_log(r, l, sb, top, bottom, &mut hits);
+            self.hits.extend(hits);
+            return;
+        }
+        if self.git.tab == 2 {
+            self.draw_git_worktrees(r, l, sb, top, bottom, &mut hits);
             self.hits.extend(hits);
             return;
         }
@@ -868,6 +1283,136 @@ impl App {
         self.hits.extend(hits);
     }
 
+    fn draw_git_worktrees(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, top: f32, bottom: f32, hits: &mut Vec<(Rect, Hit)>) {
+        let th = self.theme.clone();
+        let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
+        let (mx, my) = self.mouse;
+        let x0 = sb.x + cw;
+        let inner = ((sb.w - 2.0 * cw) / cw).floor().max(8.0) as usize;
+        let hover_bg = mix(th.sb_bg, th.sb_active, 0.6);
+        let rad = (4.0 * l.scale).round();
+        let mut y = top;
+
+        // ---- "New worktree…" or the branch field
+        let row = Rect { x: sb.x, y, w: sb.w, h: ch };
+        if let Some(field) = self.git.wt_new.clone() {
+            let f = Rect { x: x0 - cw * 0.3, y: y - ch * 0.15, w: inner as f32 * cw + cw * 0.6, h: ch * 1.3 };
+            r.rrect(f.x, f.y, f.w, f.h, rad, th.accent);
+            r.rrect(f.x + l.scale, f.y + l.scale, f.w - 2.0 * l.scale, f.h - 2.0 * l.scale, (rad - l.scale).max(0.0), mix(th.sb_bg, th.bg, 0.6));
+            if field.text().is_empty() {
+                r.text(x0 + cw * 0.2, y, "branch name (new or existing)", th.sb_muted, false, inner.saturating_sub(1));
+                field.draw(r, x0 + cw * 0.2, y, 1, th.sb_fg, th.accent, false);
+            } else {
+                field.draw(r, x0 + cw * 0.2, y, inner.saturating_sub(1), th.sb_fg, th.accent, false);
+            }
+            hits.push((f, Hit::Git(GitHit::WorktreeField)));
+            y += ch * 1.4;
+            let typed = field.text().trim().to_string();
+            let hint = match self.git.worktrees.first() {
+                Some(main) if !typed.is_empty() => format!("↵ add at {} · esc cancel", tilde(&worktree_dir(&main.path, &typed))),
+                _ => "↵ add · esc cancel".to_string(),
+            };
+            r.text(x0, y, &hint, th.sb_muted, false, inner);
+            y += ch * 1.3;
+        } else {
+            let hover = row.contains(mx, my);
+            if hover {
+                r.rect(sb.x + l.scale * 4.0, y, sb.w - l.scale * 8.0, ch, hover_bg);
+            }
+            r.text(x0, y, "+", th.accent, true, 1);
+            r.text(x0 + cw * 2.0, y, "New worktree…", if hover { th.sb_fg } else { mix(th.sb_fg, th.sb_muted, 0.4) }, false, inner.saturating_sub(2));
+            hits.push((row, Hit::Git(GitHit::WorktreeNew)));
+            y += ch * 1.3;
+        }
+        r.rect(sb.x, y - ch * 0.2, sb.w, l.scale.max(1.0), mix(th.sb_bg, th.sb_fg, 0.1));
+
+        // ---- the list: two lines each (branch, folder)
+        let list_top = y;
+        let row_h = ch * 2.0;
+        self.files_rect = Rect { x: sb.x, y: list_top, w: sb.w, h: (bottom - list_top).max(0.0) };
+        let visible = ((bottom - list_top) / row_h).floor().max(0.0) as usize;
+        let n = self.git.worktrees.len();
+        self.git.wt_scroll = self.git.wt_scroll.min(n.saturating_sub(visible));
+        if n == 0 {
+            r.text(x0, list_top, "no worktrees", th.sb_muted, false, inner);
+        }
+        let here = self.git.repo.clone();
+        let branch_icon = self.icons(r).panel_git();
+        for (k, wt) in self.git.worktrees.iter().enumerate().skip(self.git.wt_scroll).take(visible) {
+            let i = k;
+            let ry = list_top + (k - self.git.wt_scroll) as f32 * row_h;
+            let rect = Rect { x: sb.x, y: ry, w: sb.w, h: row_h };
+            let hover = rect.contains(mx, my);
+            let current = here.as_deref() == Some(wt.path.as_path());
+            if current {
+                r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, row_h, with_alpha(th.accent, 0.12));
+                r.rect(sb.x + l.scale * 4.0, ry, (2.0 * l.scale).round(), row_h, th.accent);
+            } else if hover {
+                r.rect(sb.x + l.scale * 4.0, ry, sb.w - l.scale * 8.0, row_h, hover_bg);
+            }
+            let gone = wt.prunable || !wt.path.is_dir();
+            let icon_c = if gone { th.sb_muted } else if current { th.accent } else { th.ansi[2] };
+            r.text(x0, ry, branch_icon, icon_c, false, 1);
+            let name = if wt.bare {
+                "(bare)".to_string()
+            } else if wt.branch.is_empty() {
+                format!("detached {}", wt.head)
+            } else {
+                wt.branch.clone()
+            };
+            // Badges at the right: main / here / locked / missing.
+            let mut badges: Vec<(&str, Rgba)> = Vec::new();
+            if i == 0 {
+                badges.push(("main", th.ansi[5]));
+            }
+            if current {
+                badges.push(("here", th.accent));
+            }
+            if wt.locked {
+                badges.push(("locked", th.ansi[3]));
+            }
+            if gone {
+                badges.push(("missing", th.ansi[1]));
+            }
+            let can_remove = i != 0 && !current;
+            let close_w = if can_remove && hover { 2 } else { 0 };
+            let mut bx = x0 + (inner - close_w) as f32 * cw;
+            let mut used_badges = 0;
+            for (b, c) in badges.iter().rev() {
+                let w = b.chars().count();
+                if used_badges + w + 1 + 8 > inner {
+                    break;
+                }
+                bx -= (w as f32 + 1.0) * cw;
+                r.rrect(bx - cw * 0.2, ry + ch * 0.1, (w as f32 + 0.4) * cw, ch * 0.8, (3.0 * l.scale).round(), with_alpha(*c, 0.2));
+                r.text(bx, ry, b, *c, false, w);
+                used_badges += w + 1;
+            }
+            let room = inner.saturating_sub(2 + used_badges + close_w);
+            let nc = if gone { th.sb_muted } else { th.sb_fg };
+            r.text(x0 + cw * 2.0, ry, &name, nc, current, room);
+            let sub = format!("{} · {}", tilde(&wt.path), wt.head);
+            r.text(x0 + cw * 2.0, ry + ch, &sub, th.sb_muted, false, inner.saturating_sub(2 + close_w));
+            hits.push((rect, Hit::Git(GitHit::Worktree(i))));
+            if can_remove && hover {
+                let cx = x0 + (inner - 2) as f32 * cw;
+                let close = Rect { x: cx - cw * 0.2, y: ry + ch * 0.5, w: cw * 1.8, h: ch };
+                let over = close.contains(mx, my);
+                if over {
+                    r.rrect(close.x, close.y, close.w, close.h, rad, mix(th.sb_bg, th.sb_fg, 0.12));
+                }
+                r.text(cx + cw * 0.2, ry + ch * 0.5, "×", if over { th.ansi[1] } else { th.sb_muted }, false, 1);
+                hits.push((close, Hit::Git(GitHit::WorktreeRemove(i))));
+            }
+        }
+        if n > 0 && self.git.wt_new.is_none() && visible > n {
+            let hy = list_top + n as f32 * row_h + ch * 0.4;
+            if hy + ch < bottom {
+                r.text(x0, hy, "click: open in a new tab · right-click: more", th.sb_muted, false, inner);
+            }
+        }
+    }
+
     fn draw_git_log(&mut self, r: &mut Renderer, l: &Layout, sb: Rect, top: f32, bottom: f32, hits: &mut Vec<(Rect, Hit)>) {
         let th = self.theme.clone();
         let (cw, ch) = (r.glyphs.cell_w, r.glyphs.cell_h);
@@ -959,7 +1504,7 @@ mod tests {
 
     #[test]
     fn status_parsing() {
-        let mut s = Snapshot { dir: PathBuf::new(), repo: None, branch: String::new(), upstream: None, ahead: 0, behind: 0, changes: Vec::new(), log: Vec::new() };
+        let mut s = Snapshot { dir: PathBuf::new(), repo: None, prefix: String::new(), branch: String::new(), upstream: None, ahead: 0, behind: 0, changes: Vec::new(), log: Vec::new(), worktrees: Vec::new() };
         let out = "## main...origin/main [ahead 2, behind 1]\0 M src/a.rs\0R  new.rs\0old.rs\0?? notes.txt\0A  b.rs\0 D gone.c\0UU c.rs\0";
         parse_status(out, &mut s);
         assert_eq!((s.branch.as_str(), s.upstream.as_deref(), s.ahead, s.behind), ("main", Some("origin/main"), 2, 1));
@@ -969,5 +1514,99 @@ mod tests {
         let mut s2 = Snapshot { changes: Vec::new(), ..s };
         parse_status("## No commits yet on dev\0", &mut s2);
         assert_eq!(s2.branch, "dev");
+    }
+
+    #[test]
+    fn line_marks_like_vscode() {
+        let old = "a\nb\nc\nd\n";
+        // Unchanged: nothing.
+        assert!(line_marks(old, old).iter().all(|&m| m == 0));
+        // A line added after b.
+        let m = line_marks(old, "a\nb\nX\nc\nd\n");
+        assert_eq!(m[2], LINE_ADD);
+        assert_eq!(m.iter().filter(|&&m| m != 0).count(), 1);
+        // b changed.
+        let m = line_marks(old, "a\nB\nc\nd\n");
+        assert_eq!(m[1], LINE_MOD);
+        // c deleted: marked above d (now line 2).
+        let m = line_marks(old, "a\nb\nd\n");
+        assert_eq!(m[2], LINE_DEL_ABOVE);
+        // The last line deleted: marked below c.
+        let m = line_marks(old, "a\nb\nc\n");
+        assert_eq!(m[2], LINE_DEL_BELOW);
+        // One mark per editor line (the empty one after the last newline too).
+        assert_eq!(line_marks(old, "a\nb\n").len(), 3);
+        assert_eq!(line_marks("", "x").len(), 1);
+    }
+
+    #[test]
+    fn tree_marks_for_files_and_folders() {
+        let ch = |rel: &str, status| Change { rel: rel.into(), status, orig: None };
+        let changes = vec![ch("app/src/a.rs", 'M'), ch("app/src/new.rs", '?'), ch("app/docs/x.md", 'A'), ch("other/z", 'M')];
+        let dir = Path::new("/w/app");
+        let (files, dirs) = tree_marks(dir, "app/", &changes);
+        assert_eq!(files.get(Path::new("/w/app/src/a.rs")), Some(&'M'));
+        assert_eq!(files.get(Path::new("/w/app/src/new.rs")), Some(&'?'));
+        assert_eq!(files.len(), 3, "files outside the tree's root are left out");
+        // Modified wins over added in a folder.
+        assert_eq!(dirs.get(Path::new("/w/app/src")), Some(&'M'));
+        assert_eq!(dirs.get(Path::new("/w/app/docs")), Some(&'A'));
+        assert!(!dirs.contains_key(dir));
+    }
+
+    #[test]
+    fn worktree_list_parsing() {
+        let out = "worktree /src/app\nHEAD 0123456789abcdef\nbranch refs/heads/main\n\n\
+                   worktree /src/app-feat-x\nHEAD fedcba9876543210\nbranch refs/heads/feat/x\nlocked\n\n\
+                   worktree /src/app-old\nHEAD 1111111222222\ndetached\nprunable gitdir file points to non-existent location\n\n";
+        let w = parse_worktrees(out);
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[0].path, Path::new("/src/app"));
+        assert_eq!((w[0].branch.as_str(), w[0].head.as_str()), ("main", "0123456"));
+        assert_eq!(w[1].branch, "feat/x");
+        assert!(w[1].locked && !w[1].prunable);
+        assert_eq!(w[2].branch, "");
+        assert!(w[2].prunable);
+    }
+
+    #[test]
+    fn worktree_names() {
+        assert_eq!(worktree_dir(Path::new("/nonexistent/src/app"), "feat/x y"), Path::new("/nonexistent/src/app-feat-x-y"));
+        assert!(branch_ok("feat/x-1.2"));
+        for bad in ["", "-x", "a b", "a..b", "x.lock", "a:b", "a/", "a~1"] {
+            assert!(!branch_ok(bad), "{bad}");
+        }
+    }
+
+    /// A real repository with a linked worktree: the snapshot lists both,
+    /// HEAD is read through the `.git` file, and marks work inside it.
+    #[test]
+    fn linked_worktree_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("wicterm-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let main = tmp.join("app");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| run(dir, args).unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["config", "user.email", "t@example.com"]);
+        git(&main, &["config", "user.name", "t"]);
+        std::fs::write(main.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "init"]);
+        let wt = worktree_dir(&main, "feat/x");
+        git(&main, &["worktree", "add", "-q", "-b", "feat/x", wt.to_str().unwrap()]);
+        assert_eq!(wt, tmp.join("app-feat-x"));
+        assert_eq!(head_branch(&wt), "feat/x");
+        assert_eq!(head_branch(&main), "main");
+        std::fs::write(wt.join("a.txt"), "one\nTWO\n").unwrap();
+        let s = snapshot(wt.clone());
+        assert_eq!(s.branch, "feat/x");
+        assert_eq!(s.worktrees.len(), 2);
+        assert_eq!(s.worktrees[1].branch, "feat/x");
+        assert_eq!(s.changes.len(), 1);
+        let (files, _) = tree_marks(&s.dir, &s.prefix, &s.changes);
+        assert_eq!(files.get(&wt.join("a.txt")), Some(&'M'));
+        assert_eq!(head_text(&wt.join("a.txt")).as_deref(), Some("one\ntwo\n"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

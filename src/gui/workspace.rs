@@ -1495,6 +1495,9 @@ impl App {
         };
         let bps = self.debug.lines(&ed_path).cloned().unwrap_or_default();
         let exec = self.debug.exec.as_ref().filter(|(p, _)| *p == ed_path).map(|(_, l)| *l);
+        // Uncommitted changes (against HEAD), VS Code style.
+        let sy = self.files.get(self.active_file).map(|e| e.scroll_y.min(e.rope.len_lines().saturating_sub(1))).unwrap_or(0);
+        let gmarks = self.git_gutter(sy, sy + rows);
         let th = &self.theme;
         let Some(ed) = self.files.get_mut(self.active_file) else { return };
         let digits = ed.rope.len_lines().to_string().len().max(3);
@@ -1547,6 +1550,25 @@ impl App {
                 if Some(line) == exec {
                     let c = if bps.contains(&line) { fg } else { blue };
                     r.text(dx + (dot - cw) / 2.0, y, "▶", c, false, 1);
+                }
+            }
+            // Change bar between the breakpoint dot and the text: green added,
+            // blue modified, a red wedge where lines were deleted.
+            if let Some(&m) = gmarks.get(k).filter(|&&m| m != 0) {
+                let bw = (cw * 0.24).round().max(2.0 * l.scale).max(1.0);
+                let bx = (x0 - cw * 0.45).round();
+                if m & git::LINE_ADD != 0 {
+                    r.rect(bx, y, bw, ch, th.ansi[2]);
+                } else if m & git::LINE_MOD != 0 {
+                    r.rect(bx, y, bw, ch, th.ansi[4]);
+                }
+                let dh = (ch * 0.2).round().max(2.0 * l.scale);
+                let (dx, dw) = (bx - (cw * 0.12).round(), bw + (cw * 0.24).round());
+                if m & git::LINE_DEL_ABOVE != 0 {
+                    r.rect(dx, y - dh / 2.0, dw, dh, red);
+                }
+                if m & git::LINE_DEL_BELOW != 0 {
+                    r.rect(dx, y + ch - dh / 2.0, dw, dh, red);
                 }
             }
             // Line number (+ diagnostic marker).

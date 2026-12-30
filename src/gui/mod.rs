@@ -93,6 +93,8 @@ pub enum UserEvent {
     Git(Box<git::Snapshot>),
     /// A git command started from the panel finished.
     GitDone(git::Done),
+    /// A file's text at HEAD, for the editor's change marks.
+    GitBase(git::Base),
     /// Update check / download / install progress.
     Update(updates::UpdateEvent),
     /// PR review: sources, diffs and explanations.
@@ -311,7 +313,8 @@ enum MenuAction {
     NewTab(proto::SessionId),
     CloseSession(proto::SessionId),
     CloseTab(TabId),
-    /// Git panel file menu: 0 show diff, 1 open, 2 rollback, 3 copy path.
+    /// Git panel file menu: 0 show diff, 1 open, 2 rollback, 3 copy path;
+    /// worktree menu: 10 open, 11 reveal, 12 copy path, 13 remove.
     Git(u8),
     /// PR review commit menu: 0 compare, 1 use as base, 2 copy hash.
     Pr(u8),
@@ -2183,6 +2186,21 @@ impl App {
                     MenuAction::Docker(i) => self.docker_menu_pick(i),
                     MenuAction::Act(a) => self.pending_action = Some(a.to_string()),
                     MenuAction::Edit(c) => self.editor_command(c),
+                    MenuAction::Git(op) if op >= 10 => {
+                        let Some(i) = self.git.wt_menu.take() else { return };
+                        let Some(path) = self.git.worktrees.get(i).map(|w| w.path.clone()) else { return };
+                        match op {
+                            10 => self.worktree_open(i),
+                            11 => {
+                                filemenu::reveal(&path);
+                            }
+                            12 => {
+                                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(path.to_string_lossy().into_owned()));
+                                self.toast("path copied");
+                            }
+                            _ => self.worktree_remove(i),
+                        }
+                    }
                     MenuAction::Git(op) => {
                         if let Some(rel) = self.git.menu_target.take() {
                             match op {
@@ -2921,8 +2939,7 @@ impl App {
             // The git panel reads the branch only while shown: read HEAD (cached).
             let fresh = self.title_branch.as_ref().is_some_and(|(p, _, t)| p == root && t.elapsed() < Duration::from_secs(3));
             if !fresh {
-                let head = std::fs::read_to_string(root.join(".git/HEAD")).unwrap_or_default();
-                let b = head.trim().strip_prefix("ref: refs/heads/").map(str::to_string).unwrap_or_default();
+                let b = git::head_branch(root);
                 self.title_branch = Some((root.clone(), b, Instant::now()));
             }
             self.title_branch.as_ref().map(|(_, b, _)| b.clone()).unwrap_or_default()
@@ -3675,6 +3692,9 @@ impl App {
         if let Some(h) = &mut self.hist {
             return Some(&mut h.query);
         }
+        if let Some(f) = &mut self.git.wt_new {
+            return Some(f);
+        }
         if self.git.msg_focus {
             return Some(&mut self.git.message);
         }
@@ -3767,6 +3787,14 @@ impl App {
                     ("Rename Session", MenuAction::RenameSession(sid)),
                     ("Close Tab", MenuAction::CloseTab(t)),
                 ]
+            }
+            Hit::Git(git::GitHit::Worktree(i) | git::GitHit::WorktreeRemove(i)) => {
+                self.git.wt_menu = Some(i);
+                let mut items = vec![("Open in New Tab", MenuAction::Git(10)), ("Reveal in Finder", MenuAction::Git(11)), ("Copy Path", MenuAction::Git(12))];
+                if i != 0 {
+                    items.push(("Remove…", MenuAction::Git(13)));
+                }
+                items
             }
             Hit::Git(git::GitHit::File(ref rel)) => {
                 self.git.menu_target = Some(rel.clone());
@@ -4092,13 +4120,26 @@ impl App {
             } else if e.is_dir {
                 r.text(x, ry, ic.chevron(row.expanded), muted, false, 1);
                 r.icon(icon_x(x), ry, icon_w, ic.folder(row.expanded), accent, icon_scale);
-                r.label(x + 4.0 * cw, ry, &e.name, sb_fg, false, room.saturating_sub(4));
+                // A folder holding uncommitted changes: tinted name and a dot.
+                let mark = self.git.dir_marks.get(&e.path).map(|&st| git::mark_symbol(st, th).1);
+                let name_color = mark.map_or(sb_fg, |c| mix(sb_fg, c, 0.45));
+                let w = r.label(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(6));
+                if let Some(c) = mark {
+                    let d = (ch * 0.28).round().max(3.0);
+                    r.rrect(x + 4.0 * cw + w + cw * 0.6, ry + ((ch - d) / 2.0).round(), d, d, d / 2.0, with_alpha(c, 0.8));
+                }
                 self.hits.push((rect, Hit::Dir(e.path.clone())));
             } else {
                 let (glyph, color) = ic.file(&e.name);
                 let icon_color = color.map(parse_color).unwrap_or(muted);
                 r.icon(icon_x(x), ry, icon_w, glyph, icon_color, icon_scale);
-                let name_color = mix(sb_fg, muted, 0.25);
+                let mut name_color = mix(sb_fg, muted, 0.25);
+                // Uncommitted change: + added, ± modified, left of the icon.
+                if let Some(&st) = self.git.file_marks.get(&e.path) {
+                    let (sym, c) = git::mark_symbol(st, th);
+                    r.text(x, ry, sym, c, true, 1);
+                    name_color = mix(sb_fg, c, 0.5);
+                }
                 r.label(x + 4.0 * cw, ry, &e.name, name_color, false, room.saturating_sub(4));
                 self.hits.push((rect, Hit::File(e.path.clone())));
             }
@@ -4506,6 +4547,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FileChanged(p) => self.on_file_changed(p),
             UserEvent::Git(s) => self.on_git(*s),
             UserEvent::GitDone(d) => self.on_git_done(d),
+            UserEvent::GitBase(b) => self.on_git_base(b),
             UserEvent::Update(ev) => self.on_update(ev),
             UserEvent::Pr(ev) => self.on_pr(ev),
             UserEvent::Usages(done) => self.on_usages_scan(done),
@@ -4889,6 +4931,14 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 if pressed && self.git.msg_focus && !matches!(self.sidebar_hit(x, y), Some(Hit::Git(git::GitHit::Message))) {
                     self.git.msg_focus = false;
+                    self.redraw();
+                }
+                // Clicking away from an empty worktree name field closes it.
+                if pressed
+                    && self.git.wt_new.as_ref().is_some_and(|f| f.text().is_empty())
+                    && !matches!(self.sidebar_hit(x, y), Some(Hit::Git(git::GitHit::WorktreeField | git::GitHit::WorktreeNew)))
+                {
+                    self.git.wt_new = None;
                     self.redraw();
                 }
                 if pressed && self.debug.field_focus && !matches!(self.sidebar_hit(x, y), Some(Hit::Debug(debug::DebugHit::Field))) {
@@ -5347,7 +5397,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.pr.list_scroll = s.max(0) as usize;
                     } else if self.panel == SidebarPanel::Git {
                         let g = &mut self.git;
-                        let sc = if g.tab == 0 { &mut g.scroll } else { &mut g.log_scroll };
+                        let sc = match g.tab {
+                            0 => &mut g.scroll,
+                            1 => &mut g.log_scroll,
+                            _ => &mut g.wt_scroll,
+                        };
                         *sc = (*sc as i32 - n).max(0) as usize;
                     } else {
                         let s = self.tree.scroll as i32 - n;
