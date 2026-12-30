@@ -2,19 +2,33 @@
 //! project's, from .env and compose files, and the saved ones), and for an
 //! open connection its tables and views, each in a tab with its rows (edited
 //! in place and committed together with ⌘S) or its structure, and the
-//! results of the SQL run from `.sql` files in the editor (⌘↵).
+//! results of the SQL run from `.sql` files in the editor (⌘↵). Redis keys
+//! and OpenSearch indices (Discover, a histogram over time, Dev Tools in
+//! `.opensearch` files) share the same grid.
 //!
 //! ⇧⌘B shows it in place of the terminal. Sizes come from `Style`, so the
 //! theme decides how roomy the tables are.
 
 use super::scroll::Scroll;
 use super::db::{self, ConnSpec, Env, Grid, Kind, Msg, Obj, PwFrom, Req, Source, Ssl, Structure, Via, Worker};
+use super::opensearch::{self as os, Range};
 use super::redis::{self, KeyInfo};
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
 /// Rows a table tab fetches per page.
 const PAGE: usize = 300;
+/// Documents a Discover tab fetches per page.
+const OS_PAGE: usize = 100;
+/// The time ranges a Discover tab offers.
+const OS_RANGES: [(&str, Range); 6] = [
+    ("15m", Range::Last(15 * 60_000)),
+    ("1h", Range::Last(3_600_000)),
+    ("24h", Range::Last(86_400_000)),
+    ("7d", Range::Last(7 * 86_400_000)),
+    ("30d", Range::Last(30 * 86_400_000)),
+    ("All", Range::All),
+];
 /// The connection form's text fields.
 const FORM: [&str; 18] = [
     "Name", "Host", "Port", "User", "Password", "Database", "Label", "Bastion", "Instance", "Cluster", "Service", "Container", "AWS profile", "Region", "Script",
@@ -86,6 +100,11 @@ pub enum DbHit {
     PromptType(usize),
     PromptOk,
     PromptCancel,
+    // ---- OpenSearch
+    /// A time range of OS_RANGES.
+    OsRange(usize),
+    /// A bar of the histogram: zoom into it.
+    OsBucket(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -110,6 +129,8 @@ pub enum TabKind {
     Query(PathBuf),
     /// A Redis key (its name, as bytes).
     Key(Vec<u8>),
+    /// OpenSearch: Discover on an index, alias, data stream or pattern.
+    Index(String),
 }
 
 pub struct Tab {
@@ -148,6 +169,9 @@ pub struct Tab {
     rinfo: Option<KeyInfo>,
     /// The key's connection is read-only.
     readonly_key: bool,
+    /// Discover: the time range, and what the last search found.
+    os_range: Range,
+    os_meta: Option<os::Meta>,
 }
 
 impl Tab {
@@ -180,6 +204,8 @@ impl Tab {
             reveal_col: false,
             rinfo: None,
             readonly_key: false,
+            os_range: Range::All,
+            os_meta: None,
         }
     }
 
@@ -189,6 +215,7 @@ impl Tab {
             TabKind::Table(o) => format!("{}.{}", o.schema, o.name),
             TabKind::Query(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "query".into()),
             TabKind::Key(k) => redis::show(k),
+            TabKind::Index(i) => i.clone(),
         }
     }
 
@@ -196,8 +223,13 @@ impl Tab {
         match &self.kind {
             TabKind::Table(o) => (o.kind == 'r' || o.kind == 'p') && !self.structure,
             TabKind::Key(_) => self.rinfo.is_some() && !self.readonly_key,
-            TabKind::Query(_) => false,
+            TabKind::Query(_) | TabKind::Index(_) => false,
         }
+    }
+
+    /// A table or a Discover tab: pages, sorts and has a structure.
+    fn browsable(&self) -> bool {
+        matches!(self.kind, TabKind::Table(_) | TabKind::Index(_))
     }
 
     fn is_key(&self) -> bool {
@@ -302,6 +334,10 @@ impl Conn {
         self.spec.kind == Kind::Redis
     }
 
+    fn is_os(&self) -> bool {
+        self.spec.kind == Kind::OpenSearch
+    }
+
     /// Ask for the keys of the database shown again.
     fn rescan(&mut self) {
         self.rloading = true;
@@ -317,6 +353,17 @@ impl Conn {
                 return (0..self.rkeys.len()).collect();
             }
             return (0..self.rkeys.len()).filter(|i| q.is_empty() || self.rkeys[*i].label().to_lowercase().contains(&q)).collect();
+        }
+        if self.is_os() {
+            // System indices (".kibana", ".ds-…") only when asked for.
+            let dots = q.starts_with('.');
+            let glob = q.contains(['*', '?']);
+            return (0..self.objects.len())
+                .filter(|i| {
+                    let n = self.objects[*i].name.to_lowercase();
+                    (dots || !n.starts_with('.')) && (q.is_empty() || glob || n.contains(&q))
+                })
+                .collect();
         }
         (0..self.objects.len())
             .filter(|i| {
@@ -433,6 +480,7 @@ impl Form {
         }
         let port = if f(2).is_empty() { self.kind.port() } else { f(2).parse().map_err(|_| "the port is a number".to_string())? };
         let redis = self.kind == Kind::Redis;
+        let os = self.kind == Kind::OpenSearch;
         // User and database left empty: the password's source may give them
         // (a URL, a secret), else the defaults.
         let sourced = matches!(self.pw_from, PwFrom::AwsSecret | PwFrom::TaskVar | PwFrom::Command);
@@ -444,8 +492,9 @@ impl Form {
             kind: self.kind,
             host: if f(1).is_empty() { "localhost".into() } else { f(1) },
             port,
-            user: if f(3).is_empty() && !redis && !sourced { "postgres".into() } else { f(3) },
+            user: if f(3).is_empty() && !redis && !os && !sourced { "postgres".into() } else { f(3) },
             database: match (redis, f(5).is_empty()) {
+                _ if os => f(5),
                 (false, true) if sourced => String::new(),
                 (true, true) => "0".into(),
                 (false, true) => if f(3).is_empty() { "postgres".into() } else { f(3) },
@@ -488,6 +537,17 @@ impl Form {
         }
         let user = self.fields[3].text();
         match k {
+            Kind::OpenSearch => {
+                if user == "postgres" {
+                    self.fields[3] = TextField::new("admin");
+                }
+                if old == Kind::Redis || self.fields[5].text().trim() == "postgres" {
+                    self.fields[5] = TextField::default();
+                }
+                if old == Kind::Redis && self.ssl == Ssl::Disable {
+                    self.ssl = Ssl::Prefer;
+                }
+            }
             Kind::Redis => {
                 if user == "postgres" {
                     self.fields[3] = TextField::default();
@@ -500,7 +560,7 @@ impl Form {
                 }
             }
             Kind::Postgres => {
-                if user.is_empty() {
+                if user.is_empty() || (user == "admin" && old == Kind::OpenSearch) {
                     self.fields[3] = TextField::new("postgres");
                 }
                 if self.fields[5].text().trim().parse::<u32>().is_ok() {
@@ -983,6 +1043,11 @@ impl App {
         self.db.form = None;
         self.db.focus = Focus::None;
         self.db.search = TextField::default();
+        // OpenSearch: the index (or pattern) of the connection, in Discover.
+        let index = self.db.conn().filter(|c| c.is_os()).map(|c| c.spec.database.trim().to_string()).filter(|i| !i.is_empty());
+        if let Some(i) = index {
+            self.db_open_index(i);
+        }
         self.redraw();
         id
     }
@@ -1095,6 +1160,29 @@ impl App {
                     }
                 }
                 Msg::Tested(_) => {}
+                Msg::OsHits { tab, res, ms } => {
+                    if let Some(t) = c.tab_by_id(tab) {
+                        t.loading = false;
+                        t.ms = ms;
+                        match res {
+                            Ok((g, meta)) => {
+                                t.results = vec![g];
+                                t.result = 0;
+                                t.error = None;
+                                t.os_meta = Some(meta);
+                                let rows = t.rows();
+                                if let Some((r, col)) = t.sel {
+                                    t.sel = if rows == 0 { None } else { Some((r.min(rows - 1), col)) };
+                                }
+                            }
+                            Err(e) => {
+                                t.results.clear();
+                                t.os_meta = None;
+                                t.error = Some(e);
+                            }
+                        }
+                    }
+                }
                 Msg::RKeys { db, res } => {
                     c.rloading = false;
                     match res {
@@ -1152,6 +1240,13 @@ impl App {
             self.db_open_key(oi);
             return;
         }
+        if self.db.conn().is_some_and(|c| c.is_os()) {
+            let Some(c) = self.db.conn_mut() else { return };
+            let Some(name) = c.objects.get(oi).map(|o| o.name.clone()) else { return };
+            c.obj_sel = Some(oi);
+            self.db_open_index(name);
+            return;
+        }
         let next = self.db.next_id + 1;
         let Some(c) = self.db.conn_mut() else { return };
         let Some(obj) = c.objects.get(oi).cloned() else { return };
@@ -1171,10 +1266,37 @@ impl App {
         self.db_load_page_of(id, next);
     }
 
-    /// (Re)load the page of a table tab.
+    /// OpenSearch: Discover on an index, alias, data stream or pattern (its
+    /// tab, or a new one).
+    fn db_open_index(&mut self, name: String) {
+        let next = self.db.next_id + 1;
+        let Some(c) = self.db.conn_mut() else { return };
+        if let Some(i) = c.tabs.iter().position(|t| t.kind == TabKind::Index(name.clone())) {
+            c.tab = i;
+            self.redraw();
+            return;
+        }
+        self.db.next_id = next;
+        let c = self.db.conn_mut().expect("conn");
+        c.tabs.push(Tab::new(next, TabKind::Index(name.clone())));
+        c.tab = c.tabs.len() - 1;
+        c.send(Req::Structure { tab: next, schema: String::new(), name });
+        let id = c.id;
+        self.db_load_page_of(id, next);
+    }
+
+    /// (Re)load the page of a table tab (or search again in a Discover one).
     fn db_load_page_of(&mut self, conn: u64, tab: u64) {
         let Some(c) = self.db.conns.iter_mut().find(|c| c.id == conn) else { return };
         let Some(t) = c.tabs.iter_mut().find(|t| t.id == tab) else { return };
+        if let TabKind::Index(index) = &t.kind {
+            let q = os::Query { index: index.clone(), q: t.where_.text().trim().to_string(), range: t.os_range, sort: t.order.clone(), from: t.offset, size: OS_PAGE };
+            t.loading = true;
+            t.sql = if q.q.is_empty() { "*".into() } else { q.q.clone() };
+            let _ = c.worker.tx.send(Req::OsSearch { tab, q });
+            self.redraw();
+            return;
+        }
         let TabKind::Table(obj) = &t.kind else { return };
         let mut sql = format!("SELECT * FROM {}", obj.qualified());
         let w = t.where_.text();
@@ -1201,6 +1323,17 @@ impl App {
                 if let Some((tab, key)) = key {
                     c.send(Req::RLoad { tab, key });
                 }
+            }
+            self.toast("refreshing");
+            return;
+        }
+        if c.is_os() {
+            c.send(Req::OsForget);
+            c.send(Req::Objects);
+            if let Some(TabKind::Index(ix)) = self.db.tab().map(|t| t.kind.clone()) {
+                let tid = self.db.tab().map(|t| t.id).unwrap_or(0);
+                c.send(Req::Structure { tab: tid, schema: String::new(), name: ix });
+                self.db_load_page_of(id, tid);
             }
             self.toast("refreshing");
             return;
@@ -1536,14 +1669,20 @@ impl App {
         };
         let name = c.spec.name.clone();
         let redis = c.is_redis();
+        let os = c.is_os();
         let dir = match &self.project {
             Some(p) => p.join(".wicterm/queries"),
             None => dirs::home_dir().unwrap_or_default().join(".config/wicterm/queries"),
         };
-        let path = dir.join(format!("{}.{}", slug(&name), if redis { "redis" } else { "sql" }));
+        let path = dir.join(format!("{}.{}", slug(&name), if redis { "redis" } else if os { "opensearch" } else { "sql" }));
         if !path.exists() {
             let _ = std::fs::create_dir_all(&dir);
-            let head = if redis {
+            let head = if os {
+                format!(
+                    "# connection: {name}\n# ⌘↵ runs the request under the cursor (or those of the selected lines) · results below\n# Dev Tools syntax: a method and a path, then a JSON body.\n\nGET _cluster/health\n\nGET _cat/indices?s=index\n\nPOST {}/_search\n{{\n  \"size\": 20,\n  \"query\": {{ \"query_string\": {{ \"query\": \"*\" }} }}\n}}\n",
+                    if c.spec.database.trim().is_empty() { "*" } else { c.spec.database.trim() }
+                )
+            } else if redis {
                 format!("# connection: {name}\n# ⌘↵ runs the command under the cursor (or the selected lines) · results below\n\n")
             } else {
                 format!("-- connection: {name}\n-- ⌘↵ runs the statement under the cursor (or the selection) · results below\n\n")
@@ -1569,10 +1708,11 @@ impl App {
     pub(super) fn db_run_editor(&mut self) -> bool {
         let Some(ed) = self.files.get(self.active_file) else { return false };
         let ext = ed.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if ext != "sql" && ext != "redis" {
+        if ext != "sql" && ext != "redis" && ext != "opensearch" {
             return false;
         }
         let redis_file = ext == "redis";
+        let os_file = ext == "opensearch";
         let text = ed.text();
         let sql = match ed.selection() {
             Some((s, e)) if e > s && redis_file => {
@@ -1580,8 +1720,26 @@ impl App {
                 let (a, b) = (ed.rope.char_to_line(s), ed.rope.char_to_line(e.saturating_sub(1).max(s)));
                 (a..=b).map(|l| ed.rope.line(l).to_string()).collect()
             }
+            Some((s, e)) if e > s && os_file => {
+                // From the request the selection starts in to its last line.
+                let (a, b) = (ed.rope.char_to_line(s), ed.rope.char_to_line(e.saturating_sub(1).max(s)));
+                let a = (0..=a).rev().find(|l| os::starts_request(&ed.rope.line(*l).to_string())).unwrap_or(a);
+                (a..=b).map(|l| ed.rope.line(l).to_string()).collect()
+            }
             Some((s, e)) if e > s => ed.rope.slice(s..e).to_string(),
             _ if redis_file => ed.rope.line(ed.rope.char_to_line(ed.cursor.min(ed.rope.len_chars()))).to_string(),
+            _ if os_file => {
+                // The request under the cursor: its line and its body.
+                let lines: Vec<String> = text.lines().map(String::from).collect();
+                let at = ed.rope.char_to_line(ed.cursor.min(ed.rope.len_chars())).min(lines.len().saturating_sub(1));
+                match (0..=at).rev().find(|l| lines.get(*l).is_some_and(|x| os::starts_request(x))) {
+                    Some(a) => {
+                        let b = (a + 1..lines.len()).find(|l| os::starts_request(&lines[*l])).unwrap_or(lines.len());
+                        lines[a..b].join("\n")
+                    }
+                    None => String::new(),
+                }
+            }
             _ => {
                 let (a, b) = db::statement_at(&text, ed.cursor);
                 text.chars().skip(a).take(b - a).collect()
@@ -1589,8 +1747,8 @@ impl App {
         };
         let path = ed.path.clone();
         let is_comment = |l: &str| l.trim().is_empty() || l.trim().starts_with('#') || l.trim().starts_with("//");
-        if sql.trim().is_empty() || redis_file && sql.lines().all(is_comment) {
-            self.toast(if redis_file { "no command under the cursor" } else { "no statement under the cursor" });
+        if sql.trim().is_empty() || (redis_file || os_file) && sql.lines().all(is_comment) {
+            self.toast(if redis_file { "no command under the cursor" } else if os_file { "no request under the cursor: a line like GET _cat/indices starts one" } else { "no statement under the cursor" });
             return true;
         }
         let wanted = text.lines().take(5).find_map(|l| l.trim().strip_prefix("-- connection:").or_else(|| l.trim().strip_prefix("# connection:")).map(|n| n.trim().to_string()));
@@ -1607,9 +1765,19 @@ impl App {
             self.toast("no connection: open one in the database view (⇧⌘B) or name it on top: -- connection: NAME");
             return true;
         };
-        if self.db.conns.iter().find(|c| c.id == conn).is_some_and(|c| c.is_redis() != redis_file) {
-            self.toast(if redis_file { "this is a Redis file: name a Redis connection on top (# connection: NAME)" } else { "this is a SQL file: name a PostgreSQL connection on top (-- connection: NAME)" });
+        let want = if redis_file { Kind::Redis } else if os_file { Kind::OpenSearch } else { Kind::Postgres };
+        if self.db.conns.iter().find(|c| c.id == conn).is_some_and(|c| c.spec.kind != want) {
+            self.toast(format!("this is a{} {} file: name a {} connection on top ({} connection: NAME)", if os_file { "n" } else { "" }, if want == Kind::Postgres { "SQL" } else { want.label() }, want.label(), if want == Kind::Postgres { "--" } else { "#" }));
             return true;
+        }
+        // Changes to production ask first (read-only ones are refused by the worker).
+        if os_file {
+            if let Some(c) = self.db.conns.iter().find(|c| c.id == conn).filter(|c| c.spec.env.is_production() && !c.spec.readonly) {
+                let writes: Vec<String> = os::requests(&sql).unwrap_or_default().iter().filter(|r| !os::is_read(&r.method, &r.path)).map(|r| r.line()).collect();
+                if !writes.is_empty() && !self.confirm("Change OpenSearch in production?", &format!("{}:\n\n{}", c.spec.name, fit(&writes.join("\n"), 600)), "Run") {
+                    return true;
+                }
+            }
         }
         let next = self.db.next_id + 1;
         let c = self.db.conns.iter_mut().find(|c| c.id == conn).expect("conn");
@@ -1631,6 +1799,8 @@ impl App {
         let tid = t.id;
         if redis_file {
             c.send(Req::RRun { tab: tid, text: sql });
+        } else if os_file {
+            c.send(Req::OsRun { tab: tid, text: sql });
         } else {
             c.send(Req::Run { tab: tid, sql });
         }
@@ -1857,7 +2027,7 @@ impl App {
             DbHit::Header(c) => {
                 let ok = self.db.tab().is_some_and(|t| t.pending() == 0)
                     || self.confirm("Sort again?", "The changes that were not committed are lost.", "Sort");
-                let tab = self.db.tab_mut().filter(|t| matches!(t.kind, TabKind::Table(_)));
+                let tab = self.db.tab_mut().filter(|t| t.browsable());
                 if let (true, Some(t)) = (ok, tab) {
                     let name = t.grid().and_then(|g| g.cols.get(c)).cloned().unwrap_or_default();
                     t.order = match &t.order {
@@ -1972,6 +2142,20 @@ impl App {
                 self.db_area_format();
                 self.db.focus = Focus::Area;
             }
+            DbHit::OsRange(i) => {
+                if let (Some(t), Some(r)) = (self.db.tab_mut(), OS_RANGES.get(i)) {
+                    t.os_range = r.1;
+                }
+                self.db_search_again();
+            }
+            DbHit::OsBucket(i) => {
+                if let Some(t) = self.db.tab_mut() {
+                    if let Some((at, step)) = t.os_meta.as_ref().and_then(|m| m.buckets.get(i).map(|b| (b.0, m.interval))) {
+                        t.os_range = Range::Between(at, at + step - 1);
+                    }
+                }
+                self.db_search_again();
+            }
         }
         self.redraw();
     }
@@ -1993,19 +2177,42 @@ impl App {
         self.redraw();
     }
 
+    /// A Discover tab from its first page (its query or range changed).
+    fn db_search_again(&mut self) {
+        let Some(t) = self.db.tab_mut().filter(|t| matches!(t.kind, TabKind::Index(_))) else { return };
+        t.offset = 0;
+        t.sel = None;
+        t.scroll = 0;
+        let tid = t.id;
+        let cid = self.db.active.unwrap_or(0);
+        self.db_load_page_of(cid, tid);
+    }
+
     fn db_page(&mut self, d: i8) {
         let Some(t) = self.db.tab() else { return };
-        if !matches!(t.kind, TabKind::Table(_)) {
+        if !t.browsable() {
             return;
         }
-        if d > 0 && t.page_rows() < PAGE || d < 0 && t.offset == 0 {
+        let os_tab = matches!(t.kind, TabKind::Index(_));
+        let size = if os_tab { OS_PAGE } else { PAGE };
+        if d > 0 && t.page_rows() < size || d < 0 && t.offset == 0 {
             return;
+        }
+        if os_tab && d > 0 {
+            let total = t.os_meta.as_ref().map(|m| m.total as usize).unwrap_or(0);
+            if t.offset + size >= total {
+                return;
+            }
+            if t.offset + 2 * size > os::MAX_WINDOW {
+                self.toast(format!("the first {} documents only: narrow the query or the time range", thousands(os::MAX_WINDOW as i64)));
+                return;
+            }
         }
         if t.pending() > 0 && !self.confirm("Change page?", "The changes that were not committed are lost.", "Change") {
             return;
         }
         let Some(t) = self.db.tab_mut() else { return };
-        t.offset = if d > 0 { t.offset + PAGE } else { t.offset.saturating_sub(PAGE) };
+        t.offset = if d > 0 { t.offset + size } else { t.offset.saturating_sub(size) };
         t.clear_changes();
         t.sel = None;
         t.scroll = 0;
@@ -2140,6 +2347,7 @@ impl App {
                     Key::Named(NamedKey::Enter) => {
                         self.db.focus = Focus::None;
                         match f {
+                            Focus::Where if self.db.tab().is_some_and(|t| matches!(t.kind, TabKind::Index(_))) => self.db_search_again(),
                             Focus::Where => {
                                 if let Some(t) = self.db.tab_mut() {
                                     t.offset = 0;
@@ -2160,6 +2368,11 @@ impl App {
                                     c.obj_scroll = 0;
                                     c.rescan();
                                 }
+                            }
+                            Focus::Search if self.db.conn().is_some_and(|c| c.is_os()) && self.db.search.text().contains(['*', ',']) => {
+                                // A pattern ("logs-*"): Discover on it.
+                                let q = self.db.search.text().trim().replace(' ', "");
+                                self.db_open_index(q);
                             }
                             Focus::Search => {
                                 let q = self.db.search.text();
@@ -2304,7 +2517,7 @@ impl App {
             Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) if alt => self.db_set_null(),
             Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => self.db_toggle_delete(),
             Key::Character(c) if c.as_str() == "/" => {
-                if self.db.tab().is_some_and(|t| matches!(t.kind, TabKind::Table(_))) {
+                if self.db.tab().is_some_and(|t| t.browsable()) {
                     self.db.focus = Focus::Where;
                 }
             }
@@ -2822,6 +3035,25 @@ impl Ui {
     }
 }
 
+/// The colour of a kind's tag in the connections list.
+fn kind_color(th: &Theme, k: Kind) -> Rgba {
+    match k {
+        Kind::Postgres => th.ansi[4],
+        Kind::Redis => th.ansi[1],
+        Kind::OpenSearch => th.ansi[6],
+    }
+}
+
+/// The colour of an index's health.
+fn health_color(th: &Theme, health: &str) -> Rgba {
+    match health {
+        "green" => th.ansi[2],
+        "yellow" => th.ansi[3],
+        "red" => th.ansi[1],
+        _ => th.sb_muted,
+    }
+}
+
 fn obj_glyph(kind: char) -> &'static str {
     match kind {
         'v' => "◫",
@@ -3001,7 +3233,7 @@ impl App {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(th.bg, th.fg, 0.05));
             }
             let ty = ui.ty(yy, ui.rh);
-            ui.tag(r, cx(0), yy, ui.rh, s.kind.tag(), if s.kind == Kind::Redis { th.ansi[1] } else { th.ansi[4] });
+            ui.tag(r, cx(0), yy, ui.rh, s.kind.tag(), kind_color(th, s.kind));
             ui.text(r, cx(1), ty, &s.name, th.fg, false, wn as f32 * ui.cw);
             ui.text(r, cx(2), ty, &s.target(), ui.muted, false, wt as f32 * ui.cw);
             ui.tag(r, cx(3), yy, ui.rh, s.env.label(), th.ansi[s.env.ansi()]);
@@ -3083,6 +3315,7 @@ impl App {
         }
         y += ui.bh + gap;
         let redis = f.kind == Kind::Redis;
+        let os = f.kind == Kind::OpenSearch;
         // A row: its label, then its fields (index, placeholder) side by side.
         let row = |r: &mut Renderer, hits: &mut Vec<(Rect, Hit)>, y: f32, label: &str, cells: &[(usize, &str)]| {
             ui.text(r, x0, ui.ty(y, ui.bh), label, ui.muted, false, 10.0 * ui.cw);
@@ -3099,6 +3332,7 @@ impl App {
                     let l = match i {
                         2 => ":",
                         5 if redis => "DB index",
+                        5 if os => "Index",
                         i => FORM[*i],
                     };
                     ui.text(r, x + cw * 0.6, ui.ty(y, ui.bh), l, ui.muted, false, 9.0 * ui.cw);
@@ -3165,7 +3399,16 @@ impl App {
         }
         y += ui.bh + gap;
         y = row(r, hits, y, FORM[1], &[(1, ""), (2, "")]);
-        y = row(r, hits, y, FORM[3], &[(3, if redis { "optional (ACL)" } else if f.pw_from != PwFrom::Keychain && f.pw_from != PwFrom::AwsIam { "from the source" } else { "" }), (5, "")]);
+        let user_ph = if redis {
+            "optional (ACL)"
+        } else if os {
+            "basic auth, or none"
+        } else if f.pw_from != PwFrom::Keychain && f.pw_from != PwFrom::AwsIam {
+            "from the source"
+        } else {
+            ""
+        };
+        y = row(r, hits, y, FORM[3], &[(3, user_ph), (5, if os { "to open: logs-*" } else { "" })]);
 
         // ---- how the host is reached
         r.rect(x0, y - gap * 0.5, w, ui.line, ui.border);
@@ -3173,6 +3416,7 @@ impl App {
         let vias = Via::ALL.iter().map(|x| (x.label(), *x == f.via, DbHit::FormVia(*x))).collect();
         y = choice(r, hits, y, "Via", vias);
         match f.via {
+            Via::Direct if os => y = note(r, y, "Straight to Host:Port. SSL prefer: HTTPS when it answers, else HTTP; require: HTTPS only."),
             Via::Direct => y = note(r, y, "Straight to Host:Port."),
             Via::Ssh => y = row(r, hits, y, FORM[7], &[(7, "user@bastion[:port]")]),
             Via::Ec2 => y = row(r, hits, y, FORM[8], &[(8, "i-0abc…: SSM forwards to Host from it")]),
@@ -3282,6 +3526,7 @@ impl App {
         x += n + 2.0 * cw;
         let info = match &c.state {
             State::Ready(ver) if c.is_redis() => format!("db {} · {ver}{}", c.rdb, if c.spec.readonly { " · read-only" } else { "" }),
+            State::Ready(ver) if c.is_os() => format!("{ver}{}", if c.spec.readonly { " · read-only" } else { "" }),
             State::Ready(ver) => format!("{} · PostgreSQL {ver}{}", c.spec.database, if c.spec.readonly { " · read-only" } else { "" }),
             State::Connecting => "connecting…".into(),
             State::Failed(_) => "not connected".into(),
@@ -3290,13 +3535,13 @@ impl App {
         let mut right: Vec<(String, DbHit, bool, Rgba)> = vec![
             ("✕".into(), DbHit::Disconnect, false, th.accent),
             ("↻".into(), DbHit::Refresh, false, th.accent),
-            (if c.is_redis() { "› Console ⌘↵" } else { "› New query ⌘↵" }.into(), DbHit::NewQuery, false, th.accent),
+            (if c.is_redis() || c.is_os() { "› Console ⌘↵" } else { "› New query ⌘↵" }.into(), DbHit::NewQuery, false, th.accent),
         ];
         if c.is_redis() && !c.spec.readonly {
             right.push(("+ Key ⌘N".into(), DbHit::RNewKey, false, th.accent));
         }
         // Theme "nativo" has Data / Structure in the bar at the bottom.
-        if let Some(t) = c.tabs.get(c.tab).filter(|t| matches!(t.kind, TabKind::Table(_)) && !ui.prop) {
+        if let Some(t) = c.tabs.get(c.tab).filter(|t| t.browsable() && !ui.prop) {
             right.push(("Structure".into(), DbHit::Mode(true), t.structure, th.accent));
             right.push(("Data".into(), DbHit::Mode(false), !t.structure, th.accent));
         }
@@ -3361,6 +3606,7 @@ impl App {
                     TabKind::Table(o) => obj_glyph(o.kind),
                     TabKind::Query(_) => "›",
                     TabKind::Key(_) => "⚿",
+                    TabKind::Index(_) => "⌕",
                 };
                 // "nativo": a table's badge is drawn on its own, before the title.
                 let badge = match &t.kind {
@@ -3416,7 +3662,17 @@ impl App {
                 ("Edit cells in place (↵ or type), ⌫ marks a row for deletion, ⌘I adds one; ⌘S commits it all.", ui.muted),
                 ("› New query (⌘↵) opens a .sql file for this connection: ⌘↵ there runs the statement under the cursor.", ui.muted),
             ];
-            let help = if c.spec.kind == Kind::Redis { &redis_help } else { &pg_help };
+            let os_help = [
+                ("Pick an index on the left (⌘F filters them; . shows the system ones): it opens in Discover.", th.fg),
+                ("", ui.muted),
+                ("A pattern (logs-*) and ↵ in the filter searches several at once. In Discover, / writes a query (Lucene: status:500 AND service:api), the bars pick a time range and the histogram zooms in; Structure shows the mapping.", ui.muted),
+                ("› Console (⌘↵) opens a .opensearch file for this connection, in the syntax of Dev Tools: ⌘↵ there runs the request under the cursor.", ui.muted),
+            ];
+            let help = match c.spec.kind {
+                Kind::Redis => &redis_help,
+                Kind::OpenSearch => &os_help,
+                Kind::Postgres => &pg_help,
+            };
             for (s, col) in help.iter().copied() {
                 for l in wrap(s, cols.saturating_sub(2)) {
                     ui.text(r, body.x + pad, yy, &l, col, false, (cols.saturating_sub(2)) as f32 * ui.cw);
@@ -3431,11 +3687,12 @@ impl App {
         };
         if t.structure && ui.prop {
             // The bar at the bottom, to go back to the data.
+            let data = if matches!(t.kind, TabKind::Index(_)) { "Documents" } else { "Data" };
             let bar_h = ui.bh + (ch * 0.5).round();
             let by = body.y + body.h - bar_h;
             self.draw_db_structure(r, Rect { h: body.h - bar_h, ..body }, t, ui);
             r.rect(body.x, by, body.w, ui.line, ui.border);
-            ui.segmented(r, hits, body.x + pad, by + (ch * 0.25).round(), &[("Data", false, DbHit::Mode(false)), ("Structure", true, DbHit::Mode(true))]);
+            ui.segmented(r, hits, body.x + pad, by + (ch * 0.25).round(), &[(data, false, DbHit::Mode(false)), ("Structure", true, DbHit::Mode(true))]);
         } else if t.structure {
             self.draw_db_structure(r, body, t, ui);
         } else {
@@ -3582,7 +3839,8 @@ impl App {
         let pad = (cw * 0.8).round();
         let mut y = o.y + (ch * 0.5).round();
         let srect = Rect { x: o.x + pad, y, w: o.w - 2.0 * pad, h: ui.bh };
-        ui.field(r, srect, "⌕", search, focused, "Search  ⌘F", false);
+        let ph = if c.is_os() { "Filter  ⌘F   ↵ on logs-*: Discover" } else { "Search  ⌘F" };
+        ui.field(r, srect, "⌕", search, focused, ph, false);
         hits.push((srect, Hit::Db(DbHit::Search)));
         y += ui.bh + (ch * 0.5).round();
         let list = Rect { x: o.x, y, w: o.w, h: o.y + o.h - y };
@@ -3593,7 +3851,11 @@ impl App {
         c.obj_scroll = c.obj_scroll.min(vis.len().saturating_sub(fit_n));
         let cols = ((o.w - 2.0 * pad) / cw) as usize;
         if vis.is_empty() {
-            let msg = if c.objects.is_empty() { "No tables." } else { "Nothing matches." };
+            let msg = match (c.objects.is_empty(), c.is_os()) {
+                (true, true) => "No indices.",
+                (true, false) => "No tables.",
+                _ => "Nothing matches.",
+            };
             ui.text(r, o.x + pad, y + ch * 0.3, msg, ui.muted, false, cols as f32 * ui.cw);
         }
         let mut last_schema = String::new();
@@ -3611,6 +3873,23 @@ impl App {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(th.bg, th.fg, 0.05));
             }
             let ty = ui.ty(y, lh);
+            if c.spec.kind == Kind::OpenSearch {
+                // Health dot (indices), ⇢ alias, ≋ data stream; documents on the right.
+                let (glyph, gcol) = match ob.kind {
+                    'a' => ("⇢", ui.muted),
+                    's' => ("≋", health_color(th, &ob.schema)),
+                    _ => ("●", health_color(th, &ob.schema)),
+                };
+                ui.text(r, o.x + pad, ty, glyph, gcol, false, 2.0 * ui.cw);
+                let count = if ob.rows >= 0 { short_count(ob.rows) } else if ob.kind == 'a' { "alias".into() } else { "stream".into() };
+                let nn = cols.saturating_sub(count.chars().count() + 3);
+                ui.text(r, o.x + pad + cw * 2.0, ty, &ob.name, if ob.schema == "closed" { ui.muted } else { th.fg }, false, nn as f32 * ui.cw);
+                let tw = r.ui_width(&count, false);
+                ui.text(r, o.x + o.w - pad - tw, ty, &count, ui.muted, false, tw + 1.0);
+                hits.push((rect, Hit::Db(DbHit::Obj(*i))));
+                y += lh;
+                continue;
+            }
             let label = if ob.schema != "public" && ob.schema != last_schema { format!("{}.{}", ob.schema, ob.name) } else { ob.name.clone() };
             last_schema = ob.schema.clone();
             match ic.db_object(ob.kind) {
@@ -3677,6 +3956,26 @@ impl App {
             ui.text(r, x + n + 2.0 * cw, ui.ty(y, ui.bh), &meta.join(" · "), if info.ttl >= 0 { th.ansi[3] } else { ui.muted }, false, room as f32 * cw - n - 2.0 * cw);
         } else if t.is_key() {
             ui.text(r, body.x + pad, ui.ty(y, ui.bh), &t.title(), th.fg, true, 60.0 * ui.cw);
+        } else if matches!(t.kind, TabKind::Index(_)) {
+            // The query, and the time range on the right (when there is a time field).
+            let mut rx = body.x + body.w - pad;
+            if t.os_meta.as_ref().is_none_or(|m| m.time_field.is_some()) {
+                let custom = matches!(t.os_range, Range::Between(..));
+                let mut items: Vec<(&str, bool, DbHit)> = Vec::new();
+                if custom {
+                    items.push(("Zoomed", true, DbHit::OsRange(usize::MAX)));
+                }
+                for (i, (label, rg)) in OS_RANGES.iter().enumerate() {
+                    items.push((label, !custom && t.os_range == *rg, DbHit::OsRange(i)));
+                }
+                let total: f32 = items.iter().map(|(l, ..)| (r.ui_width(l, false) + 2.0 * ui.pad()).round()).sum();
+                rx -= total;
+                ui.segmented(r, hits, rx, y, &items);
+                rx -= cw * 0.6;
+            }
+            let frect = Rect { x: body.x + pad, y, w: (rx - body.x - pad).max(cw * 12.0), h: ui.bh };
+            ui.field(r, frect, "⌕", &t.where_, focus == Focus::Where, "Search (/), then ↵   Lucene: status:500 AND service:api   message:\"timed out\"", false);
+            hits.push((frect, Hit::Db(DbHit::Where)));
         } else if is_table {
             ui.text(r, body.x + pad, ui.ty(y, ui.bh), "WHERE", ui.muted, true, 8.0 * ui.cw);
             let mut rx = body.x + body.w - pad;
@@ -3716,6 +4015,15 @@ impl App {
         r.rect(body.x, y, body.w, ui.line, ui.border);
         y += ui.line;
 
+        // ---- Discover: the histogram of the hits over time
+        if let Some(m) = t.os_meta.clone().filter(|m| !m.buckets.is_empty()) {
+            let hh = (ch * 5.5).round().min((body.h * 0.3).round());
+            self.draw_db_hist(r, Rect { x: body.x, y, w: body.w, h: hh }, &m, ui, hits);
+            y += hh;
+            r.rect(body.x, y, body.w, ui.line, ui.border);
+            y += ui.line;
+        }
+
         // ---- bottom bar
         let bar_h = ui.bh + (ch * 0.5).round();
         let by = body.y + body.h - bar_h;
@@ -3746,6 +4054,19 @@ impl App {
         } else if let Some(g) = t.grid() {
             let s = if is_table {
                 String::new()
+            } else if let Some(m) = &t.os_meta {
+                let mut s = format!("{}{} hits", if m.exact { "" } else { "≥" }, thousands(m.total));
+                match &m.time_field {
+                    Some(f) => s.push_str(&format!(" · {f}")),
+                    None => s.push_str(" · no time field"),
+                }
+                if let Range::Between(a, b) = t.os_range {
+                    s.push_str(&format!(" · {} – {}", os::time_text(a, m.interval), os::time_text(b, m.interval)));
+                }
+                if !g.tag.is_empty() {
+                    s.push_str(&format!(" · {}", g.tag));
+                }
+                s
             } else if let (true, Some(info)) = (t.is_key(), &t.rinfo) {
                 if g.truncated && info.ty == "string" {
                     "first 1 MB shown".to_string()
@@ -3759,14 +4080,15 @@ impl App {
             } else {
                 g.tag.clone()
             };
-            ui.text(r, lx, ui.ty(bty, ui.bh), &s, ui.muted, false, 40.0 * ui.cw);
+            let room = if t.browsable() { body.w * 0.55 } else { 40.0 * ui.cw };
+            ui.text(r, lx, ui.ty(bty, ui.bh), &s, ui.muted, false, room);
         }
         // Right: rows, pages, time.
         let mut rx = body.x + body.w - pad;
         let ms = if t.loading { String::new() } else { format!("{} ms", t.ms) };
         rx -= r.ui_width(&ms, false);
         ui.text(r, rx, ui.ty(bty, ui.bh), &ms, ui.muted, false, body.w);
-        if is_table {
+        if t.browsable() {
             rx -= cw;
             for (label, d) in [("›", 1i8), ("‹", -1i8)] {
                 rx -= ui.width(r, label);
@@ -3774,13 +4096,17 @@ impl App {
                 rx -= cw * 0.3;
             }
             let shown = t.page_rows();
-            let total = if let TabKind::Table(o) = &t.kind { o.rows } else { 0 };
+            let (total, exact) = match &t.kind {
+                TabKind::Table(o) if t.where_.text().trim().is_empty() => (o.rows, false),
+                TabKind::Index(_) => (t.os_meta.as_ref().map(|m| m.total).unwrap_or(0), true),
+                _ => (0, false),
+            };
             let s = if shown == 0 {
-                "no rows".to_string()
+                if matches!(t.kind, TabKind::Index(_)) { "no documents" } else { "no rows" }.to_string()
             } else {
                 let mut s = format!("{}–{}", thousands((t.offset + 1) as i64), thousands((t.offset + shown) as i64));
-                if t.where_.text().trim().is_empty() && total > 0 {
-                    s.push_str(&format!(" of ~{}", thousands(total.max((t.offset + shown) as i64))));
+                if total > 0 {
+                    s.push_str(&format!(" of {}{}", if exact { "" } else { "~" }, thousands(total.max((t.offset + shown) as i64))));
                 }
                 s
             };
@@ -3824,6 +4150,57 @@ impl App {
                     ui.text(r, body.x + pad, yy, "Loading…", ui.muted, false, 20.0 * ui.cw);
                 }
             }
+        }
+    }
+
+    /// Discover's histogram: a bar per interval, the hovered one told above
+    /// (a click zooms into it), the span below.
+    fn draw_db_hist(&self, r: &mut Renderer, a: Rect, m: &os::Meta, ui: &Ui, hits: &mut Vec<(Rect, Hit)>) {
+        let th = &ui.th;
+        let (cw, ch) = (ui.cw, ui.ch);
+        let pad = cw.round();
+        let n = m.buckets.len().max(1);
+        let max = m.buckets.iter().map(|b| b.1).max().unwrap_or(0).max(1);
+        let text_y = a.y + (ch * 0.25).round();
+        let top = a.y + (ch * 1.5).round();
+        let axis = (ch * 1.3).round();
+        let bottom = a.y + a.h - axis;
+        let (x0, w) = (a.x + pad, a.w - 2.0 * pad);
+        let bw = w / n as f32;
+        let gap = if bw >= cw * 0.5 { (bw * 0.18).max(ui.line) } else { 0.0 };
+        let mut hover = None;
+        for (i, (_, count)) in m.buckets.iter().enumerate() {
+            let bx = x0 + i as f32 * bw;
+            let col = Rect { x: bx, y: top, w: bw, h: bottom - top };
+            let over = col.contains(ui.mx, ui.my);
+            if over {
+                hover = Some(i);
+                r.rect(col.x, col.y, col.w, col.h, mix(th.bg, th.fg, 0.05));
+            }
+            if *count > 0 {
+                let h = ((bottom - top) * *count as f32 / max as f32).max(ui.line * 2.0);
+                r.rect(bx + gap * 0.5, bottom - h, (bw - gap).max(1.0), h, if over { th.accent } else { with_alpha(th.accent, 0.6) });
+            }
+            hits.push((col, Hit::Db(DbHit::OsBucket(i))));
+        }
+        r.rect(x0, bottom, w, ui.line, ui.border);
+        let (text, col) = match hover {
+            Some(i) => {
+                let (at, c) = m.buckets[i];
+                (format!("{} · {} hit{} · click to zoom in", os::time_text(at, m.interval), thousands(c), if c == 1 { "" } else { "s" }), th.fg)
+            }
+            None => (format!("{}{} hits · a bar each {}", if m.exact { "" } else { "≥" }, thousands(m.total), os::fixed(m.interval)), ui.muted),
+        };
+        let peak = format!("max {}", thousands(max));
+        let pw = r.ui_width(&peak, false);
+        ui.text(r, x0, text_y, &text, col, false, w - pw - cw);
+        ui.text(r, x0 + w - pw, text_y, &peak, ui.muted, false, pw + 1.0);
+        if let Some((lo, hi)) = m.bounds {
+            let ay = bottom + ((axis - ch) / 2.0).round();
+            let (l, h) = (os::time_text(lo, m.interval), os::time_text(hi, m.interval));
+            ui.text(r, x0, ay, &l, ui.muted, false, w / 2.0);
+            let hw = r.ui_width(&h, false);
+            ui.text(r, x0 + w - hw, ay, &h, ui.muted, false, hw + 1.0);
         }
     }
 
@@ -3891,11 +4268,11 @@ impl App {
                 _ => "",
             };
             let rect = Rect { x: x - cw * 0.5, y, w: (*w as f32 + 1.0) * cw, h: rh };
-            if rect.contains(ui.mx, ui.my) && matches!(t.kind, TabKind::Table(_)) {
+            if rect.contains(ui.mx, ui.my) && t.browsable() {
                 r.rect(rect.x, rect.y, rect.w, rect.h, mix(th.bg, th.fg, 0.07));
             }
             ui.text(r, *x, y + off, &format!("{name}{arrow}"), ui.muted, true, (*w) as f32 * ui.cw);
-            if matches!(t.kind, TabKind::Table(_)) {
+            if t.browsable() {
                 hits.push((rect, Hit::Db(DbHit::Header(*ci))));
             }
         }
@@ -4188,19 +4565,28 @@ impl App {
         type Seg = (String, usize, Rgba, bool);
         let mut lines: Vec<Vec<Seg>> = Vec::new();
         let head = |s: &str| vec![(s.to_string(), cols, th.fg, true)];
+        let os_ix = matches!(t.kind, TabKind::Index(_));
         let (rows, size, isize) = &st.size;
-        lines.push(vec![(format!("~{} rows · {size} data · {isize} indexes", thousands(*rows)), cols, ui.muted, false)]);
+        if os_ix {
+            let n = st.indexes.len();
+            lines.push(vec![(format!("{} documents · {size} on disk · {n} ind{}", thousands(*rows), if n == 1 { "ex" } else { "ices" }), cols, ui.muted, false)]);
+        } else {
+            lines.push(vec![(format!("~{} rows · {size} data · {isize} indexes", thousands(*rows)), cols, ui.muted, false)]);
+        }
         lines.push(Vec::new());
-        lines.push(head(&format!("Columns  {}", st.columns.len())));
+        lines.push(head(&format!("{}  {}", if os_ix { "Fields" } else { "Columns" }, st.columns.len())));
         let wn = st.columns.iter().map(|c| c.name.chars().count()).max().unwrap_or(4).clamp(6, 32) + 3;
         let wt = st.columns.iter().map(|c| c.ty.chars().count()).max().unwrap_or(4).clamp(6, 30) + 2;
         lines.push(vec![
             ("name".into(), wn, ui.muted, false),
             ("type".into(), wt, ui.muted, false),
-            ("null".into(), 6, ui.muted, false),
-            ("default".into(), cols.saturating_sub(wn + wt + 6), ui.muted, false),
+            ((if os_ix { "" } else { "null" }).into(), 6, ui.muted, false),
+            ((if os_ix { "" } else { "default" }).into(), cols.saturating_sub(wn + wt + 6), ui.muted, false),
         ]);
-        for c in &st.columns {
+        for c in st.columns.iter().filter(|_| os_ix) {
+            lines.push(vec![(c.name.clone(), wn, th.fg, false), (c.ty.clone(), wt, th.ansi[4], false), (String::new(), 6, th.fg, false), (c.default.clone(), cols.saturating_sub(wn + wt + 6), th.ansi[2], false)]);
+        }
+        for c in st.columns.iter().filter(|_| !os_ix) {
             let key = if st.pk.contains(&c.name) { " ⚷" } else { "" };
             let def = if c.identity { "identity".to_string() } else { c.default.clone() };
             lines.push(vec![
@@ -4211,8 +4597,13 @@ impl App {
             ]);
         }
         lines.push(Vec::new());
-        lines.push(head(&format!("Indexes  {}", st.indexes.len())));
-        for (name, def, size, scans) in &st.indexes {
+        lines.push(head(&format!("{}  {}", if os_ix { "Indices" } else { "Indexes" }, st.indexes.len())));
+        for (name, def, size, docs) in st.indexes.iter().filter(|_| os_ix) {
+            let meta = format!("{def} · {} docs · {size}", thousands(docs.parse().unwrap_or(0)));
+            let col = if def.starts_with("red") || def.starts_with("closed") { th.ansi[1] } else if def.starts_with("yellow") { th.ansi[3] } else { th.fg };
+            lines.push(vec![(name.clone(), wn.max(24), col, false), (meta, cols.saturating_sub(wn.max(24)), ui.muted, false)]);
+        }
+        for (name, def, size, scans) in st.indexes.iter().filter(|_| !os_ix) {
             let unused = scans == "0";
             let meta = format!("{size} · {scans} scans{}", if unused { " · unused" } else { "" });
             let wm = meta.chars().count() + 2;
@@ -4222,7 +4613,7 @@ impl App {
         }
         if !st.fks.is_empty() {
             lines.push(Vec::new());
-            lines.push(head(&format!("Foreign keys  {}", st.fks.len())));
+            lines.push(head(&format!("{}  {}", if os_ix { "Aliases" } else { "Foreign keys" }, st.fks.len())));
             for (name, def) in &st.fks {
                 lines.push(vec![(name.clone(), wn.max(24), th.fg, false), (def.clone(), cols.saturating_sub(wn.max(24)), th.ansi[4], false)]);
             }

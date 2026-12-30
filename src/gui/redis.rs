@@ -8,7 +8,7 @@
 use super::UserEvent;
 use super::db::{self, ConnSpec, DbEvent, Grid, Msg, Req, Ssl};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
@@ -112,7 +112,7 @@ pub fn unshow(s: &str) -> Vec<u8> {
     out
 }
 
-enum Stream {
+pub(super) enum Stream {
     Plain(TcpStream),
     Tls(Box<native_tls::TlsStream<TcpStream>>),
 }
@@ -212,8 +212,7 @@ impl Client {
             None => (None, spec.host.clone(), spec.port),
             Some((t, p)) => (Some(t), "127.0.0.1".to_string(), p),
         };
-        let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("error connecting to {host}:{port}: {e}"))?;
+        let tcp = db::tcp_connect(&db::resolve(&host, port)?, &host, port, Duration::from_secs(10))?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
         let stream = if spec.ssl == Ssl::Require {

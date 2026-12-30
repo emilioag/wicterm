@@ -155,7 +155,7 @@ fn comment_token(path: &Path) -> Option<&'static str> {
         "lua" => Some("--"),
         _ => match path.extension().and_then(|e| e.to_str()) {
             Some("wgsl" | "glsl" | "java" | "kt" | "scss") => Some("//"),
-            Some("rb" | "conf" | "ini" | "cfg" | "fish") => Some("#"),
+            Some("rb" | "conf" | "ini" | "cfg" | "fish" | "redis" | "opensearch") => Some("#"),
             Some("sql") => Some("--"),
             _ => None,
         },

@@ -21,6 +21,7 @@ mod dockerview;
 mod db;
 mod dbview;
 mod redis;
+mod opensearch;
 mod style;
 mod lsp;
 mod workspace;

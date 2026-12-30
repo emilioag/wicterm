@@ -3,7 +3,7 @@
 //! project declares in `.env` and compose files, and a worker thread per open
 //! connection that runs queries and sends the results back as events.
 //!
-//! PostgreSQL here; Redis in redis.rs. PostgreSQL values travel as text (the
+//! PostgreSQL here; Redis in redis.rs, OpenSearch in opensearch.rs. PostgreSQL values travel as text (the
 //! simple query protocol): the view shows and edits text, and PostgreSQL
 //! casts the quoted literals it gets back to each column's type.
 
@@ -170,15 +170,19 @@ pub enum Kind {
     #[default]
     Postgres,
     Redis,
+    /// OpenSearch (or Elasticsearch), over HTTP.
+    #[serde(rename = "opensearch")]
+    OpenSearch,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::Postgres, Kind::Redis];
+    pub const ALL: [Kind; 3] = [Kind::Postgres, Kind::Redis, Kind::OpenSearch];
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Postgres => "PostgreSQL",
             Kind::Redis => "Redis",
+            Kind::OpenSearch => "OpenSearch",
         }
     }
 
@@ -187,6 +191,7 @@ impl Kind {
         match self {
             Kind::Postgres => "PG",
             Kind::Redis => "RD",
+            Kind::OpenSearch => "OS",
         }
     }
 
@@ -194,6 +199,7 @@ impl Kind {
         match self {
             Kind::Postgres => 5432,
             Kind::Redis => 6379,
+            Kind::OpenSearch => 9200,
         }
     }
 }
@@ -281,7 +287,10 @@ pub struct ConnSpec {
 impl ConnSpec {
     /// "localhost:5432/api_dev".
     pub fn target(&self) -> String {
-        let mut s = format!("{}:{}/{}", self.host, self.port, self.database);
+        let mut s = match self.kind {
+            Kind::OpenSearch if self.database.is_empty() => format!("{}:{}", self.host, self.port),
+            _ => format!("{}:{}/{}", self.host, self.port, self.database),
+        };
         match self.via {
             Via::Direct => {}
             Via::Ssh => s.push_str(" · ssh"),
@@ -475,6 +484,43 @@ fn parse_redis_url(url: &str) -> Option<ConnSpec> {
     })
 }
 
+/// `http(s)://[user:pass@]host[:port][/index]`: an OpenSearch node (https:
+/// TLS required, http: none).
+pub fn parse_os_url(url: &str) -> Option<ConnSpec> {
+    let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return None,
+    };
+    let main = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (auth, hostpart) = match main.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, main),
+    };
+    let (hostport, index) = hostpart.split_once('/').unwrap_or((hostpart, ""));
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse().ok()?),
+        _ => (hostport, if tls && !hostport.contains("localhost") && !hostport.starts_with("127.") { 443 } else { 9200 }),
+    };
+    let (user, password) = match auth {
+        Some(a) => match a.split_once(':') {
+            Some((u, p)) => (percent_decode(u), Some(percent_decode(p))),
+            None => (percent_decode(a), None),
+        },
+        None => (String::new(), None),
+    };
+    Some(ConnSpec {
+        kind: Kind::OpenSearch,
+        host: if host.is_empty() { "localhost".into() } else { host.trim_matches(['[', ']']).to_string() },
+        port,
+        user,
+        database: percent_decode(index.trim_end_matches('/')),
+        password,
+        ssl: if tls { Ssl::Require } else { Ssl::Disable },
+        ..Default::default()
+    })
+}
+
 /// `postgres://user:pass@host:port/db?sslmode=require` (or a Redis URL).
 pub fn parse_url(url: &str) -> Option<ConnSpec> {
     if let Some(c) = parse_redis_url(url) {
@@ -605,7 +651,9 @@ fn compose_services(text: &str, env: &HashMap<String, String>) -> Vec<(String, K
         if k == "image" {
             let img = interpolate(v, env).to_lowercase();
             let name = img.rsplit('/').next().unwrap_or(&img).split(':').next().unwrap_or("").to_string();
-            *kind = if ["postgres", "postgis", "timescale", "pgvector", "supabase/postgres"].iter().any(|x| img.contains(x)) {
+            *kind = if ["opensearch", "elasticsearch"].contains(&name.as_str()) {
+                Some(Kind::OpenSearch)
+            } else if ["postgres", "postgis", "timescale", "pgvector", "supabase/postgres"].iter().any(|x| img.contains(x)) {
                 Some(Kind::Postgres)
             } else if ["redis", "valkey", "keydb", "dragonfly", "redis-stack", "redis-stack-server"].iter().any(|x| name == *x || name.starts_with(&format!("{x}-"))) {
                 Some(Kind::Redis)
@@ -663,6 +711,12 @@ pub fn sources(root: Option<&Path>) -> Vec<PathBuf> {
     v
 }
 
+/// A variable that holds the URL of an OpenSearch (or Elasticsearch) node.
+fn is_os_var(k: &str) -> bool {
+    let k = k.to_uppercase();
+    (k.contains("OPENSEARCH") || k.contains("ELASTIC")) && (k.ends_with("_URL") || k.ends_with("_HOSTS") || k.ends_with("_HOST") || k.ends_with("_URI"))
+}
+
 const DETECT_ENV: [&str; 3] = [".env", ".env.local", ".env.development"];
 
 pub fn detect(root: &Path) -> Vec<ConnSpec> {
@@ -686,6 +740,16 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
             let v = &vars[k];
             if let Some(mut c) = parse_url(v) {
                 c.name = if k == "DATABASE_URL" { format!("{project} · postgres") } else { format!("{project} · {}", k.to_lowercase().trim_end_matches("_url")) };
+                c.source = Source::Detected(format!("{f} · {k}"));
+                push(&mut out, c);
+            } else if let Some(mut c) = is_os_var(k).then(|| v.split(',').next().and_then(parse_os_url)).flatten() {
+                // OPENSEARCH_URL, ELASTICSEARCH_HOSTS…: the first node.
+                if c.user.is_empty() {
+                    let prefix = k.split('_').next().unwrap_or("");
+                    c.user = vars.get(&format!("{prefix}_USERNAME")).or(vars.get(&format!("{prefix}_USER"))).cloned().unwrap_or_default();
+                    c.password = c.password.or_else(|| vars.get(&format!("{prefix}_PASSWORD")).cloned());
+                }
+                c.name = format!("{project} · {}", k.to_lowercase().trim_end_matches("_url").trim_end_matches("_hosts").trim_end_matches("_host"));
                 c.source = Source::Detected(format!("{f} · {k}"));
                 push(&mut out, c);
             }
@@ -717,6 +781,32 @@ pub fn detect(root: &Path) -> Vec<ConnSpec> {
                     Some(p) => ("localhost".to_string(), p, Via::Direct, String::new()),
                     None => (svc.clone(), kind.port(), Via::Script, compose_tunnel(file.parent().unwrap_or(root), &svc)),
                 };
+                if kind == Kind::OpenSearch {
+                    // Security on (OpenSearch's default): HTTPS and admin
+                    // (or elastic) with the initial password.
+                    let off = |k: &str| e.get(k).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                    let no_security = off("DISABLE_SECURITY_PLUGIN") || off("plugins.security.disabled") || e.get("xpack.security.enabled").is_some_and(|v| v.trim() == "false");
+                    let (user, password) = match (e.get("OPENSEARCH_INITIAL_ADMIN_PASSWORD"), e.get("ELASTIC_PASSWORD")) {
+                        _ if no_security => (String::new(), None),
+                        (Some(p), _) => ("admin".to_string(), Some(p.clone())),
+                        (_, Some(p)) => ("elastic".to_string(), Some(p.clone())),
+                        _ => ("admin".to_string(), Some("admin".to_string())),
+                    };
+                    push(&mut out, ConnSpec {
+                        name: format!("{project} · {svc}"),
+                        kind,
+                        host,
+                        port,
+                        user,
+                        password,
+                        ssl: if no_security { Ssl::Disable } else { Ssl::Prefer },
+                        via,
+                        script,
+                        source: Source::Detected(format!("{fname} · {svc}")),
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 if kind == Kind::Redis {
                     push(&mut out, ConnSpec {
                         name: format!("{project} · {svc}"),
@@ -844,6 +934,12 @@ pub enum Req {
     RExec { tab: u64, cmds: Vec<Vec<Vec<u8>>>, reload: Option<Vec<u8>> },
     /// Redis: the commands of a `.redis` file, results into a tab.
     RRun { tab: u64, text: String },
+    /// OpenSearch: a Discover tab's search.
+    OsSearch { tab: u64, q: super::opensearch::Query },
+    /// OpenSearch: the requests of a `.opensearch` file, results into a tab.
+    OsRun { tab: u64, text: String },
+    /// OpenSearch: read the mappings again (they may have changed).
+    OsForget,
 }
 
 pub enum Msg {
@@ -861,6 +957,8 @@ pub enum Msg {
     /// Redis: the keys (and whether there were more), and the databases with keys.
     RKeys { db: u32, res: Result<(Vec<super::redis::Key>, bool, Vec<(u32, i64)>), String> },
     RValue { tab: u64, key: Vec<u8>, res: Result<(Grid, super::redis::KeyInfo), String>, ms: u128 },
+    /// OpenSearch: a page of a Discover tab, its total and histogram.
+    OsHits { tab: u64, res: Result<(Grid, super::opensearch::Meta), String>, ms: u128 },
 }
 
 pub struct DbEvent {
@@ -1120,6 +1218,30 @@ impl Drop for Tunnel {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A TCP connection to the first address of the host that answers:
+/// "localhost" is ::1 and 127.0.0.1, and a server (or a container's
+/// published port) may listen on only one of them.
+pub fn tcp_connect(addrs: &[SocketAddr], host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let mut last = format!("{host}: no address");
+    for a in addrs {
+        match TcpStream::connect_timeout(a, timeout) {
+            Ok(t) => return Ok(t),
+            Err(e) => last = format!("error connecting to {host}:{port}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Every address of a host, for `tcp_connect`.
+pub fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.collect();
+    if addrs.is_empty() {
+        return Err(format!("{host}: no address"));
+    }
+    Ok(addrs)
 }
 
 fn free_port() -> Result<u16, String> {
@@ -1453,7 +1575,8 @@ fn task_env(spec: &ConnSpec, var: &str) -> Result<String, String> {
 /// password it is, and its database when the spec has none), else the
 /// value itself.
 fn from_task_value(spec: &mut ConnSpec, value: &str) -> String {
-    match parse_url(value).filter(|u| u.kind == spec.kind) {
+    let url = if spec.kind == Kind::OpenSearch { parse_os_url(value) } else { parse_url(value) };
+    match url.filter(|u| u.kind == spec.kind) {
         Some(u) => {
             if !u.user.is_empty() {
                 spec.user = u.user;
@@ -1483,6 +1606,7 @@ fn fill_defaults(spec: &mut ConnSpec) {
                 spec.database = "0".into();
             }
         }
+        Kind::OpenSearch => {}
     }
 }
 
@@ -1679,8 +1803,9 @@ pub fn spawn(id: u64, spec: ConnSpec, proxy: EventLoopProxy<UserEvent>) -> Worke
     let c2 = cancel.clone();
     let _ = std::thread::Builder::new().name(format!("db-{id}")).spawn(move || {
         let mut spec = spec;
-        if spec.kind == Kind::Redis {
+        if spec.kind != Kind::Postgres {
             match password_of(&mut spec) {
+                Ok(pw) if spec.kind == Kind::OpenSearch => super::opensearch::work(id, spec, pw, rx, proxy),
                 Ok(pw) => super::redis::work(id, spec, pw, rx, proxy),
                 Err(e) => {
                     let _ = proxy.send_event(UserEvent::Db(DbEvent { conn: id, msg: Msg::Failed(e) }));
@@ -1706,8 +1831,8 @@ pub fn test(spec: ConnSpec, password: Option<String>, proxy: EventLoopProxy<User
                 return;
             }
         };
-        if spec.kind == Kind::Redis {
-            let res = super::redis::test(&spec, password.as_deref());
+        if spec.kind != Kind::Postgres {
+            let res = if spec.kind == Kind::OpenSearch { super::opensearch::test(&spec, password.as_deref()) } else { super::redis::test(&spec, password.as_deref()) };
             let _ = proxy.send_event(UserEvent::Db(DbEvent { conn: 0, msg: Msg::Tested(res) }));
             return;
         }
@@ -2094,6 +2219,23 @@ mod tests {
         assert_eq!((r.kind, r.user.as_str(), r.password.as_deref(), r.host.as_str(), r.port, r.database.as_str(), r.ssl), (Kind::Redis, "default", Some("p@ss"), "cache.io", 6380, "2", Ssl::Require));
         let r = parse_url("redis://secret@localhost").unwrap();
         assert_eq!((r.password.as_deref(), r.port, r.database.as_str(), r.ssl), (Some("secret"), 6379, "0", Ssl::Disable));
+    }
+
+    #[test]
+    fn opensearch_is_detected() {
+        let o = parse_os_url("https://admin:p%40ss@search.internal:9201/logs-*").unwrap();
+        assert_eq!((o.kind, o.user.as_str(), o.password.as_deref(), o.host.as_str(), o.port, o.database.as_str(), o.ssl), (Kind::OpenSearch, "admin", Some("p@ss"), "search.internal", 9201, "logs-*", Ssl::Require));
+        let o = parse_os_url("http://localhost").unwrap();
+        assert_eq!((o.port, o.ssl, o.user.as_str()), (9200, Ssl::Disable, ""));
+        assert_eq!(parse_os_url("https://vpc-x.eu-west-1.es.amazonaws.com").unwrap().port, 443);
+        assert!(parse_url("http://localhost:9200").is_none());
+        assert!(is_os_var("OPENSEARCH_URL") && is_os_var("ELASTICSEARCH_HOSTS") && !is_os_var("API_URL") && !is_os_var("ELASTIC_PASSWORD"));
+        let yml = "services:\n  search:\n    image: opensearchproject/opensearch:2.17.0\n    ports:\n      - 9201:9200\n    environment:\n      - discovery.type=single-node\n      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=S3cret!x\n  dash:\n    image: opensearchproject/opensearch-dashboards:2\n  es:\n    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0\n    environment:\n      xpack.security.enabled: \"false\"\n";
+        let s = compose_services(yml, &HashMap::new());
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert_eq!((s[0].0.as_str(), s[0].1, s[0].2), ("search", Kind::OpenSearch, Some(9201)));
+        assert_eq!(s[0].3.get("OPENSEARCH_INITIAL_ADMIN_PASSWORD").map(String::as_str), Some("S3cret!x"));
+        assert_eq!((s[1].0.as_str(), s[1].2, s[1].3.get("xpack.security.enabled").map(String::as_str)), ("es", None, Some("false")));
     }
 
     /// A compose project whose Redis publishes no port, running:
