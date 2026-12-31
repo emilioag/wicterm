@@ -28,6 +28,10 @@ pub struct FileTree {
     pub scroll: usize,
     /// Files left out ([files] exclude).
     exclude: super::project::Exclude,
+    /// Leave out what git ignores (right-click › Hide Ignored Files).
+    pub hide_ignored: bool,
+    /// What git ignores under the root (folders stand for everything in them).
+    ignored: HashSet<PathBuf>,
 }
 
 impl FileTree {
@@ -39,6 +43,8 @@ impl FileTree {
             show_hidden,
             scroll: 0,
             exclude: Default::default(),
+            hide_ignored: false,
+            ignored: HashSet::new(),
         }
     }
 
@@ -54,6 +60,32 @@ impl FileTree {
             self.show_hidden = v;
             self.cache.clear();
         }
+    }
+
+    pub fn set_hide_ignored(&mut self, v: bool) {
+        if self.hide_ignored != v {
+            self.hide_ignored = v;
+            self.cache.clear();
+        }
+    }
+
+    /// The ignored paths changed (from the git snapshot).
+    pub fn set_ignored(&mut self, ignored: HashSet<PathBuf>) {
+        if self.ignored != ignored {
+            self.ignored = ignored;
+            if self.hide_ignored {
+                self.cache.clear();
+            }
+        }
+    }
+
+    /// Whether git ignores `path`: it, or a folder it is in, was listed.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        if self.ignored.is_empty() {
+            return false;
+        }
+        let root = self.root.as_deref();
+        path.ancestors().take_while(|a| Some(*a) != root).any(|a| self.ignored.contains(a))
     }
 
     pub fn set_exclude(&mut self, ex: super::project::Exclude) {
@@ -97,7 +129,7 @@ impl FileTree {
                     let path = e.path();
                     // Follow symlinks for the dir check.
                     let is_dir = path.is_dir();
-                    if self.exclude.hides(&path, &name, is_dir) {
+                    if self.exclude.hides(&path, &name, is_dir) || (self.hide_ignored && self.is_ignored(&path)) {
                         return None;
                     }
                     Some(Entry { name, path, is_dir })

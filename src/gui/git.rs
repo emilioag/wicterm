@@ -66,6 +66,8 @@ pub struct Snapshot {
     pub log: Vec<Commit>,
     /// Every worktree of the repository, the main one first.
     pub worktrees: Vec<Worktree>,
+    /// What git ignores (repository-relative; folders end in "/").
+    pub ignored: Vec<String>,
 }
 
 /// A file's text at HEAD, for the editor's change marks.
@@ -407,6 +409,7 @@ fn snapshot(dir: PathBuf) -> Snapshot {
         changes: Vec::new(),
         log: Vec::new(),
         worktrees: Vec::new(),
+        ignored: Vec::new(),
     };
     let Ok(top) = run(&dir, &["rev-parse", "--show-toplevel", "--show-prefix"]) else { return s };
     let mut lines = top.lines();
@@ -420,6 +423,10 @@ fn snapshot(dir: PathBuf) -> Snapshot {
     }
     if let Ok(out) = run(&repo, &["worktree", "list", "--porcelain"]) {
         s.worktrees = parse_worktrees(&out);
+    }
+    // Ignored files, an ignored folder as one entry (target/, node_modules/).
+    if let Ok(out) = run(&repo, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) {
+        s.ignored = out.split('\0').filter(|p| !p.is_empty()).take(20_000).map(String::from).collect();
     }
     s.repo = Some(repo);
     s
@@ -474,6 +481,18 @@ pub fn line_marks(old: &str, new: &str) -> Vec<u8> {
         }
     }
     marks
+}
+
+/// Absolute paths (as the file tree spells them) of the ignored entries
+/// under `dir`, the file tree's root (`prefix` inside the repository).
+pub fn ignored_paths(dir: &Path, prefix: &str, ignored: &[String]) -> HashSet<PathBuf> {
+    ignored
+        .iter()
+        .filter_map(|rel| rel.strip_prefix(prefix))
+        .map(|rel| rel.trim_end_matches('/'))
+        .filter(|rel| !rel.is_empty())
+        .map(|rel| dir.join(rel))
+        .collect()
 }
 
 /// Which status wins when a folder holds several kinds of change.
@@ -579,6 +598,10 @@ impl App {
             g.forget_bases();
         }
         (g.file_marks, g.dir_marks) = tree_marks(&s.dir, &s.prefix, &s.changes);
+        if self.tree.root.as_ref() == Some(&s.dir) {
+            self.tree.set_ignored(ignored_paths(&s.dir, &s.prefix, &s.ignored));
+        }
+        let g = &mut self.git;
         g.dir = Some(s.dir);
         g.repo = s.repo;
         g.branch = s.branch;
@@ -1504,7 +1527,7 @@ mod tests {
 
     #[test]
     fn status_parsing() {
-        let mut s = Snapshot { dir: PathBuf::new(), repo: None, prefix: String::new(), branch: String::new(), upstream: None, ahead: 0, behind: 0, changes: Vec::new(), log: Vec::new(), worktrees: Vec::new() };
+        let mut s = Snapshot { dir: PathBuf::new(), repo: None, prefix: String::new(), branch: String::new(), upstream: None, ahead: 0, behind: 0, changes: Vec::new(), log: Vec::new(), worktrees: Vec::new(), ignored: Vec::new() };
         let out = "## main...origin/main [ahead 2, behind 1]\0 M src/a.rs\0R  new.rs\0old.rs\0?? notes.txt\0A  b.rs\0 D gone.c\0UU c.rs\0";
         parse_status(out, &mut s);
         assert_eq!((s.branch.as_str(), s.upstream.as_deref(), s.ahead, s.behind), ("main", Some("origin/main"), 2, 1));
@@ -1607,6 +1630,41 @@ mod tests {
         let (files, _) = tree_marks(&s.dir, &s.prefix, &s.changes);
         assert_eq!(files.get(&wt.join("a.txt")), Some(&'M'));
         assert_eq!(head_text(&wt.join("a.txt")).as_deref(), Some("one\ntwo\n"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Ignored files come in the snapshot (an ignored folder as one entry)
+    /// and the file tree leaves them out when asked to.
+    #[test]
+    fn ignored_files_hidden_in_the_tree() {
+        let tmp = std::env::temp_dir().join(format!("wicterm-ign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        run(&repo, &["init", "-q"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(repo.join("target/debug/app"), "").unwrap();
+        std::fs::write(repo.join("src/main.rs"), "").unwrap();
+        std::fs::write(repo.join("src/run.log"), "").unwrap();
+        let s = snapshot(repo.clone());
+        assert!(s.ignored.contains(&"target/".to_string()), "{:?}", s.ignored);
+        assert!(s.ignored.contains(&"src/run.log".to_string()), "{:?}", s.ignored);
+        let ign = ignored_paths(&s.dir, &s.prefix, &s.ignored);
+        let mut tree = super::super::filetree::FileTree::new(true);
+        tree.set_root(Some(repo.clone()));
+        tree.expanded.insert(repo.join("src"));
+        tree.set_ignored(ign);
+        assert!(tree.is_ignored(&repo.join("target/debug/app")));
+        let names = |t: &mut super::super::filetree::FileTree| t.rows().iter().map(|r| r.entry.name.clone()).collect::<Vec<_>>();
+        assert!(names(&mut tree).contains(&"target".to_string()));
+        tree.set_hide_ignored(true);
+        let shown = names(&mut tree);
+        assert!(!shown.contains(&"target".to_string()) && !shown.contains(&"run.log".to_string()), "{shown:?}");
+        assert!(shown.contains(&"main.rs".to_string()) && shown.contains(&".gitignore".to_string()), "{shown:?}");
+        // Hidden files follow their own switch.
+        tree.set_show_hidden(false);
+        assert!(!names(&mut tree).contains(&".gitignore".to_string()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

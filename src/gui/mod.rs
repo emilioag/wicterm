@@ -1128,7 +1128,10 @@ impl App {
                 if tall(&cfg) != tall(&self.cfg) {
                     self.toast("theme changed: reopen wicterm to update the title bar");
                 }
-                self.tree.set_show_hidden(cfg.sidebar.show_hidden);
+                // Only an edit of the setting itself overrides the menu's toggle.
+                if cfg.sidebar.show_hidden != self.cfg.sidebar.show_hidden {
+                    self.tree.set_show_hidden(cfg.sidebar.show_hidden);
+                }
                 if font_changed {
                     self.font_zoom = 0.0;
                 }

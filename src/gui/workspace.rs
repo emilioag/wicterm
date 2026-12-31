@@ -69,6 +69,13 @@ struct EditorState {
     /// Open files of each session, by session name ([editor] files_per_session).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     sessions: std::collections::BTreeMap<String, SessionFiles>,
+    /// File tree: hidden files shown or not, when it differs from
+    /// [sidebar] show_hidden (right-click › Show/Hide Hidden Files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_hidden: Option<bool>,
+    /// File tree: leave out what git ignores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hide_ignored: bool,
 }
 
 /// The open files of one session, as saved.
@@ -564,6 +571,8 @@ impl App {
             terminal_hidden: self.terminal_hidden,
             sidebar_width: if self.sidebar_width == self.cfg.sidebar.width as f32 { 0.0 } else { self.sidebar_width },
             sessions,
+            show_hidden: (self.tree.show_hidden != self.cfg.sidebar.show_hidden).then_some(self.tree.show_hidden),
+            hide_ignored: self.tree.hide_ignored,
         };
         serde_json::to_string_pretty(&st).unwrap_or_default()
     }
@@ -674,6 +683,10 @@ impl App {
             self.split = st.split.clamp(0.15, 0.9);
         }
         self.terminal_hidden = st.terminal_hidden;
+        if let Some(v) = st.show_hidden {
+            self.tree.set_show_hidden(v);
+        }
+        self.tree.set_hide_ignored(st.hide_ignored);
         if st.sidebar_width > 0.0 {
             self.sidebar_width = st.sidebar_width.max(12.0);
         }

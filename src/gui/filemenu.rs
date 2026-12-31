@@ -136,6 +136,8 @@ pub const F_RENAME: u8 = 13;
 pub const F_TRASH: u8 = 14;
 pub const F_PROJECT: u8 = 15;
 pub const F_PROJECT_SETTINGS: u8 = 16;
+pub const F_TOGGLE_HIDDEN: u8 = 17;
+pub const F_TOGGLE_IGNORED: u8 = 18;
 
 /// "Choose Application…" in the Open With submenu.
 pub const OPEN_WITH_OTHER: u8 = 255;
@@ -226,6 +228,9 @@ impl App {
             push("Rename…", MenuAction::File(F_RENAME));
             push("Move to Trash", MenuAction::File(F_TRASH));
         }
+        push("", sep);
+        push(if self.tree.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" }, MenuAction::File(F_TOGGLE_HIDDEN));
+        push(if self.tree.hide_ignored { "Show Ignored Files" } else { "Hide Ignored Files" }, MenuAction::File(F_TOGGLE_IGNORED));
         let mut sub: Vec<(String, MenuAction)> = apps
             .iter()
             .take(40)
@@ -275,6 +280,20 @@ impl App {
             let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(s));
         };
         match op {
+            F_TOGGLE_HIDDEN => {
+                let v = !self.tree.show_hidden;
+                self.tree.set_show_hidden(v);
+                self.toast(if v { "showing hidden files" } else { "hiding hidden files" });
+                self.save_state();
+            }
+            F_TOGGLE_IGNORED => {
+                let v = !self.tree.hide_ignored;
+                self.tree.set_hide_ignored(v);
+                // The list comes with the next git snapshot.
+                self.git_tick(true);
+                self.toast(if v { "hiding files git ignores" } else { "showing files git ignores" });
+                self.save_state();
+            }
             F_OPEN => {
                 self.open_file(&t.path);
             }
